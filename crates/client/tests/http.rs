@@ -79,7 +79,7 @@ fn every_call_reaches_the_server() {
         assert_eq!(missing.ids, [chunk]);
         assert_eq!(
             api.attestations(&token, COLLECTION).await.unwrap(),
-            [] as [oxisoft_drive_proto::Signed<oxisoft_drive_proto::HeadAttestation>; 0]
+            [] as [Signed<HeadAttestation>; 0]
         );
         api.patch_collection(
             &token,

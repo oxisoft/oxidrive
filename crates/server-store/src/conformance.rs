@@ -396,19 +396,13 @@ pub async fn paging<S: MetaStore>(store: &S) {
         seqs(store.commits_after(collection, 4, 9).await.unwrap()),
         [5]
     );
-    assert!(
-        store
-            .commits_after(collection, 5, 9)
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        store.commits_after(collection, 5, 9).await.unwrap(),
+        [] as [crate::StoredCommit; 0]
     );
-    assert!(
-        store
-            .commits_after(collection_id(3), 0, 9)
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        store.commits_after(collection_id(3), 0, 9).await.unwrap(),
+        [] as [crate::StoredCommit; 0]
     );
 }
 
@@ -428,7 +422,10 @@ pub async fn superseding_and_pruning<S: MetaStore>(store: &S) {
     // Node 2's only record and node 1's newest are never prunable.
     assert_eq!(store.prunable(u64::MAX, 10).await.unwrap().len(), 1);
     // Superseded at day 2, kept 30 days.
-    assert!(store.prunable(31 * DAY_MS, 10).await.unwrap().is_empty());
+    assert_eq!(
+        store.prunable(31 * DAY_MS, 10).await.unwrap(),
+        [] as [RecordRef; 0]
+    );
     let prunable = store.prunable(32 * DAY_MS, 10).await.unwrap();
     let old = RecordRef {
         collection: collection_id(1),
@@ -437,7 +434,10 @@ pub async fn superseding_and_pruning<S: MetaStore>(store: &S) {
     };
     assert_eq!(prunable, [old]);
     store.prune(&prunable).await.unwrap();
-    assert!(store.prunable(u64::MAX, 10).await.unwrap().is_empty());
+    assert_eq!(
+        store.prunable(u64::MAX, 10).await.unwrap(),
+        [] as [RecordRef; 0]
+    );
     let commits = store.commits_after(collection_id(1), 0, 10).await.unwrap();
     assert_eq!(
         commits[0].records,
@@ -556,7 +556,10 @@ pub async fn garbage<S: MetaStore>(store: &S) {
         ids
     };
     // Nothing is garbage before it is marked.
-    assert!(store.garbage(50, u64::MAX, 10).await.unwrap().is_empty());
+    assert_eq!(
+        store.garbage(50, u64::MAX, 10).await.unwrap(),
+        [] as [crate::ChunkRow; 0]
+    );
     assert_eq!(store.mark_garbage(50).await.unwrap(), 2);
     // Marking again marks nothing new, and keeps the first stamp.
     assert_eq!(store.mark_garbage(60).await.unwrap(), 0);
@@ -564,7 +567,10 @@ pub async fn garbage<S: MetaStore>(store: &S) {
     assert_eq!(ids(&found), [chunk_id(3), chunk_id(4)]);
     assert!(found.iter().all(|row| row.garbage_ms == Some(50)));
     // Marked too recently for this cut-off.
-    assert!(store.garbage(50, 49, 10).await.unwrap().is_empty());
+    assert_eq!(
+        store.garbage(50, 49, 10).await.unwrap(),
+        [] as [crate::ChunkRow; 0]
+    );
     // Chunk 2's lease has expired at 100.
     assert_eq!(store.mark_garbage(100).await.unwrap(), 1);
     assert_eq!(
@@ -603,19 +609,19 @@ pub async fn garbage<S: MetaStore>(store: &S) {
         .unwrap()
         .unwrap();
     assert_eq!(leased.garbage_ms, Some(100));
-    assert!(
+    assert_eq!(
         store
             .forget_chunks(std::slice::from_ref(&leased), 50, u64::MAX)
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        [] as [crate::ChunkRow; 0]
     );
-    assert!(
+    assert_eq!(
         store
             .forget_chunks(std::slice::from_ref(&leased), 100, 99)
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        [] as [crate::ChunkRow; 0]
     );
     assert_eq!(
         store
@@ -658,22 +664,22 @@ pub async fn garbage_marks<S: MetaStore>(store: &S) {
         .await
         .unwrap()
         .unwrap();
-    assert!(
+    assert_eq!(
         store
             .forget_chunks(std::slice::from_ref(&row), 2000, u64::MAX)
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        [] as [crate::ChunkRow; 0]
     );
     // After the lease, marked anew: the old stamp doesn't come back.
     assert_eq!(store.mark_garbage(2000).await.unwrap(), 1);
     assert_eq!(mark(1).await, Some(2000));
-    assert!(
+    assert_eq!(
         store
             .forget_chunks(std::slice::from_ref(&row), 2000, 1999)
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        [] as [crate::ChunkRow; 0]
     );
     assert_eq!(
         store
@@ -1093,7 +1099,10 @@ pub async fn envelopes_and_epochs<S: MetaStore>(store: &S) {
     let all = store.envelopes(account).await.unwrap();
     assert_eq!(all.len(), 5);
     assert!(all.contains(&next[1]));
-    assert!(store.envelopes(account_id(2)).await.unwrap().is_empty());
+    assert_eq!(
+        store.envelopes(account_id(2)).await.unwrap(),
+        [] as [StoredEnvelope; 0]
+    );
 }
 
 /// Listing, changing, trashing and emptying collections.
@@ -1161,12 +1170,12 @@ pub async fn collection_lifecycle<S: MetaStore>(store: &S) {
         Some(1000)
     );
     // Retention 7 days from 1000.
-    assert!(
+    assert_eq!(
         store
             .purgeable_collections(1000 + 7 * DAY_MS - 1)
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        [] as [CollectionId; 0]
     );
     assert_eq!(
         store
@@ -1177,26 +1186,17 @@ pub async fn collection_lifecycle<S: MetaStore>(store: &S) {
     );
     assert_eq!(store.mark_garbage(0).await.unwrap(), 0);
     store.purge_collection(collection_id(1)).await.unwrap();
-    assert!(
-        store
-            .purgeable_collections(u64::MAX)
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        store.purgeable_collections(u64::MAX).await.unwrap(),
+        [] as [CollectionId; 0]
     );
-    assert!(
-        store
-            .commits_after(collection_id(1), 0, 10)
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        store.commits_after(collection_id(1), 0, 10).await.unwrap(),
+        [] as [crate::StoredCommit; 0]
     );
-    assert!(
-        store
-            .attestations(collection_id(1))
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        store.attestations(collection_id(1)).await.unwrap(),
+        [] as [StoredAttestation; 0]
     );
     assert!(
         store

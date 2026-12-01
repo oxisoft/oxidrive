@@ -145,7 +145,7 @@ mod tests {
         );
         assert!(!path("a/bc").starts_with(&path("a/b")));
         assert_eq!(p.ancestors(), vec![path("a"), path("a/b")]);
-        assert!(path("a").ancestors().is_empty());
+        assert_eq!(path("a").ancestors(), [] as [RelPath; 0]);
         assert_eq!(path("a/b").join(Name::new("c").unwrap()), p);
         assert_eq!(p.with_name(Name::new("d").unwrap()), path("a/b/d"));
         assert_eq!(path("x").with_name(Name::new("y").unwrap()), path("y"));

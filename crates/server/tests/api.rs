@@ -1109,7 +1109,7 @@ async fn collections_commits_and_chunks<M: MetaStore + 'static>(mut f: Fixture<M
         f.get("/v1/collections", token.as_deref())
             .await
             .ok::<Vec<CollectionInfo>>(),
-        [] as [oxisoft_drive_proto::api::CollectionInfo; 0]
+        [] as [CollectionInfo; 0]
     );
     // After the retention the trash is emptied, its chunk is marked, and it is collected a
     // grace period later.
