@@ -67,21 +67,19 @@ fn every_call_reaches_the_server() {
         assert_eq!(collections.len(), 1);
         assert_eq!(collections[0].id, COLLECTION);
         assert_eq!(api.head(&token, COLLECTION).await.unwrap(), None);
-        assert!(
+        assert_eq!(
             api.commits(&token, COLLECTION, 0, 10)
                 .await
                 .unwrap()
-                .commits
-                .is_empty()
+                .commits,
+            [] as [oxisoft_drive_proto::Commit; 0]
         );
         let chunk = ChunkId(Digest::from_bytes([1; 32]));
         let missing = api.missing(&token, COLLECTION, vec![chunk]).await.unwrap();
         assert_eq!(missing.ids, [chunk]);
-        assert!(
-            api.attestations(&token, COLLECTION)
-                .await
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            api.attestations(&token, COLLECTION).await.unwrap(),
+            [] as [oxisoft_drive_proto::Signed<oxisoft_drive_proto::HeadAttestation>; 0]
         );
         api.patch_collection(
             &token,

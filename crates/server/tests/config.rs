@@ -52,7 +52,7 @@ fn a_minimal_file_takes_the_defaults() {
     let config = parse(MINIMAL).unwrap();
     assert_eq!(config.listen, ["127.0.0.1:8080".parse().unwrap()]);
     assert_eq!(config.origin, "https://drive.example.com");
-    assert!(config.trusted_proxies.is_empty());
+    assert_eq!(config.trusted_proxies, [] as [std::net::IpAddr; 0]);
     assert_eq!(config.tls, None);
     assert_eq!(config.database, Database::Sqlite);
     assert_eq!(
@@ -295,7 +295,7 @@ fn tls_files_must_load() {
     let other = tempfile::tempdir().unwrap();
     let (_, other_key) = certificate(other.path());
     let (_, message) = refusal(&with(&cert, &other_key));
-    assert!(!message.is_empty());
+    assert_ne!(message, "");
     let (_, message) = refusal(&with(&cert, &cert));
     assert!(message.contains("cert.pem"), "{message}");
 }

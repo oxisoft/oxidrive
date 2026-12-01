@@ -135,7 +135,10 @@ pub fn reading<F: Folder>(folder: &F) {
     let fs = folder.fs();
     assert_eq!(block_on(fs.read(&path("ten"), 0, 4)).unwrap(), b"0123");
     assert_eq!(block_on(fs.read(&path("ten"), 8, 10)).unwrap(), b"89");
-    assert!(block_on(fs.read(&path("ten"), 20, 5)).unwrap().is_empty());
+    assert_eq!(
+        block_on(fs.read(&path("ten"), 20, 5)).unwrap(),
+        [] as [u8; 0]
+    );
     assert_eq!(
         block_on(fs.read(&path("missing"), 0, 1)),
         Err(FsError::NotFound)

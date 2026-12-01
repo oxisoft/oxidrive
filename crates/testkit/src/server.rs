@@ -55,8 +55,7 @@ impl MemServer {
         self.lock()
             .collections
             .get(&collection)
-            .map(|c| c.commits.clone())
-            .unwrap_or_default()
+            .map_or_default(|c| c.commits.clone())
     }
 
     /// How many chunk objects a collection stores.

@@ -271,7 +271,7 @@ impl<M: MetaStore + 'static> Fixture<M> {
             path,
             token,
             "application/cbor",
-            body.map(cbor).unwrap_or_default(),
+            body.map_or_default(cbor),
         )
         .await
     }
@@ -1105,11 +1105,11 @@ async fn collections_commits_and_chunks<M: MetaStore + 'static>(mut f: Fixture<M
             .code(),
         ErrorCode::NotFound
     );
-    assert!(
+    assert_eq!(
         f.get("/v1/collections", token.as_deref())
             .await
-            .ok::<Vec<CollectionInfo>>()
-            .is_empty()
+            .ok::<Vec<CollectionInfo>>(),
+        [] as [oxisoft_drive_proto::api::CollectionInfo; 0]
     );
     // After the retention the trash is emptied, its chunk is marked, and it is collected a
     // grace period later.

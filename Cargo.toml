@@ -5,10 +5,9 @@ members = ["crates/*", "xtask"]
 [workspace.package]
 version = "0.2.3"
 edition = "2024"
-rust-version = "1.98.1"
+rust-version = "1.100.1"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/oxisoft/oxidrive"
-homepage = "https://github.com/oxisoft/oxidrive"
 keywords = ["sync", "e2ee", "encryption", "backup", "self-hosted"]
 categories = ["cryptography", "filesystem"]
 
