@@ -127,28 +127,37 @@ mod tests {
 
     #[test]
     fn malformed_report_yields_nothing() {
-        assert!(per_crate(&json!({}), Path::new("/w/crates")).is_empty());
+        assert_eq!(
+            per_crate(&json!({}), Path::new("/w/crates")),
+            [] as [CrateCoverage; 0]
+        );
         let no_name = report(&[json!({ "summary": {} })]);
-        assert!(per_crate(&no_name, Path::new("/w/crates")).is_empty());
+        assert_eq!(
+            per_crate(&no_name, Path::new("/w/crates")),
+            [] as [CrateCoverage; 0]
+        );
     }
 
     #[test]
     fn core_crates_need_ninety_percent() {
-        assert!(failures(&[cov("core", 90, 100)]).is_empty());
+        assert_eq!(failures(&[cov("core", 90, 100)]), [] as [String; 0]);
         let failed = failures(&[cov("crypto", 89, 100)]);
         assert_eq!(failed, vec!["crypto has 89/100 lines covered, needs 90 %"]);
     }
 
     #[test]
     fn other_crates_need_eighty_percent() {
-        assert!(failures(&[cov("server", 80, 100)]).is_empty());
+        assert_eq!(failures(&[cov("server", 80, 100)]), [] as [String; 0]);
         assert_eq!(failures(&[cov("client", 79, 100)]).len(), 1);
     }
 
     #[test]
     fn test_support_crates_and_empty_crates_are_not_gated() {
-        assert!(failures(&[cov("sim", 0, 100), cov("testkit", 1, 100)]).is_empty());
-        assert!(failures(&[cov("core", 0, 0)]).is_empty());
+        assert_eq!(
+            failures(&[cov("sim", 0, 100), cov("testkit", 1, 100)]),
+            [] as [String; 0]
+        );
+        assert_eq!(failures(&[cov("core", 0, 0)]), [] as [String; 0]);
     }
 
     #[test]

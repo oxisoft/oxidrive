@@ -285,7 +285,7 @@ mod tests {
         assert!(pruned[1].prune(0));
         assert!(!pruned[1].prune(0), "already pruned");
         assert!(!pruned[1].prune(5), "no such record");
-        assert!(pruned[1].records().unwrap().is_empty());
+        assert_eq!(pruned[1].records().unwrap(), [] as [NodeRecord; 0]);
         assert!(verify_chain(fixture.collection, None, &pruned, keys(&fixture)).is_ok());
         assert_eq!(pruned[0].records().unwrap().len(), 1);
 

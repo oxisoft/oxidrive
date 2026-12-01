@@ -178,7 +178,6 @@ pub enum Outcome {
 }
 
 /// The program: runs the command line of this process.
-#[must_use]
 pub fn main() -> ExitCode {
     run(
         std::env::args_os(),

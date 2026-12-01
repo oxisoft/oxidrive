@@ -1322,7 +1322,7 @@ mod tests {
     fn a_missing_marker_pauses() {
         let plan = plan_with(&synced_file(), |o| o.marker_present = false);
         assert_eq!(plan.paused, Some(Pause::MarkerMissing));
-        assert!(plan.steps.is_empty());
+        assert_eq!(plan.steps, [] as [Step; 0]);
         let text = format!(
             "{:?}",
             Options {
@@ -1587,7 +1587,7 @@ mod tests {
                 folder: false
             }]
         );
-        assert!(plan.skipped.is_empty());
+        assert_eq!(plan.skipped, [] as [Skipped; 0]);
     }
 
     #[test]

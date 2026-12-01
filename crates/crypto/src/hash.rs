@@ -110,7 +110,7 @@ pub fn gear_table(key: &ChunkingKey) -> Box<[u64; GEAR_TABLE_LEN]> {
     hasher.zeroize();
     let mut table = Box::new([0; GEAR_TABLE_LEN]);
     let mut entry = [0; 8];
-    for slot in table.iter_mut() {
+    for slot in &mut *table {
         reader.fill(&mut entry);
         *slot = u64::from_le_bytes(entry);
     }

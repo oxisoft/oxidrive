@@ -325,12 +325,10 @@ async fn insert_envelopes(
         let (kind, epoch) = (i64::from(envelope.kind), i64::from(envelope.epoch));
         let device = envelope
             .device
-            .map(|device| device.as_bytes().to_vec())
-            .unwrap_or_default();
+            .map_or_default(|device| device.as_bytes().to_vec());
         let collection = envelope
             .collection
-            .map(|collection| collection.as_bytes().to_vec())
-            .unwrap_or_default();
+            .map_or_default(|collection| collection.as_bytes().to_vec());
         sqlx::query!(
             "INSERT INTO envelopes (account, kind, epoch, device, collection, encoded)
              VALUES (?, ?, ?, ?, ?, ?)
