@@ -13,6 +13,8 @@ cargo build --release --locked -p oxisoft-drive-server
 # the program: target/release/oxidrive-server
 ```
 
+With `CARGO_TARGET_DIR` set, the program is in `$CARGO_TARGET_DIR/release/` instead.
+
 ## Configure
 
 One TOML file, by default `/etc/oxidrive/server.toml` (`--config` names another):
@@ -89,6 +91,19 @@ pg_restore = ["/usr/pgsql-18/bin/pg_restore"]
 
 The database password reaches them through `PGPASSWORD`, never on the command line.
 
+The commands get the database URL from the server's config and read or write the dump on
+stdin and stdout, so they can run in a container too. The container must reach the
+database at that same URL, for example through the host network:
+
+```toml
+[backup]
+pg_dump = ["podman", "run", "--rm", "-i", "--network=host", "-e", "PGPASSWORD", "docker.io/library/postgres:18", "pg_dump"]
+pg_restore = ["podman", "run", "--rm", "-i", "--network=host", "-e", "PGPASSWORD", "docker.io/library/postgres:18", "pg_restore"]
+```
+
+`podman exec` into the database's own container works only if the URL names an address
+that is valid inside that container as well.
+
 ### Limits
 
 Rate limits and session lengths have tested defaults. Change them only for a reason:
@@ -136,6 +151,9 @@ oxidrive-server user disable 3f2a                            # signs its devices
 oxidrive-server user enable 3f2a
 oxidrive-server user delete 3f2a                             # only a disabled account
 ```
+
+An invite is not an account yet: the account is created when a device signs up with the
+code, and only then shows in `user list`.
 
 Accounts have no names on the server, only IDs. The label is your own note, given with the
 invite. An account ID can be shortened to any unique start, as with git.
@@ -199,8 +217,9 @@ Restore into an **empty** server: an empty data directory, and with PostgreSQL a
 database. Stop the server first.
 
 1. Stop the server.
-2. Move the old data directory away (or drop and recreate the PostgreSQL database), so the
-   target is empty. Keep the old data until the restore is checked.
+2. Move the old data directory away (or drop and recreate the PostgreSQL database, or
+   point the config at a new empty one), so the target is empty. Keep the old data until
+   the restore is checked.
 3. Restore:
 
    ```sh
