@@ -34,6 +34,7 @@ rustup) and these tools: `cargo-nextest`, `cargo-llvm-cov`, `cargo-deny`, `cargo
 cargo xtask ci     # exactly what CI runs; must pass with zero warnings
 cargo xtask test   # lints and tests only
 cargo xtask deny   # vulnerability, licence and source check
+cargo xtask stress # long-running stress tests (#[ignore]), run nightly by CI
 ```
 
 ## License
