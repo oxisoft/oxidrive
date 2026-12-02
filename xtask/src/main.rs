@@ -7,6 +7,7 @@
 //! | `ci`   | every check, including the coverage gate (Linux CI job) |
 //! | `test` | lints and tests only (macOS and Windows CI jobs) |
 //! | `deny` | the dependency advisory, licence and source check (daily CI job) |
+//! | `stress` | the long-running stress tests marked `#[ignore]` (daily CI job) |
 //! | `sim`  | the deterministic simulator, optimised: `--seed N` replays a run, `--runs K [--from S]` searches (options as `oxidrive-sim`) |
 //! | `sqlx-prepare` | rewrites the store crates' compile-time query data (`.sqlx/`) |
 //!
@@ -27,7 +28,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <ci | test | deny | sim [options] | sqlx-prepare>";
+const USAGE: &str = "usage: cargo xtask <ci | test | deny | stress | sim [options] | sqlx-prepare>";
 const COVERAGE_JSON: &str = "target/llvm-cov/summary.json";
 
 fn main() -> ExitCode {
@@ -37,6 +38,7 @@ fn main() -> ExitCode {
         Some("ci") => ci(&root),
         Some("test") => test(&root),
         Some("deny") => deny(&root),
+        Some("stress") => stress(&root),
         Some("sim") => sim(&root, &env::args().skip(2).collect::<Vec<_>>()),
         Some("sqlx-prepare") => db::Postgres::start()
             .and_then(|postgres| db::sqlx_prepare(&root, &postgres, db::Prepare::Write)),
@@ -113,6 +115,26 @@ fn test(root: &Path) -> Result<(), Error> {
 
 fn deny(root: &Path) -> Result<(), Error> {
     cargo(root, "deny", &["deny", "--all-features", "check"], &[])
+}
+
+/// Runs only the tests marked `#[ignore]` (long-running stress, e.g. the sync-engine model's
+/// `long_scenarios`, about 25 s). The PostgreSQL tests are not ignored, so no database is
+/// needed.
+fn stress(root: &Path) -> Result<(), Error> {
+    cargo(
+        root,
+        "stress",
+        &[
+            "nextest",
+            "run",
+            "--workspace",
+            "--all-features",
+            "--locked",
+            "--run-ignored",
+            "only",
+        ],
+        &[("NEXTEST_PROFILE", "ci")],
+    )
 }
 
 /// Runs the simulator binary, optimised, with the given options.
