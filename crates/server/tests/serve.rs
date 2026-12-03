@@ -61,6 +61,10 @@ fn write_certificate(cert: &Path, key: &Path) -> CertificateDer<'static> {
 }
 
 fn install_provider() {
+    #[expect(
+        deprecated,
+        reason = "ring provider deprecated in rustls 0.23.48 (no post-quantum kx)"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
