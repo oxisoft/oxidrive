@@ -88,6 +88,10 @@ pub fn prepare(trusted: usize, tls: Option<(&Path, &Path)>, extra: &str) -> Prep
 
 /// Starts serving a prepared server; needs a tokio runtime.
 pub async fn start(prepared: &Prepared) -> TestServer {
+    #[expect(
+        deprecated,
+        reason = "ring provider deprecated in rustls 0.23.48 (no post-quantum kx)"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let store = SqliteStore::open(&prepared.config.sqlite_path())
         .await

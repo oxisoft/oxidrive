@@ -37,6 +37,10 @@ pub enum TlsError {
 }
 
 /// The crypto provider: ring, as sqlx uses.
+#[expect(
+    deprecated,
+    reason = "ring provider deprecated in rustls 0.23.48 (no post-quantum kx)"
+)]
 fn provider() -> CryptoProvider {
     rustls::crypto::ring::default_provider()
 }

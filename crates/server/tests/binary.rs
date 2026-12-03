@@ -121,6 +121,10 @@ fn sigterm_lets_a_long_poll_finish_and_exits_0() {
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     // reqwest's TLS needs a crypto provider, even for plain HTTP.
+    #[expect(
+        deprecated,
+        reason = "ring provider deprecated in rustls 0.23.48 (no post-quantum kx)"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let http = reqwest::Client::new();
     let created: PairingCreated = runtime.block_on(async {
@@ -183,6 +187,10 @@ async fn served_certificate(
     for root in roots {
         store.add(root.clone()).unwrap();
     }
+    #[expect(
+        deprecated,
+        reason = "ring provider deprecated in rustls 0.23.48 (no post-quantum kx)"
+    )]
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

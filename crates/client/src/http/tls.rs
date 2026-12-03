@@ -54,6 +54,10 @@ pub fn key_pin(certificate: &CertificateDer<'_>) -> Result<[u8; 32], ApiError> {
     Ok(Sha256::digest(parsed.subject_public_key_info().as_ref()).into())
 }
 
+#[expect(
+    deprecated,
+    reason = "ring provider deprecated in rustls 0.23.48 (no post-quantum kx)"
+)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
