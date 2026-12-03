@@ -147,8 +147,9 @@ impl<'b, C> Decode<'b, C> for SecretBytes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::rng;
+    use crate::test_util::{damaged, rng};
     use oxisoft_drive_crypto::keys::{AccountSigningKey, DeviceIdentity};
+    use proptest::prelude::*;
 
     #[test]
     fn auth_messages_bind_origin_nonce_and_device() {
@@ -208,5 +209,23 @@ mod tests {
             PairingCode::from_bytes(&[0xff]),
             Err(ProtoError::Decode(_))
         ));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        /// A damaged scanned code is an error, never a panic.
+        #[test]
+        fn damaged_codes_never_panic(bytes in damaged({
+            let mut rng = rng(2);
+            let identity = DeviceIdentity::generate(&mut rng);
+            PairingCode::new(
+                "https://drive.example".into(),
+                PairingId::random(&mut rng),
+                keys_hash(&identity.verifying_key(), &identity.kem_public_key()),
+                &PairingSecret::generate(&mut rng),
+            ).to_bytes()
+        })) {
+            let _ = PairingCode::from_bytes(&bytes);
+        }
     }
 }

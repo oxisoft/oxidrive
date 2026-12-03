@@ -92,6 +92,7 @@ impl<'b, C> Decode<'b, C> for Name {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{damaged, random_bytes};
     use proptest::prelude::*;
 
     fn reason(name: &str) -> NameError {
@@ -157,6 +158,22 @@ mod tests {
                 prop_assert_eq!(minicbor::decode::<Name>(&bytes).unwrap(), valid.clone());
                 prop_assert_eq!(Name::new(valid.as_str()).unwrap(), valid);
             }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        /// Hostile bytes produce errors, never panics.
+        #[test]
+        fn random_bytes_never_panic(bytes in random_bytes()) {
+            let _ = minicbor::decode::<Name>(&bytes);
+        }
+
+        #[test]
+        fn damaged_names_never_panic(bytes in damaged(
+            minicbor::to_vec(Name::new("Café 名前 ünïcødé.txt").unwrap()).unwrap()
+        )) {
+            let _ = minicbor::decode::<Name>(&bytes);
         }
     }
 }

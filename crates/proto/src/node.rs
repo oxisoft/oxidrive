@@ -207,9 +207,10 @@ fn aad(context: &RecordContext, node: NodeId) -> Vec<u8> {
 pub(crate) mod tests {
     use super::*;
     use crate::DeviceId;
-    use crate::test_util::rng;
+    use crate::test_util::{damaged, random_bytes, rng};
     use oxisoft_drive_crypto::hash;
     use oxisoft_drive_crypto::keys::CollectionKey;
+    use proptest::prelude::*;
 
     pub(crate) fn file_payload(name: &str, chunks: &[&[u8]]) -> NodePayload {
         NodePayload {
@@ -399,5 +400,53 @@ pub(crate) mod tests {
             Err(ProtoError::UnsupportedFormat(9))
         );
         assert_eq!(padded_len(u32::MAX), None);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+        /// Hostile bytes produce errors, never panics.
+        #[test]
+        fn random_bytes_never_panic(bytes in random_bytes()) {
+            let _ = minicbor::decode::<NodeRecord>(&bytes);
+            let _ = minicbor::decode::<NodePayload>(&bytes);
+            let _ = minicbor::decode::<NodeKind>(&bytes);
+            let _ = minicbor::decode::<FileInfo>(&bytes);
+            let _ = minicbor::decode::<ChunkRef>(&bytes);
+        }
+
+        /// A record that decrypts fine but holds hostile plaintext (a malicious device with
+        /// the collection key): the length, padding and payload parsing never panic.
+        #[test]
+        fn forged_plaintexts_never_panic(plaintext in random_bytes()) {
+            let key = CollectionKey::generate(&mut rng(6), 1).meta();
+            let _ = forge(&key, &plaintext).open(&key, &context());
+            let _ = forge(&key, &framed(&plaintext, 0)).open(&key, &context());
+        }
+
+        #[test]
+        fn damaged_payloads_never_panic(encoded in damaged(
+            cbor::to_vec(&file_payload("photo.jpg", &[b"one", b"two"]))
+        )) {
+            let key = CollectionKey::generate(&mut rng(6), 1).meta();
+            let _ = minicbor::decode::<NodePayload>(&encoded);
+            let _ = forge(&key, &framed(&encoded, 0)).open(&key, &context());
+        }
+
+        #[test]
+        fn damaged_records_never_panic(bytes in damaged({
+            let key = CollectionKey::generate(&mut rng(6), 1).meta();
+            cbor::to_vec(&NodeRecord::seal(
+                NodeId::from_bytes([1; 16]),
+                &file_payload("f", &[b"c"]),
+                &key,
+                &mut rng(7),
+                &context(),
+            ).unwrap())
+        })) {
+            let key = CollectionKey::generate(&mut rng(6), 1).meta();
+            if let Ok(record) = minicbor::decode::<NodeRecord>(&bytes) {
+                let _ = record.open(&key, &context());
+            }
+        }
     }
 }

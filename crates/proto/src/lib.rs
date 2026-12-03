@@ -38,10 +38,39 @@ pub use signed::{Signable, Signed};
 
 #[cfg(test)]
 mod test_util {
+    use proptest::prelude::*;
+    use proptest::sample::Index;
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
 
     pub(crate) fn rng(seed: u8) -> ChaCha20Rng {
         ChaCha20Rng::from_seed([seed; 32])
+    }
+
+    /// Hostile input for never-panic tests: up to 512 arbitrary bytes.
+    pub(crate) fn random_bytes() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(any::<u8>(), 0..512)
+    }
+
+    /// A valid encoding damaged the way a hostile peer might: up to four bytes flipped,
+    /// then possibly cut short. Damaged inputs get past the first CBOR header and reach
+    /// the deeper decoding paths that random bytes rarely hit.
+    pub(crate) fn damaged(valid: Vec<u8>) -> impl Strategy<Value = Vec<u8>> {
+        assert!(!valid.is_empty(), "damaged() needs a non-empty encoding");
+        (
+            prop::collection::vec((any::<Index>(), 1..=u8::MAX), 0..4),
+            any::<Option<Index>>(),
+        )
+            .prop_map(move |(flips, cut)| {
+                let mut bytes = valid.clone();
+                for (at, mask) in flips {
+                    let at = at.index(bytes.len());
+                    bytes[at] ^= mask;
+                }
+                if let Some(cut) = cut {
+                    bytes.truncate(cut.index(bytes.len()));
+                }
+                bytes
+            })
     }
 }
