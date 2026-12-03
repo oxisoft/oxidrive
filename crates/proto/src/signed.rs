@@ -119,8 +119,9 @@ impl<T> fmt::Debug for Signed<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::rng;
+    use crate::test_util::{damaged, random_bytes, rng};
     use oxisoft_drive_crypto::CryptoError;
+    use proptest::prelude::*;
 
     #[derive(Debug, PartialEq, Encode, Decode)]
     #[cbor(map)]
@@ -185,5 +186,35 @@ mod tests {
             garbage.decode_unverified(),
             Err(ProtoError::Decode(_))
         ));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        /// Hostile bytes produce errors, never panics, both as the outer `Signed` and as the
+        /// signed bytes inside it.
+        #[test]
+        fn random_bytes_never_panic(bytes in random_bytes()) {
+            let _ = minicbor::decode::<Signed<Note>>(&bytes);
+            let key = SigningKey::generate(&mut rng(5));
+            let inner = Signed::<Note> {
+                signature: key.sign(Note::CONTEXT, &bytes),
+                bytes,
+                kind: PhantomData,
+            };
+            let _ = inner.decode_unverified();
+            let _ = inner.verify(&key.verifying_key());
+        }
+
+        #[test]
+        fn damaged_signed_never_panic(bytes in damaged(
+            minicbor::to_vec(Signed::sign(&SigningKey::generate(&mut rng(6)), &note("hello")))
+                .unwrap()
+        )) {
+            if let Ok(signed) = minicbor::decode::<Signed<Note>>(&bytes) {
+                let _ = signed.decode_unverified();
+                let _ = signed.verify(&SigningKey::generate(&mut rng(6)).verifying_key());
+                let _ = signed.hash();
+            }
+        }
     }
 }

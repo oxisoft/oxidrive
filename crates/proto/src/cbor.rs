@@ -70,3 +70,35 @@ pub(crate) fn to_vec<T: minicbor::Encode<()>>(value: &T) -> Vec<u8> {
     let _ = minicbor::encode(value, &mut out);
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::random_bytes;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        /// The crypto-type decoders reject hostile bytes (wrong length, invalid point,
+        /// wrong CBOR type) with an error, never a panic.
+        #[test]
+        fn random_bytes_never_panic(bytes in random_bytes()) {
+            let _ = fixed::<32>(&mut Decoder::new(&bytes));
+            let _ = verifying_key::decode(&mut Decoder::new(&bytes), &mut ());
+            let _ = signature::decode(&mut Decoder::new(&bytes), &mut ());
+            let _ = kem_key::decode(&mut Decoder::new(&bytes), &mut ());
+        }
+
+        /// Byte strings of every length up to a little past the KEM key size reach the
+        /// key parsers themselves, not just the CBOR header check.
+        #[test]
+        fn byte_strings_never_panic(key in prop::collection::vec(any::<u8>(), 0..1300)) {
+            let mut bytes = Vec::new();
+            Encoder::new(&mut bytes).bytes(&key).unwrap();
+            let _ = fixed::<32>(&mut Decoder::new(&bytes));
+            let _ = verifying_key::decode(&mut Decoder::new(&bytes), &mut ());
+            let _ = signature::decode(&mut Decoder::new(&bytes), &mut ());
+            let _ = kem_key::decode(&mut Decoder::new(&bytes), &mut ());
+        }
+    }
+}

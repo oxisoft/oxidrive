@@ -185,8 +185,9 @@ pub struct Version {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::rng;
+    use crate::test_util::{damaged, random_bytes, rng};
     use oxisoft_drive_crypto::keys::DeviceIdentity;
+    use proptest::prelude::*;
 
     #[test]
     fn random_ids_round_trip_and_print_hex() {
@@ -246,5 +247,34 @@ mod tests {
         };
         let bytes = minicbor::to_vec(version).unwrap();
         assert_eq!(minicbor::decode::<Version>(&bytes).unwrap(), version);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        /// Hostile bytes produce errors, never panics.
+        #[test]
+        fn random_bytes_never_panic(bytes in random_bytes()) {
+            let _ = minicbor::decode::<AccountId>(&bytes);
+            let _ = minicbor::decode::<CollectionId>(&bytes);
+            let _ = minicbor::decode::<NodeId>(&bytes);
+            let _ = minicbor::decode::<PairingId>(&bytes);
+            let _ = minicbor::decode::<LeaseId>(&bytes);
+            let _ = minicbor::decode::<DeviceId>(&bytes);
+            let _ = minicbor::decode::<ChunkId>(&bytes);
+            let _ = minicbor::decode::<CommitHash>(&bytes);
+            let _ = minicbor::decode::<ContentHash>(&bytes);
+            let _ = minicbor::decode::<RecordHash>(&bytes);
+            let _ = minicbor::decode::<CertificateHash>(&bytes);
+            let _ = minicbor::decode::<KeysHash>(&bytes);
+            let _ = minicbor::decode::<Version>(&bytes);
+        }
+
+        #[test]
+        fn damaged_versions_never_panic(bytes in damaged(minicbor::to_vec(Version {
+            device: DeviceId::from_bytes([7; 16]),
+            counter: 300,
+        }).unwrap())) {
+            let _ = minicbor::decode::<Version>(&bytes);
+        }
     }
 }

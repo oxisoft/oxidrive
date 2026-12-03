@@ -791,5 +791,46 @@ mod tests {
             let _ = minicbor::decode::<crate::NodeRecord>(&bytes);
             let _ = crate::PairingCode::from_bytes(&bytes);
         }
+
+        /// The same for every other message the client reads or the server accepts.
+        #[test]
+        fn random_bytes_never_panic_all_messages(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+            let _ = minicbor::decode::<ServerInfo>(&bytes);
+            let _ = minicbor::decode::<Limits>(&bytes);
+            let _ = minicbor::decode::<ChallengeRequest>(&bytes);
+            let _ = minicbor::decode::<Challenge>(&bytes);
+            let _ = minicbor::decode::<SessionRequest>(&bytes);
+            let _ = minicbor::decode::<Session>(&bytes);
+            let _ = minicbor::decode::<AccountCreated>(&bytes);
+            let _ = minicbor::decode::<Devices>(&bytes);
+            let _ = minicbor::decode::<PutDevices>(&bytes);
+            let _ = minicbor::decode::<Keys>(&bytes);
+            let _ = minicbor::decode::<PutKeys>(&bytes);
+            let _ = minicbor::decode::<PairingRequest>(&bytes);
+            let _ = minicbor::decode::<PairingCreated>(&bytes);
+            let _ = minicbor::decode::<PairingApproval>(&bytes);
+            let _ = minicbor::decode::<MacBytes>(&bytes);
+            let _ = minicbor::decode::<Recovery>(&bytes);
+            let _ = minicbor::decode::<CreateCollection>(&bytes);
+            let _ = minicbor::decode::<PatchCollection>(&bytes);
+            let _ = minicbor::decode::<CollectionInfo>(&bytes);
+            let _ = minicbor::decode::<Head>(&bytes);
+            let _ = minicbor::decode::<AppendCommit>(&bytes);
+            let _ = minicbor::decode::<AppendResult>(&bytes);
+            let _ = minicbor::decode::<MissingRequest>(&bytes);
+            let _ = minicbor::decode::<Missing>(&bytes);
+            let _ = minicbor::decode::<ErrorCode>(&bytes);
+        }
+
+        /// Damaged valid messages reach past the first header into nested decoders.
+        #[test]
+        fn damaged_commits_message_never_panics(bytes in crate::test_util::damaged(
+            minicbor::to_vec(Commits {
+                commits: vec![fixture().commit],
+                more: false,
+            }).unwrap()
+        )) {
+            let _ = minicbor::decode::<Commits>(&bytes);
+        }
     }
 }

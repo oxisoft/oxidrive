@@ -215,8 +215,9 @@ mod tests {
     use super::*;
     use crate::NodeId;
     use crate::node::tests::{context, file_payload};
-    use crate::test_util::rng;
+    use crate::test_util::{damaged, random_bytes, rng};
     use oxisoft_drive_crypto::keys::CollectionKey;
+    use proptest::prelude::*;
 
     struct Fixture {
         device: SigningKey,
@@ -427,5 +428,40 @@ mod tests {
             ..Commit::create(&fixture.device, &draft, &[])
         };
         assert!(matches!(broken.records(), Err(ProtoError::Decode(_))));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+        /// Hostile bytes produce errors, never panics.
+        #[test]
+        fn random_bytes_never_panic(bytes in random_bytes()) {
+            let _ = minicbor::decode::<CommitHeader>(&bytes);
+            let _ = minicbor::decode::<RecordSlot>(&bytes);
+            let _ = minicbor::decode::<Commit>(&bytes);
+            let _ = minicbor::decode::<Signed<CommitHeader>>(&bytes);
+            let fixture = chain(1);
+            let commit = Commit {
+                records: vec![RecordSlot::Present(bytes)],
+                ..fixture.commits[0].clone()
+            };
+            let _ = commit.records();
+            let _ = verify_chain(fixture.collection, None, &[commit], keys(&fixture));
+        }
+
+        /// A damaged commit from the server goes through decode, chain verification and
+        /// record decoding without panicking.
+        #[test]
+        fn damaged_commits_never_panic(bytes in damaged(
+            minicbor::to_vec(&chain(2).commits[1]).unwrap()
+        )) {
+            if let Ok(commit) = minicbor::decode::<Commit>(&bytes) {
+                let fixture = chain(2);
+                let previous = Some((1, fixture.commits[0].hash()));
+                let commits = std::slice::from_ref(&commit);
+                let _ = verify_chain(fixture.collection, previous, commits, keys(&fixture));
+                let _ = commit.records();
+                let _ = commit.hash();
+            }
+        }
     }
 }

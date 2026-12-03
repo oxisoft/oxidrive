@@ -97,8 +97,9 @@ fn push_optional(aad: &mut Vec<u8>, id: Option<&[u8; 16]>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::rng;
+    use crate::test_util::{damaged, random_bytes, rng};
     use oxisoft_drive_crypto::keys::{AccountKey, CollectionKey};
+    use proptest::prelude::*;
 
     fn envelope(kind: EnvelopeKind) -> Envelope {
         Envelope {
@@ -180,5 +181,25 @@ mod tests {
                 .unwrap::<CollectionKey>(&moved.aad(account_id), &moved.wrapped)
                 .is_err()
         );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        /// Hostile bytes produce errors, never panics.
+        #[test]
+        fn random_bytes_never_panic(bytes in random_bytes()) {
+            let _ = minicbor::decode::<Envelope>(&bytes);
+            let _ = minicbor::decode::<EnvelopeKind>(&bytes);
+        }
+
+        #[test]
+        fn damaged_envelopes_never_panic(bytes in damaged(minicbor::to_vec(Envelope {
+            device: Some(DeviceId::from_bytes([3; 16])),
+            ..envelope(EnvelopeKind::AccountKeyToDevice)
+        }).unwrap())) {
+            if let Ok(envelope) = minicbor::decode::<Envelope>(&bytes) {
+                let _ = envelope.aad(AccountId::from_bytes([1; 16]));
+            }
+        }
     }
 }

@@ -251,9 +251,10 @@ impl Signable for HeadAttestation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::rng;
+    use crate::test_util::{damaged, random_bytes, rng};
     use oxisoft_drive_crypto::hash;
     use oxisoft_drive_crypto::keys::{AccountKey, AccountSigningKey, DeviceIdentity};
+    use proptest::prelude::*;
 
     struct Account {
         id: AccountId,
@@ -423,5 +424,62 @@ mod tests {
         };
         let signed = Signed::sign(device.signing_key(), &attestation);
         assert_eq!(signed.verify(&device.verifying_key()).unwrap(), attestation);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+        /// Hostile bytes produce errors, never panics.
+        #[test]
+        fn random_bytes_never_panic(bytes in random_bytes()) {
+            let _ = minicbor::decode::<DeviceCertificate>(&bytes);
+            let _ = minicbor::decode::<DeviceEntry>(&bytes);
+            let _ = minicbor::decode::<DeviceList>(&bytes);
+            let _ = minicbor::decode::<KemKeyPublication>(&bytes);
+            let _ = minicbor::decode::<HeadAttestation>(&bytes);
+            let _ = minicbor::decode::<Signed<DeviceCertificate>>(&bytes);
+            let _ = minicbor::decode::<Signed<DeviceList>>(&bytes);
+            let _ = minicbor::decode::<Signed<KemKeyPublication>>(&bytes);
+            let _ = minicbor::decode::<Signed<HeadAttestation>>(&bytes);
+        }
+
+        /// A damaged signed certificate goes through every step a client takes with one
+        /// from the server: decode, peek, verify, open the name.
+        #[test]
+        fn damaged_certificates_never_panic(bytes in damaged({
+            let account = account(7);
+            minicbor::to_vec(Signed::sign(
+                account.signing.signing_key(),
+                &certificate(&account, 8, "phone"),
+            )).unwrap()
+        })) {
+            let account = account(7);
+            if let Ok(signed) = minicbor::decode::<Signed<DeviceCertificate>>(&bytes) {
+                let _ = DeviceCertificate::verify(
+                    &signed,
+                    account.id,
+                    &account.signing.verifying_key(),
+                );
+                if let Ok(certificate) = signed.decode_unverified() {
+                    let _ = certificate.name(&account.key.meta());
+                }
+            }
+        }
+
+        #[test]
+        fn damaged_device_lists_never_panic(bytes in damaged({
+            let account = account(9);
+            minicbor::to_vec(DeviceList {
+                format: DEVICE_FORMAT,
+                account: account.id,
+                version: 3,
+                devices: vec![DeviceEntry {
+                    device: DeviceId::from_bytes([1; 16]),
+                    certificate: CertificateHash(hash::hash(b"c")),
+                }],
+                revoked: vec![DeviceId::from_bytes([2; 16])],
+            }).unwrap()
+        })) {
+            let _ = minicbor::decode::<DeviceList>(&bytes);
+        }
     }
 }
