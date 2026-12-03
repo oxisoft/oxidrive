@@ -18,6 +18,12 @@ formats, the sync engine, the server and a headless daemon with a CLI. Nothing i
 | `oxisoft-drive-client` | client runtime: file system, watcher, network, index, keystores |
 | `oxisoft-drive-daemon` | `oxidrived` background sync daemon and `oxidrive` CLI |
 | `oxisoft-drive-server` | `oxidrive-server` |
+| `oxisoft-drive-server-store` | server metadata store interface, shared by the SQLite and PostgreSQL backends |
+| `oxisoft-drive-server-sqlite` | SQLite metadata store |
+| `oxisoft-drive-server-postgres` | PostgreSQL metadata store |
+| `oxisoft-drive-sim` | deterministic simulator: several devices, long random timelines, injected failures, invariant checks |
+| `oxisoft-drive-testkit` | test support: test implementations of every trait, generators, invariant checks |
+| `oxisoft-drive-it` | integration tests: server and daemons in containers, random data, full verification |
 
 ## Running a server
 
