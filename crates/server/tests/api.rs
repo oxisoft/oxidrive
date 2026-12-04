@@ -1292,11 +1292,7 @@ async fn over_a_real_socket() {
         .unwrap();
     });
     // reqwest's TLS (used by the serve tests) needs a crypto provider, even for plain HTTP.
-    #[expect(
-        deprecated,
-        reason = "ring provider deprecated in rustls 0.23.48 (no post-quantum kx)"
-    )]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let http = reqwest::Client::new();
     let url = |path: &str| format!("http://{address}{path}");
 
