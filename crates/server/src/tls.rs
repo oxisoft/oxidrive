@@ -1,4 +1,4 @@
-//! TLS when the server terminates it itself (G4, server binary §3): TLS 1.3 only, on ring,
+//! TLS when the server terminates it itself (G4, server binary §3): TLS 1.3 only, on aws-lc-rs,
 //! with a certificate that can be replaced while the server runs (a Let's Encrypt renewal).
 
 use std::path::PathBuf;
@@ -36,13 +36,9 @@ pub enum TlsError {
     Key(String),
 }
 
-/// The crypto provider: ring, as sqlx uses.
-#[expect(
-    deprecated,
-    reason = "ring provider deprecated in rustls 0.23.48 (no post-quantum kx)"
-)]
+/// The crypto provider: aws-lc-rs, as sqlx uses; X25519MLKEM768 (post-quantum) is the first key exchange (DR-33).
 fn provider() -> CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 /// Reads the certificate chain and key and checks they belong together.
@@ -162,5 +158,20 @@ impl ResolvesServerCert for Resolver {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DR-33: the server offers post-quantum key exchange first.
+    #[test]
+    fn provider_prefers_post_quantum_key_exchange() {
+        let groups = provider().kx_groups;
+        assert_eq!(
+            groups.first().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
     }
 }

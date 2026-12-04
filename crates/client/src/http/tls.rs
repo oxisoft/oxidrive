@@ -54,12 +54,8 @@ pub fn key_pin(certificate: &CertificateDer<'_>) -> Result<[u8; 32], ApiError> {
     Ok(Sha256::digest(parsed.subject_public_key_info().as_ref()).into())
 }
 
-#[expect(
-    deprecated,
-    reason = "ring provider deprecated in rustls 0.23.48 (no post-quantum kx)"
-)]
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// The TLS configuration for `trust`, offering HTTP/2 and HTTP/1.1.
@@ -152,5 +148,20 @@ impl ServerCertVerifier for Pinned {
         self.provider
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DR-33: the client offers post-quantum key exchange first.
+    #[test]
+    fn provider_prefers_post_quantum_key_exchange() {
+        let groups = &provider().kx_groups;
+        assert_eq!(
+            groups.first().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
     }
 }

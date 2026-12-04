@@ -56,8 +56,6 @@ skip = [
   { crate = "crypto-common@0.1.6", reason = "RustCrypto 0.10 line via sha1 0.10 (axum and tungstenite websockets) while ed25519-dalek and hpke use 0.11; remove once they update" },
   { crate = "cpufeatures@0.2.17", reason = "RustCrypto 0.10 line via sha1 0.10 (axum and tungstenite websockets) while ed25519-dalek and hpke use 0.11; remove once they update" },
   { crate = "hashbrown@0.16.1", reason = "sqlx-core 0.9.0 and its hashlink use hashbrown 0.16 while indexmap uses 0.17; server crates only, remove once sqlx updates" },
-  { crate = "getrandom@0.2.17", reason = "ring 0.17 (rustls for sqlx's PostgreSQL TLS) still uses getrandom 0.2; remove once ring updates" },
-  { crate = "windows-sys@0.52.0", reason = "ring 0.17 (rustls for sqlx's PostgreSQL TLS) still uses windows-sys 0.52; remove once ring updates" },
   { crate = "rand@0.9.5", reason = "governor 0.10.4 and tungstenite 0.29 (axum's WebSockets) still use rand 0.9 while sqlx-postgres and our code use 0.10; remove once they update" },
   { crate = "rand_core@0.9.5", reason = "comes with rand 0.9 (governor, tungstenite), see above" },
   { crate = "rand_chacha@0.9.0", reason = "comes with rand 0.9 (governor, tungstenite), see above" },
