@@ -19,7 +19,7 @@ pub(crate) const POSTGRES_URL_VAR: &str = "OXIDRIVE_TEST_POSTGRES_URL";
 /// `pg_restore` from (server binary J2): the tool's name is appended to it.
 pub(crate) const PG_TOOLS_VAR: &str = "OXIDRIVE_TEST_PG_TOOLS";
 /// The PostgreSQL image for local runs: the version CI uses.
-const POSTGRES_IMAGE: &str = "docker.io/library/postgres:18.6-alpine";
+const POSTGRES_IMAGE: &str = "docker.io/library/postgres:18.7-alpine";
 /// Only for the throwaway local server, bound to 127.0.0.1.
 const LOCAL_PASSWORD: &str = "oxidrive-local";
 
