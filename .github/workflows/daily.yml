@@ -45,3 +45,61 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       - run: cargo xtask stress
+
+  # The client library on the mobile targets: aws-lc-sys (TLS provider, DR-33) has no
+  # pregenerated bindings for every one of them, so this proves what each target needs
+  # (docs/tls-provider.md). Library only: nothing links, no app or SDK packaging yet.
+  mobile-ios:
+    name: client lib (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-ios, aarch64-apple-ios-sim]
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - run: rustup target add "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - run: cargo build --locked -p oxisoft-drive-client --lib --target "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+
+  mobile-android:
+    name: client lib (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-linux-android, x86_64-linux-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - run: rustup target add "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      # The runner's NDK clang for API 24 (Android 7) as the C compiler of aws-lc-sys and the
+      # bundled SQLite.
+      - name: cargo build (NDK)
+        run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          var="${TARGET//-/_}"
+          export "CC_${var}=$bin/${TARGET}24-clang"
+          export "AR_${var}=$bin/llvm-ar"
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo build --locked -p oxisoft-drive-client --lib --target "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
