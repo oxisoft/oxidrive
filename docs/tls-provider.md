@@ -30,9 +30,21 @@ dependency tree.
   (x86_64, aarch64), Windows MSVC (x86_64, aarch64) and Android aarch64, and then builds with
   the `cc` crate: no cmake, no bindgen. On Windows rustls enables `prebuilt-nasm`, so nasm is
   not needed either. CI (Linux, macOS, Windows) proves the desktop targets.
-- Not proven yet: iOS and Android x86_64 have no pregenerated bindings in aws-lc-sys 0.47, so
-  those builds may need cmake (and bindgen/libclang) when the mobile clients start. Check this
-  in the first mobile build ticket.
+- Mobile targets (DR-37, 2026-12-05): the Daily workflow builds `oxisoft-drive-client --lib`
+  for `aarch64-apple-ios`, `aarch64-apple-ios-sim` (macOS runner, Xcode clang),
+  `aarch64-linux-android` and `x86_64-linux-android` (Linux runner, NDK clang for API 24 as
+  `CC_<target>`, `llvm-ar` as `AR_<target>`). All four are green with no extra install step:
+  - Android aarch64 uses its own pregenerated bindings; iOS, the iOS simulator and Android
+    x86_64 use aws-lc-sys's `universal` pregenerated bindings, so bindgen/libclang is not needed.
+  - With bindings pregenerated, aws-lc-sys 0.47 picks its `cc` builder (`get_builder` in
+    `builder/main.rs`: static build, no libssl, no `AWS_LC_SYS_CMAKE_BUILDER`/`NO_ASM`), so
+    cmake is not needed either. The `cmake` crate is compiled as a build dependency but not
+    used. (The runner images do ship cmake and libclang; the selection logic, not their
+    absence, is what shows they are unused.)
+  - What a target does need: the Rust target (`rustup target add`) and a C compiler for it
+    (Xcode on macOS, the Android NDK; the bundled SQLite of sqlx needs the same).
+  - Library only: nothing is linked into an app yet, so app packaging (cargo-ndk, xcframework)
+    is the mobile client's own work.
 - Cost: a C library (AWS-LC) compiled in, so a longer clean build and a somewhat larger
   binary than ring. Acceptable for the post-quantum default.
 
