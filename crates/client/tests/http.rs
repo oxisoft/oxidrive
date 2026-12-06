@@ -6,16 +6,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxisoft_drive_client::http::{Api, ApiError, HttpServer, Session, Trust, key_pin};
+use oxisoft_drive_client::http::{
+    Api, ApiError, Events, HttpServer, Notice, Session, Trust, key_pin,
+};
 use oxisoft_drive_core::{ServerApi, ServerError};
 use oxisoft_drive_crypto::hash::Digest;
 use oxisoft_drive_crypto::keys::DeviceIdentity;
 use oxisoft_drive_proto::api::{
-    CreateCollection, ErrorCode, PairingRequest, PairingState, PatchCollection,
+    CreateAccount, CreateCollection, ErrorCode, MacBytes, PairingApproval, PairingRequest,
+    PairingState, PatchCollection, PutDevices, PutKeys,
 };
 use oxisoft_drive_proto::{
     AccountId, ChunkId, CollectionId, CommitHash, DEVICE_FORMAT, Envelope, EnvelopeKind,
-    HeadAttestation, LeaseId, PairingId, Signed,
+    HeadAttestation, KemKeyPublication, LeaseId, PairingId, Signed,
 };
 use oxisoft_drive_testkit::http_server::{Prepared, certificate, device_key, prepare, start, stop};
 use oxisoft_drive_testkit::{ACCOUNT, COLLECTION};
@@ -300,6 +303,255 @@ fn sessions_renew_and_errors_map_for_the_engine() {
 fn session_of_unknown(prepared: &Prepared) -> Arc<Session> {
     let api = Api::new(&prepared.origin, Trust::System).unwrap();
     Session::new(api, device_key(9))
+}
+
+#[test]
+#[expect(clippy::too_many_lines, reason = "one walk through every write call")]
+fn account_device_key_and_pairing_writes_reach_the_server() {
+    // DR-42: the write calls the walk above leaves out. Requests built from what the
+    // server hands out, so each one reaches its handler and the refusal comes back typed.
+    let prepared = prepare(1, None, "");
+    runtime().block_on(async {
+        let server = start(&prepared).await;
+        let session = session(&prepared, 0);
+        let api = session.api().clone();
+        let token = session.token().await.unwrap();
+        let devices = api.devices(&token).await.unwrap();
+        let keys = api.keys(&token).await.unwrap();
+        let certificate = devices.certificates[0].clone();
+
+        // A new account needs a valid invite.
+        let identity = DeviceIdentity::generate(&mut ChaCha20Rng::seed_from_u64(7));
+        let account = AccountId::from_bytes([3; 16]);
+        let create = CreateAccount {
+            invite: "no-such-invite".into(),
+            account,
+            signing_key: device_key(0).verifying_key(),
+            kem_key: Signed::sign(
+                &device_key(0),
+                &KemKeyPublication {
+                    format: DEVICE_FORMAT,
+                    account,
+                    kem_key: identity.kem_public_key(),
+                },
+            ),
+            first_device: certificate.clone(),
+            list: devices.list.clone(),
+            envelopes: vec![],
+        };
+        assert!(matches!(
+            api.create_account(&create).await,
+            Err(ApiError::Server { .. })
+        ));
+
+        // The current device list again is not a new version; unsigned it is refused too.
+        let put = PutDevices {
+            list: devices.list.clone(),
+            new_certificates: vec![],
+            envelopes: vec![],
+        };
+        assert!(matches!(
+            api.put_devices(Some(&token), &put).await,
+            Err(ApiError::Server { .. })
+        ));
+        assert!(matches!(
+            api.put_devices(None, &put).await,
+            Err(ApiError::Server { .. })
+        ));
+        assert_eq!(
+            code(api.put_devices(Some("not-a-token"), &put).await),
+            ErrorCode::Unauthorized
+        );
+
+        // Keys: a token is needed.
+        assert_eq!(
+            code(
+                api.put_keys(
+                    "not-a-token",
+                    &PutKeys {
+                        epoch: 1,
+                        envelopes: keys.envelopes.clone(),
+                    },
+                )
+                .await
+            ),
+            ErrorCode::Unauthorized
+        );
+        assert!(
+            api.put_keys(
+                &token,
+                &PutKeys {
+                    epoch: 0,
+                    envelopes: vec![],
+                },
+            )
+            .await
+            .is_err(),
+            "an empty key set is refused"
+        );
+
+        // An approval with a wrong MAC, or of an unknown pairing, is refused.
+        let request = PairingRequest {
+            verifying_key: identity.verifying_key(),
+            kem_key: identity.kem_public_key(),
+        };
+        let created = api.create_pairing(&request).await.unwrap();
+        let approval = PairingApproval {
+            account: ACCOUNT,
+            signing_key: device_key(0).verifying_key(),
+            certificate,
+            envelopes: keys.envelopes,
+            mac: MacBytes([0; 32]),
+        };
+        assert!(matches!(
+            api.approve_pairing(&token, created.pairing, &approval)
+                .await,
+            Err(ApiError::Server { .. })
+        ));
+        assert!(matches!(
+            api.approve_pairing(&token, PairingId::from_bytes([2; 16]), &approval)
+                .await,
+            Err(ApiError::Server { .. })
+        ));
+        assert_eq!(
+            code(
+                api.approve_pairing("not-a-token", created.pairing, &approval)
+                    .await
+            ),
+            ErrorCode::Unauthorized
+        );
+        stop(server).await;
+    });
+}
+
+#[test]
+fn answers_without_an_error_body_and_engine_error_mapping() {
+    let prepared = prepare(1, None, "");
+    runtime().block_on(async {
+        let server = start(&prepared).await;
+        // A path the API doesn't have: the answer carries no CBOR error, its status decides.
+        let elsewhere =
+            Api::new(&format!("{}/elsewhere/", prepared.origin), Trust::System).unwrap();
+        assert_eq!(elsewhere.origin(), format!("{}/elsewhere", prepared.origin));
+        match elsewhere.info().await {
+            Err(ApiError::Server {
+                status,
+                code: ErrorCode::NotFound,
+                ..
+            }) => assert_eq!(status, 404),
+            other => panic!("expected a 404, got {other:?}"),
+        }
+        assert_eq!(ApiError::Network("down".into()).code(), None);
+        assert_eq!(ApiError::Decode("junk".into()).code(), None);
+
+        let session = session(&prepared, 0);
+        let text = format!("{session:?}");
+        assert!(
+            text.contains("Session") && text.contains(&prepared.origin),
+            "{text}"
+        );
+
+        // A missing chunk is "not found" for the engine.
+        let engine_view = HttpServer::new(Arc::clone(&session));
+        let chunk = ChunkId(Digest::from_bytes([4; 32]));
+        assert_eq!(
+            engine_view.get_chunk(COLLECTION, chunk).await,
+            Err(ServerError::NotFound)
+        );
+        let missing = engine_view.missing(COLLECTION, vec![chunk]).await.unwrap();
+        assert_eq!(missing.ids, [chunk]);
+        assert!(matches!(
+            engine_view
+                .put_chunk(COLLECTION, missing.lease, chunk, vec![1, 2, 3])
+                .await,
+            Err(ServerError::Rejected(_))
+        ));
+        assert_eq!(
+            engine_view
+                .commits_after(COLLECTION, 0, 10)
+                .await
+                .unwrap()
+                .commits
+                .len(),
+            0
+        );
+
+        // A call the server refuses as unauthorized signs in again and is retried once.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let first = session.token().await.unwrap();
+        let result = session
+            .with_token(|token| {
+                let attempt = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        Err(ApiError::Server {
+                            status: 401,
+                            code: ErrorCode::Unauthorized,
+                            message: "expired".into(),
+                            head: None,
+                            retry_after: None,
+                        })
+                    } else {
+                        Ok(token)
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_ne!(result, first, "a fresh sign-in after the refusal");
+        // Other errors are not retried.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let refused: Result<(), ApiError> = session
+            .with_token(|_| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Err(ApiError::Decode("junk".into())) }
+            })
+            .await;
+        assert_eq!(refused, Err(ApiError::Decode("junk".into())));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        stop(server).await;
+    });
+}
+
+#[test]
+fn the_event_socket_follows_tls_and_reports_losing_the_server() {
+    let certs = tempfile::tempdir().unwrap();
+    let (cert, key, der) = certificate(certs.path());
+    let prepared = prepare(1, Some((&cert, &key)), "");
+    let pin = key_pin(&der).unwrap();
+    runtime().block_on(async {
+        let server = start(&prepared).await;
+        // A wrong pin never connects: the sign-in fails, the engine sees a refusal and the
+        // event socket reports it.
+        let wrong = Api::new(&prepared.origin, Trust::PinnedKey([1; 32])).unwrap();
+        let engine_view = HttpServer::new(Session::new(wrong.clone(), device_key(0)));
+        assert!(matches!(
+            engine_view.head(COLLECTION).await,
+            Err(ServerError::Rejected(_))
+        ));
+        let mut refused = Events::start(Session::new(wrong, device_key(0)));
+        match notice(&mut refused).await {
+            Notice::Disconnected(reason) => assert!(reason.contains("TLS"), "{reason}"),
+            other => panic!("expected a disconnect, got {other:?}"),
+        }
+        drop(refused);
+
+        // The right pin connects over wss.
+        let api = Api::new(&prepared.origin, Trust::PinnedKey(pin)).unwrap();
+        let mut events = Events::start(Session::new(api, device_key(0)));
+        assert_eq!(notice(&mut events).await, Notice::Connected);
+        // The server going away is a disconnect, retried in the background.
+        stop(server).await;
+        assert!(matches!(notice(&mut events).await, Notice::Disconnected(_)));
+    });
+}
+
+async fn notice(events: &mut Events) -> Notice {
+    tokio::time::timeout(Duration::from_secs(10), events.next())
+        .await
+        .expect("a notice within 10 s")
+        .expect("the socket task is running")
 }
 
 #[test]
