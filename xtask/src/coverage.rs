@@ -10,7 +10,7 @@ use std::path::{Component, Path};
 /// Minimum line coverage in percent, by directory under `crates/`. `None` means not gated.
 fn minimum(crate_dir: &str) -> Option<u64> {
     match crate_dir {
-        "crypto" | "chunking" | "proto" | "core" => Some(90),
+        "crypto" | "chunking" | "proto" | "core" | "client" => Some(90),
         "testkit" | "sim" | "it" => None,
         _ => Some(80),
     }
@@ -143,12 +143,16 @@ mod tests {
         assert_eq!(failures(&[cov("core", 90, 100)]), [] as [String; 0]);
         let failed = failures(&[cov("crypto", 89, 100)]);
         assert_eq!(failed, vec!["crypto has 89/100 lines covered, needs 90 %"]);
+        // DR-42: the client joined them.
+        assert_eq!(failures(&[cov("client", 90, 100)]), [] as [String; 0]);
+        let failed = failures(&[cov("client", 89, 100)]);
+        assert_eq!(failed, vec!["client has 89/100 lines covered, needs 90 %"]);
     }
 
     #[test]
     fn other_crates_need_eighty_percent() {
         assert_eq!(failures(&[cov("server", 80, 100)]), [] as [String; 0]);
-        assert_eq!(failures(&[cov("client", 79, 100)]).len(), 1);
+        assert_eq!(failures(&[cov("server", 79, 100)]).len(), 1);
     }
 
     #[test]

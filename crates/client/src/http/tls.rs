@@ -164,4 +164,31 @@ mod tests {
             Some(rustls::NamedGroup::X25519MLKEM768)
         );
     }
+
+    /// DR-42: bytes that are no certificate are refused before the pin is looked at.
+    #[test]
+    fn a_garbled_certificate_is_refused() {
+        let pinned = Pinned {
+            pin: [0; 32],
+            provider: provider(),
+        };
+        let name = ServerName::try_from("localhost").unwrap();
+        let result = pinned.verify_server_cert(
+            &CertificateDer::from(vec![1, 2, 3]),
+            &[],
+            &name,
+            &[],
+            UnixTime::now(),
+        );
+        assert!(matches!(
+            result,
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadEncoding
+            ))
+        ));
+        assert_ne!(
+            pinned.supported_verify_schemes(),
+            [] as [SignatureScheme; 0]
+        );
+    }
 }
