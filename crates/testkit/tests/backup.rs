@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use oxisoft_drive_core::{FsRules, RelPath};
 use oxisoft_drive_crypto::hash::Digest;
@@ -361,7 +361,7 @@ async fn race<M: MetaStore + 'static>(
                     })
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(Duration::from_millis(5) * RACE_SLOWDOWN).await;
             }
         }
     });
@@ -375,15 +375,18 @@ async fn race<M: MetaStore + 'static>(
         }
     });
     // Let garbage build up and outlive the grace period, so collection deletes during backups.
-    tokio::time::sleep(Duration::from_millis(3500)).await;
-    let (mut orphans, mut forgotten, mut refused) = (0, 0, 0);
+    tokio::time::sleep(race_grace() + Duration::from_millis(500)).await;
+    let (mut orphans, mut forgotten, mut refused, mut took_ms) = (0, 0, 0, Vec::new());
     let dir = root.join("backup");
     for round in 0..rounds {
         let sqlite = match source.database {
             Database::Sqlite => Some(SqliteStore::open(&source.sqlite_path()).await.unwrap()),
             Database::Postgres(_) => None,
         };
-        match backup::backup(source, sqlite.as_ref(), &dir).await {
+        let started = Instant::now();
+        let result = backup::backup(source, sqlite.as_ref(), &dir).await;
+        took_ms.push(started.elapsed().as_millis());
+        match result {
             Ok(_) => {}
             Err(BackupError::TooSlow { .. }) => {
                 refused += 1;
@@ -396,7 +399,7 @@ async fn race<M: MetaStore + 'static>(
             Backend::Sqlite => "sqlite".to_owned(),
             Backend::Postgres { base, .. } => new_postgres_database(base).await.unwrap(),
         };
-        let target = backend.config(&target_dir, &target_db, "3s");
+        let target = backend.config(&target_dir, &target_db, &race_grace_setting());
         backup::restore(&target, &dir).await.unwrap();
         let store = match target.database {
             Database::Sqlite => open_target(&target.sqlite_path().to_string_lossy()).await,
@@ -421,7 +424,7 @@ async fn race<M: MetaStore + 'static>(
     assert!(next.load(Ordering::Relaxed) > 100);
     assert!(
         refused * 2 <= rounds,
-        "{refused} of {rounds} backups took longer than the grace period"
+        "{refused} of {rounds} backups took longer than the grace period (ms: {took_ms:?})"
     );
     assert!(
         orphans > 0,
@@ -429,8 +432,23 @@ async fn race<M: MetaStore + 'static>(
     );
 }
 
+/// How much slower the race runs on Windows. Its filesystem is several times slower at the
+/// many small files a backup copies (hosted runners: 30 rounds took 206 s against 51 s on
+/// Linux, and half the backups outlasted a 3 s grace period). Writing garbage that much
+/// slower keeps the live object set the same size as elsewhere, so the longer grace period
+/// buys headroom without making each backup copy more.
+const RACE_SLOWDOWN: u32 = if cfg!(windows) { 4 } else { 1 };
+
+fn race_grace() -> Duration {
+    Duration::from_secs(3) * RACE_SLOWDOWN
+}
+
+fn race_grace_setting() -> String {
+    format!("{}s", race_grace().as_secs())
+}
+
 fn race_config(backend: &Backend, root: &Path, database: &str) -> Config {
-    backend.config(&root.join("source"), database, "3s")
+    backend.config(&root.join("source"), database, &race_grace_setting())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
