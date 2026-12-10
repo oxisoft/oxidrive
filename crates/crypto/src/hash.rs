@@ -237,6 +237,17 @@ mod tests {
         assert_ne!(a, hash(b"b"));
         let set: std::collections::HashSet<Digest> = [a, a, hash(b"b")].into_iter().collect();
         assert_eq!(set.len(), 2);
+        // The Hash impl must feed the digest bytes, not hash every digest alike.
+        let hasher =
+            std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default();
+        assert_eq!(
+            std::hash::BuildHasher::hash_one(&hasher, a),
+            std::hash::BuildHasher::hash_one(&hasher, a.as_bytes())
+        );
+        assert_ne!(
+            std::hash::BuildHasher::hash_one(&hasher, a),
+            std::hash::BuildHasher::hash_one(&hasher, hash(b"b"))
+        );
         assert_eq!(
             format!("{a:?}"),
             format!("Digest({})", to_hex(a.as_bytes()))

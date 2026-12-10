@@ -46,6 +46,33 @@ jobs:
           tool: cargo-nextest@0.9.152
       - run: cargo xtask stress
 
+  # Mutation testing of the security-critical crates (DR-57): every mutant must be caught,
+  # or excluded with a reason in .cargo/mutants.toml. Exit 3 = only timeouts (a mutant that
+  # loops forever is detected too). ulimit keeps a mutant that allocates without end (an
+  # endless chunk iterator) from taking the runner down: the test aborts instead.
+  mutants:
+    name: cargo mutants (crypto, chunking)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: cargo mutants
+        run: |
+          ulimit -v 6291456
+          status=0
+          cargo mutants -p oxisoft-drive-crypto -p oxisoft-drive-chunking || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
+            cat mutants.out/missed.txt || true
+            exit "$status"
+          fi
+
   # The client library on the mobile targets: aws-lc-sys (TLS provider, DR-33) has no
   # pregenerated bindings for every one of them, so this proves what each target needs
   # (docs/tls-provider.md). Library only: nothing links, no app or SDK packaging yet.

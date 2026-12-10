@@ -1,0 +1,15 @@
+# cargo-mutants settings (DR-57). Run: cargo mutants -p oxisoft-drive-crypto -p oxisoft-drive-chunking
+#
+# Every exclusion is an equivalent or unobservable mutant, with the reason next to it.
+# Anything new that cargo-mutants reports as MISSED needs a test, not an entry here.
+exclude_re = [
+  # padme(2) is 2 with or without the early return (mask = 0): `< 2` -> `<= 2` is equivalent.
+  "padding\\.rs:.*replace < with <= in padme",
+  # Zeroizing the hasher state on drop cannot be observed from safe code.
+  "hash\\.rs:.*replace <impl Drop for KeyedHasher>::drop with \\(\\)",
+  # Suite::V1's id is 1, so `Suite::id -> 1` is equivalent while V1 is the only suite.
+  "suite\\.rs:.*replace Suite::id -> u8 with 1",
+]
+
+# Tests that seal 16 MiB chunks are slow in debug builds.
+timeout_multiplier = 3.0

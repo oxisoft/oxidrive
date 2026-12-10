@@ -304,6 +304,8 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // 16 MiB, FastCDC's largest chunk: pinned, since the tests below scale with it.
+        assert_eq!(MAX_CHUNK_LEN, 16_777_216);
         let max = vec![1; MAX_CHUNK_LEN];
         let sealed = seal_chunk(&keys, &mut rng(7), &COLLECTION, &max).unwrap();
         assert_eq!(
