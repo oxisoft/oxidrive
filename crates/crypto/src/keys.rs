@@ -614,6 +614,39 @@ mod tests {
     }
 
     #[test]
+    fn envelope_plaintexts_carry_tag_epoch_and_material() {
+        let mut rng = rng(7);
+        let collection = CollectionKey::generate(&mut rng, 0x0102_0304);
+        let plaintext = encode_wrapped(&collection);
+        assert_eq!(plaintext.len(), WRAPPED_LEN);
+        assert_eq!(plaintext[0], <CollectionKey as sealed::Wrappable>::TYPE_TAG);
+        assert_eq!(plaintext[1..5], [4, 3, 2, 1]);
+        assert_eq!(&plaintext[5..], collection.secret.expose());
+
+        // Account signing and KEM keys have no epoch: it is always stored as 0.
+        let signing = AccountSigningKey::generate(&mut rng);
+        let plaintext = encode_wrapped(&signing);
+        assert_eq!(plaintext.len(), WRAPPED_LEN);
+        assert_eq!(
+            plaintext[..5],
+            [
+                <AccountSigningKey as sealed::Wrappable>::TYPE_TAG,
+                0,
+                0,
+                0,
+                0
+            ]
+        );
+        let kem = AccountKemKey::generate(&mut rng);
+        let plaintext = encode_wrapped(&kem);
+        assert_eq!(plaintext.len(), WRAPPED_LEN);
+        assert_eq!(
+            plaintext[..5],
+            [<AccountKemKey as sealed::Wrappable>::TYPE_TAG, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
     fn malformed_envelope_plaintexts_are_rejected() {
         assert!(decode_wrapped::<AccountKey>(&[]).is_err());
         assert!(decode_wrapped::<AccountKey>(&[1, 0, 0]).is_err());
