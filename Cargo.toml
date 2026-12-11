@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "xtask"]
+# cargo-fuzz targets (DR-61): nightly + libFuzzer, their own workspace.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.2.3"
