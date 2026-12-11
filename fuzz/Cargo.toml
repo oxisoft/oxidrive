@@ -1,0 +1,63 @@
+[package]
+name = "oxisoft-drive-fuzz"
+description = "cargo-fuzz targets for the oxidrive decoders of untrusted bytes (DR-61)."
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.12"
+minicbor = { version = "2.3.0", features = ["alloc", "derive"] }
+oxisoft-drive-crypto = { path = "../crates/crypto" }
+oxisoft-drive-proto = { path = "../crates/proto" }
+rand_chacha = "0.10.0"
+rand_core = "0.10.1"
+
+# Its own workspace: the fuzz crate needs a nightly toolchain and libFuzzer, so it stays out
+# of the main workspace (excluded there) and out of its builds, lints and lockfile.
+[workspace]
+members = ["."]
+
+[lib]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seeds"
+path = "src/bin/seeds.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_decode"
+path = "fuzz_targets/proto_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pairing_code"
+path = "fuzz_targets/pairing_code.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto_keys"
+path = "fuzz_targets/crypto_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_unwrap"
+path = "fuzz_targets/key_unwrap.rs"
+test = false
+doc = false
+bench = false
