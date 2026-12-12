@@ -1,4 +1,9 @@
-# cargo-mutants settings (DR-57). Run: cargo mutants -p oxisoft-drive-crypto -p oxisoft-drive-chunking
+# cargo-mutants settings (DR-57, DR-67). Runs (as in .github/workflows/daily.yml):
+#   cargo mutants -p oxisoft-drive-crypto -p oxisoft-drive-chunking
+#   cargo mutants -p oxisoft-drive-proto
+#   cargo mutants -p oxisoft-drive-core \
+#     --test-package oxisoft-drive-core,oxisoft-drive-sim,oxisoft-drive-testkit --timeout 240 \
+#     -- -- --skip seeds_on_ --skip seeds_over_http --skip postgres
 #
 # Every exclusion is an equivalent or unobservable mutant, with the reason next to it.
 # Anything new that cargo-mutants reports as MISSED needs a test, not an entry here.
