@@ -12,6 +12,14 @@ exclude_re = [
   # DR-67 (core): there is one key per epoch, so a second key of the current epoch never
   # arrives; `>` -> `>=` only differs in which of two same-epoch keys is current.
   "remote\\.rs:.*replace > with >= in CollectionKeys::add",
+  # DR-67 (core): every non-live remote node is RemoteKind::Deleted (find_live), so the
+  # `if obs.remote_live` guard on the File arm never filters anything.
+  "reconcile\\.rs:.*replace match guard obs\\.remote_live with true in Planner<'a>::observe",
+  # DR-67 (core): after a set-aside the same claim is looked at again (`*= 1` keeps the
+  # index); its new place is free by construction (set_aside checks remote_owned), so the
+  # second look just steps on. One extra iteration, same plan. (The pattern also covers the
+  # two other `index += 1` lines there, which `*=` turns into an endless loop: timeouts.)
+  "reconcile\\.rs:.*replace \\+= with \\*= in Planner<'a>::resolve_collisions",
 ]
 
 # Tests that seal 16 MiB chunks are slow in debug builds.
