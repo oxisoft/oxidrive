@@ -426,3 +426,32 @@ impl<T: Clock> Clock for std::sync::Arc<T> {
         (**self).now_ms()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixed(u64);
+
+    impl Clock for Fixed {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_shared_clock_tells_the_inner_time() {
+        let clock = std::sync::Arc::new(Fixed(1_765_000_000_000));
+        assert_eq!(clock.now_ms(), 1_765_000_000_000);
+    }
+
+    #[test]
+    fn only_a_transaction_without_changes_is_empty() {
+        assert!(IndexTxn::default().is_empty());
+        let counter = IndexTxn {
+            counter: Some(1),
+            ..IndexTxn::default()
+        };
+        assert!(!counter.is_empty());
+    }
+}

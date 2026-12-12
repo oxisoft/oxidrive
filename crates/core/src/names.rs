@@ -147,7 +147,8 @@ mod tests {
         );
         let long = "é".repeat(125);
         let shortened = conflict_name(&name(&format!("{long}.txt")), tag, 1);
-        assert!(shortened.as_str().len() <= MAX_NAME_LEN);
+        // The stem is cut to exactly what the label and extension leave over.
+        assert_eq!(shortened.as_str().len(), MAX_NAME_LEN);
         assert!(
             shortened
                 .as_str()

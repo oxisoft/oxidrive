@@ -1390,6 +1390,21 @@ mod tests {
             };
         });
         assert_eq!(strict.paused, Some(Pause::MassDelete { deletions: 9 }));
+        // Both limits are exclusive: exactly the maximum count or share still syncs.
+        let brake = |max_count, max_percent, min_count| {
+            plan_with(&setup, |o| {
+                o.brake = MassDeleteBrake {
+                    max_count,
+                    max_percent,
+                    min_count,
+                };
+            })
+            .paused
+        };
+        assert_eq!(brake(9, 100, 100), None);
+        // 9 of 20 files is 45 %.
+        assert_eq!(brake(100, 45, 1), None);
+        assert_eq!(brake(100, 44, 1), Some(Pause::MassDelete { deletions: 9 }));
     }
 
     #[test]
