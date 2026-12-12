@@ -10,7 +10,10 @@ use std::path::{Component, Path};
 /// Minimum line coverage in percent, by directory under `crates/`. `None` means not gated.
 fn minimum(crate_dir: &str) -> Option<u64> {
     match crate_dir {
-        "crypto" | "chunking" | "proto" | "core" | "client" => Some(90),
+        // DR-64 added the server crates: they measured 95.5-99.8 %, so the default 80 % hid
+        // regressions.
+        "crypto" | "chunking" | "proto" | "core" | "client" | "server" | "server-postgres"
+        | "server-sqlite" | "server-store" => Some(90),
         "testkit" | "sim" | "it" => None,
         _ => Some(80),
     }
@@ -150,9 +153,23 @@ mod tests {
     }
 
     #[test]
+    fn server_crates_need_ninety_percent() {
+        // DR-64: the server crates were lifted from the 80 % default.
+        for crate_dir in ["server", "server-postgres", "server-sqlite", "server-store"] {
+            assert_eq!(failures(&[cov(crate_dir, 90, 100)]), [] as [String; 0]);
+            let failed = failures(&[cov(crate_dir, 89, 100)]);
+            assert_eq!(
+                failed,
+                vec![format!("{crate_dir} has 89/100 lines covered, needs 90 %")]
+            );
+        }
+    }
+
+    #[test]
     fn other_crates_need_eighty_percent() {
-        assert_eq!(failures(&[cov("server", 80, 100)]), [] as [String; 0]);
-        assert_eq!(failures(&[cov("server", 79, 100)]).len(), 1);
+        assert_eq!(failures(&[cov("daemon", 80, 100)]), [] as [String; 0]);
+        let failed = failures(&[cov("daemon", 79, 100)]);
+        assert_eq!(failed, vec!["daemon has 79/100 lines covered, needs 80 %"]);
     }
 
     #[test]
