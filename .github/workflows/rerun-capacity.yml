@@ -1,0 +1,61 @@
+name: Re-run capacity cancels
+
+# GitHub sometimes cancels a queued job unstarted when hosted macOS arm64 runners run out
+# ("The job was not acquired by Runner of type hosted even after multiple attempts", DR-58),
+# and main stayed red until someone re-ran it by hand. This re-runs the failed jobs of a CI
+# or Daily run once, and only when every failed job carries that annotation (DR-62, logic and
+# tests in xtask/src/rerun.rs). Real failures and runs cancelled by a newer push are left alone.
+#
+# zizmor: workflow_run is a privileged trigger. This job never checks out or runs code from
+# the triggering run: checkout takes the default branch, and the run id is only passed to the
+# GitHub API (xtask accepts digits only).
+on: # zizmor: ignore[dangerous-triggers]
+  workflow_run:
+    workflows: [CI, Daily]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: Workflow run id to check
+        required: true
+        type: string
+      dry-run:
+        description: Only report what would be done
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.id || inputs.run-id }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rerun:
+    name: re-run capacity cancels
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.run_attempt == 1 &&
+      (github.event.workflow_run.conclusion == 'failure' ||
+      github.event.workflow_run.conclusion == 'cancelled'))
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write # read the run's jobs, re-run its failed jobs
+      checks: read # read the jobs' annotations (check runs)
+      contents: read # checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: cargo xtask rerun-capacity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run-id }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          if [ "$DRY_RUN" = true ]; then set -- --dry-run; fi
+          cargo xtask rerun-capacity "$RUN_ID" "$@"
