@@ -169,6 +169,21 @@ mod tests {
     }
 
     #[test]
+    fn approval_mac_data_binds_account_and_key() {
+        let mut rng = rng(7);
+        let key = AccountSigningKey::generate(&mut rng).verifying_key();
+        let other_key = AccountSigningKey::generate(&mut rng).verifying_key();
+        let account = AccountId::from_bytes([3; 16]);
+        let data = approval_mac_data(account, &key);
+        assert_eq!(data, [APPROVAL_LABEL, &[3; 16], &key.to_bytes()].concat());
+        assert_ne!(
+            data,
+            approval_mac_data(AccountId::from_bytes([4; 16]), &key)
+        );
+        assert_ne!(data, approval_mac_data(account, &other_key));
+    }
+
+    #[test]
     fn pairing_codes_round_trip_and_hide_the_secret() {
         let mut rng = rng(1);
         let identity = DeviceIdentity::generate(&mut rng);

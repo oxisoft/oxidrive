@@ -9,6 +9,9 @@ exclude_re = [
   "hash\\.rs:.*replace <impl Drop for KeyedHasher>::drop with \\(\\)",
   # Suite::V1's id is 1, so `Suite::id -> 1` is equivalent while V1 is the only suite.
   "suite\\.rs:.*replace Suite::id -> u8 with 1",
+  # DR-67 (core): there is one key per epoch, so a second key of the current epoch never
+  # arrives; `>` -> `>=` only differs in which of two same-epoch keys is current.
+  "remote\\.rs:.*replace > with >= in CollectionKeys::add",
 ]
 
 # Tests that seal 16 MiB chunks are slow in debug builds.

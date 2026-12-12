@@ -194,3 +194,35 @@ impl RemoteState {
         Ok(txn)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+
+    fn key(epoch: u32) -> CollectionKey {
+        CollectionKey::generate(
+            &mut ChaCha20Rng::from_seed([epoch.to_le_bytes()[0]; 32]),
+            epoch,
+        )
+    }
+
+    #[test]
+    fn newest_epoch_becomes_current_and_older_ones_stay_reachable() {
+        let mut keys = CollectionKeys::new(key(1));
+        // An older epoch is kept but never becomes current.
+        keys.add(key(0));
+        assert_eq!(keys.current().epoch(), 1);
+        assert_eq!(keys.get(0).unwrap().epoch(), 0);
+        // A newer one takes over; the previous current one stays reachable.
+        keys.add(key(3));
+        assert_eq!(keys.current().epoch(), 3);
+        assert_eq!(keys.get(1).unwrap().epoch(), 1);
+        assert_eq!(keys.get(3).unwrap().epoch(), 3);
+        assert!(matches!(
+            keys.get(2),
+            Err(EngineError::MissingKey { epoch: 2 })
+        ));
+    }
+}
