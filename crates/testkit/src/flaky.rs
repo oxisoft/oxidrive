@@ -53,6 +53,7 @@ impl std::fmt::Debug for PendingHook {
 struct State {
     failures: Vec<(ServerOp, ServerFailure)>,
     operations: usize,
+    calls: [usize; 6],
     fail_at: Option<(usize, ServerFailure)>,
     hook_at: Option<(usize, PendingHook)>,
 }
@@ -121,6 +122,12 @@ impl<S> Flaky<S> {
         self.lock().operations
     }
 
+    /// How many calls of `op` ran so far.
+    #[must_use]
+    pub fn calls(&self, op: ServerOp) -> usize {
+        self.lock().calls[op as usize]
+    }
+
     /// Runs a due hook, counts the operation, and says whether (and how) it fails.
     fn failure(&self, op: ServerOp) -> Option<ServerFailure> {
         let hook = {
@@ -137,6 +144,7 @@ impl<S> Flaky<S> {
         }
         let mut state = self.lock();
         state.operations += 1;
+        state.calls[op as usize] += 1;
         if state
             .fail_at
             .is_some_and(|(at, _)| at + 1 == state.operations)

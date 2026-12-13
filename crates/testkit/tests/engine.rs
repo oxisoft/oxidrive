@@ -3,7 +3,7 @@
 #![cfg(test)]
 
 use oxisoft_drive_core::{FsRules, RelPath};
-use oxisoft_drive_testkit::World;
+use oxisoft_drive_testkit::{ServerOp, World};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{Rng, SeedableRng};
 
@@ -81,4 +81,46 @@ fn deletions_and_moves_propagate() {
     assert_eq!(a.tree(), b.tree());
     assert!(a.fs.content(&path("gone.txt")).is_none());
     assert_eq!(a.fs.content(&path("moved.txt")).unwrap(), b"moves");
+}
+
+/// The engine reads files in 1 MiB blocks (`READ_BLOCK`) and asks the server which chunks it
+/// lacks once per 32 MiB of plaintext (`UPLOAD_BATCH_BYTES`). DR-67: pins both, and that a file
+/// of whole blocks (end found by an empty read) is uploaded, not taken for a changed file.
+#[test]
+fn a_file_of_whole_read_blocks_is_read_in_blocks_and_asked_for_once() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    let mut data = vec![0; 2 * 1024 * 1024];
+    ChaCha20Rng::from_seed([6; 32]).fill_bytes(&mut data);
+    a.fs.write(&path("two-blocks.bin"), &data);
+    let fs_before = a.fs.operations();
+    let missing_before = world.server.calls(ServerOp::Missing);
+    let report = a.sync().unwrap();
+    assert_eq!(report.commits, 1, "{report:?}");
+    assert_eq!(report.deferred, 0, "{report:?}");
+    // Two full blocks and one empty read, plus a few stats: far fewer than 2 KiB blocks.
+    assert!(
+        a.fs.operations() - fs_before < 50,
+        "{}",
+        a.fs.operations() - fs_before
+    );
+    assert_eq!(world.server.calls(ServerOp::Missing) - missing_before, 1);
+    b.sync().unwrap();
+    assert_eq!(b.fs.content(&path("two-blocks.bin")).unwrap(), data);
+}
+
+/// Past 32 MiB the engine flushes a batch mid-file, and a chunk the file repeats is uploaded
+/// once (DR-67: batch byte counting and the per-batch `sent` set).
+#[test]
+fn a_big_repetitive_file_flushes_twice_and_uploads_its_chunk_once() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let data = vec![0; 33 * 1024 * 1024];
+    a.fs.write(&path("zeros.bin"), &data);
+    let report = a.sync().unwrap();
+    assert_eq!(report.commits, 1, "{report:?}");
+    assert_eq!(world.server.calls(ServerOp::Missing), 2);
+    // Zeros cut at the maximum chunk size: every chunk is the same one.
+    assert_eq!(world.server.calls(ServerOp::PutChunk), 1);
 }
