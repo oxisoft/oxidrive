@@ -34,6 +34,12 @@ exclude_re = [
   # second look just steps on. One extra iteration, same plan. (The pattern also covers the
   # two other `index += 1` lines there, which `*=` turns into an endless loop: timeouts.)
   "reconcile\\.rs:.*replace \\+= with \\*= in Planner<'a>::resolve_collisions",
+  # DR-67 (core): upload_content's buffer bound (not the EOF test below it) only limits how
+  # much is buffered. `<` -> `<=`
+  # reads one more block when the buffer holds exactly one maximum chunk; the cut never passes
+  # max and every block is read until EOF either way, so the same reads (earlier), the same
+  # chunks and the same hash. Only peak memory differs by one 1 MiB block.
+  "engine\\.rs:935:40: replace < with <= in Engine<F, S, I, C, R>::upload_content",
 ]
 
 # Tests that seal 16 MiB chunks are slow in debug builds.

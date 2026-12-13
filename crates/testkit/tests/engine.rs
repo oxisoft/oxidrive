@@ -109,6 +109,22 @@ fn a_remote_move_adopts_the_remote_version() {
     assert_eq!(b.fs.content(&path("moved.txt")).unwrap(), b"edited");
 }
 
+/// A device far behind reads the server's commits in pages of 256 and keeps reading while the
+/// server says there are more, so one sync brings it fully up to date. DR-67: kills the
+/// `!page.more` mutant in `RemoteState::refresh` (stopping after the first page).
+#[test]
+fn a_device_far_behind_reads_every_page_in_one_sync() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    for n in 0..260 {
+        a.fs.write(&path(&format!("f{n}")), format!("file {n}").as_bytes());
+        assert_eq!(a.sync().unwrap().commits, 1);
+    }
+    b.sync().unwrap();
+    assert_eq!(b.tree(), a.tree());
+}
+
 /// The engine reads files in 1 MiB blocks (`READ_BLOCK`) and asks the server which chunks it
 /// lacks once per 32 MiB of plaintext (`UPLOAD_BATCH_BYTES`). DR-67: pins both, and that a file
 /// of whole blocks (end found by an empty read) is uploaded, not taken for a changed file.
