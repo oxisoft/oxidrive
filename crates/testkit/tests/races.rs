@@ -321,6 +321,7 @@ fn a_local_rename_survives_a_lost_race_after_downloading_an_edit() {
 /// two entries at one place (found by the simulator).
 #[test]
 fn a_rename_racing_a_new_entry_at_the_old_name() {
+    let mut deferred = 0;
     for n in 0..40 {
         let world = World::new(FsRules::default(), 9);
         let mut a = world.device(0).unwrap();
@@ -331,7 +332,7 @@ fn a_rename_racing_a_new_entry_at_the_old_name() {
         a.fs.move_entry(&path("x"), &path("y"));
         a.fs.mkdir(&path("x"));
         a.fs.act_after(n, UserAction::Move(path("y"), path("w")));
-        a.sync().unwrap();
+        deferred += a.sync().unwrap().deferred;
         a.fs.cancel_failures();
         let mut places = std::collections::BTreeSet::new();
         for entry in a.engine.state().remote.values() {
@@ -346,6 +347,8 @@ fn a_rename_racing_a_new_entry_at_the_old_name() {
         settle(&world, &mut [&mut a, &mut b]);
         assert_eq!(contents(&a.tree()).len(), 1, "n {n}");
     }
+    // Some points make the sync hold records back: the report counts them.
+    assert!(deferred > 0);
 }
 
 /// Both devices reach the same content, so the second one adopts the other's version
