@@ -3,7 +3,7 @@
 #![cfg(test)]
 
 use oxisoft_drive_core::{FsRules, RelPath};
-use oxisoft_drive_testkit::{ServerOp, World};
+use oxisoft_drive_testkit::{ServerOp, UserAction, World};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{Rng, SeedableRng};
 
@@ -222,4 +222,35 @@ fn a_case_only_rename_reaches_a_case_insensitive_device() {
     assert_eq!(report.deferred, 0, "{report:?}");
     assert_eq!(b.tree(), a.tree());
     assert_eq!(b.sync().unwrap().planned, 0);
+}
+
+/// A file rewritten with the same size while it is being uploaded is not committed with a
+/// stale stat: the sync leaves it out and the next one uploads the new bytes (DR-67: the
+/// size/mtime/offset check after reading).
+#[test]
+fn a_same_size_rewrite_during_upload_waits_for_the_next_sync() {
+    let plain = World::new(FsRules::default(), 1);
+    let mut probe = plain.device(0).unwrap();
+    probe.fs.write(&path("f.txt"), b"aaaa");
+    let before = probe.fs.operations();
+    probe.sync().unwrap();
+    let total = probe.fs.operations() - before;
+    for n in 0..total {
+        let world = World::new(FsRules::default(), 1);
+        let mut a = world.device(0).unwrap();
+        let mut b = world.device(1).unwrap();
+        a.fs.write(&path("f.txt"), b"aaaa");
+        a.fs.act_after(n, UserAction::Write(path("f.txt"), b"bbbb".to_vec()));
+        let report = a.sync().unwrap();
+        if report.commits > 0 {
+            continue;
+        }
+        b.sync().unwrap();
+        assert_eq!(b.fs.content(&path("f.txt")), None);
+        assert_eq!(a.sync().unwrap().commits, 1);
+        b.sync().unwrap();
+        assert_eq!(b.fs.content(&path("f.txt")).unwrap(), b"bbbb");
+        return;
+    }
+    panic!("no rewrite point kept the upload for the next sync");
 }
