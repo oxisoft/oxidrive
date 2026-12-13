@@ -3,7 +3,7 @@
 
 #![cfg(test)]
 
-use oxisoft_drive_core::{EngineError, FsRules, RelPath, RemoteKind};
+use oxisoft_drive_core::{EngineError, FsError, FsRules, RelPath, RemoteKind};
 use oxisoft_drive_testkit::{Device, FsOp, ServerFailure, ServerOp, UserAction, World, contents};
 
 fn path(text: &str) -> RelPath {
@@ -129,6 +129,60 @@ fn swapped_names() {
     a.sync().unwrap();
     assert_eq!(a.fs.content(&path("x")).unwrap(), b"content of y");
     assert_eq!(a.fs.content(&path("y")).unwrap(), b"content of x");
+    settle(&world, &mut [&mut a, &mut b]);
+}
+
+/// Names swapped inside a folder: the cycle is broken by moving one of them to a temporary
+/// name in that same folder (not staged at the root), so a sync interrupted right after that
+/// move leaves the temporary where the entry was, and the next sync finishes the swap.
+#[test]
+fn a_swap_in_a_folder_parks_the_occupant_beside_it() {
+    let swapped = || {
+        let world = World::new(FsRules::default(), 9);
+        let mut a = world.device(0).unwrap();
+        let mut b = world.device(1).unwrap();
+        a.fs.write(&path("d/x"), b"content of x");
+        a.fs.write(&path("d/y"), b"content of y");
+        a.sync().unwrap();
+        b.sync().unwrap();
+        b.fs.move_entry(&path("d/x"), &path("d/t"));
+        b.fs.move_entry(&path("d/y"), &path("d/x"));
+        b.fs.move_entry(&path("d/t"), &path("d/y"));
+        b.sync().unwrap();
+        (world, a, b)
+    };
+    // Where the second rename of a's sync lands (the first one breaks the cycle).
+    let second_rename = {
+        let (_world, mut a, _b) = swapped();
+        let before = a.fs.operations();
+        a.sync().unwrap();
+        let log = a.fs.log();
+        let renames: Vec<usize> = log[before..]
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| **op == FsOp::Rename)
+            .map(|(n, _)| n)
+            .collect();
+        assert!(renames.len() >= 2, "a swap needs a cycle move: {renames:?}");
+        renames[1]
+    };
+    let (world, mut a, mut b) = swapped();
+    a.fs.fail_after(second_rename, FsError::Io("injected".into()));
+    assert!(a.sync().is_err());
+    let names: Vec<String> = a.tree().keys().map(ToString::to_string).collect();
+    assert!(
+        names
+            .iter()
+            .any(|name| name.starts_with("d/.oxidrive-tmp-")),
+        "the occupant waits beside its target: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.starts_with(".oxidrive-")),
+        "nothing staged at the root: {names:?}"
+    );
+    a.sync().unwrap();
+    assert_eq!(a.fs.content(&path("d/x")).unwrap(), b"content of y");
+    assert_eq!(a.fs.content(&path("d/y")).unwrap(), b"content of x");
     settle(&world, &mut [&mut a, &mut b]);
 }
 
