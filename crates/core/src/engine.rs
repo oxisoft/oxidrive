@@ -1143,9 +1143,9 @@ where
                 AppendResult::Appended(appended) if appended == new_head => {}
                 AppendResult::Appended(_) | AppendResult::Conflict(_) => return Ok(false),
             }
+            // The counter is already stored (above): only the head moves on.
             let mut txn = IndexTxn {
                 head: Some(new_head),
-                counter: Some(self.state.counter),
                 ..IndexTxn::default()
             };
             txn.put = self.carried_descendants(batch);

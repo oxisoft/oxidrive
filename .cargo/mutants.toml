@@ -24,9 +24,11 @@ exclude_re = [
   # `>` -> `>=` differs only when it lands on exactly 1 048 576 bytes, which padded record
   # sizes don't reach in practice (the limit itself is pinned by a testkit engine test).
   "engine\\.rs:.*replace > with >= in Engine<F, S, I, C, R>::commit_uploads",
-  # DR-67 (core): the counter was stored before the append and nothing hands out versions in
-  # between, so dropping it from the post-append IndexTxn changes nothing.
-  "engine\\.rs:1148:.*delete field counter from struct IndexTxn expression in Engine<F, S, I, C, R>::commit_uploads",
+  # DR-67 (core): carried_descendants' move filter. With `||` the batch also yields
+  # (path, path) pairs for folders that stay put (carrying is then the identity) and pairs for
+  # moved files, which hold no entries below them; the filter at 1194 excludes the entry
+  # itself. Same carried paths, a few no-op puts.
+  "engine\\.rs:1179:65: replace && with \\|\\| in Engine<F, S, I, C, R>::carried_descendants",
   # DR-67 (core): after a set-aside the same claim is looked at again (`*= 1` keeps the
   # index); its new place is free by construction (set_aside checks remote_owned), so the
   # second look just steps on. One extra iteration, same plan. (The pattern also covers the

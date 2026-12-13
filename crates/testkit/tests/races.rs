@@ -243,6 +243,29 @@ fn a_recreated_folder_inside_a_moved_folder() {
     assert_eq!(paths, ["q", "q/c", "q/c/d"]);
 }
 
+/// The same, with a deeper folder moved in the same commit: each index entry is carried by
+/// the deepest moved folder that really holds it, not by the deepest move of the batch
+/// (DR-67, `carried_descendants`).
+#[test]
+fn a_recreated_folder_inside_a_moved_folder_next_to_a_deeper_move() {
+    let world = World::new(FsRules::default(), 9);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.mkdir(&path("p/c"));
+    a.fs.mkdir(&path("r/s/t"));
+    a.sync().unwrap();
+    a.fs.remove(&path("p/c"));
+    a.fs.mkdir(&path("p/c/d"));
+    a.fs.move_entry(&path("p"), &path("q"));
+    a.fs.move_entry(&path("r/s/t"), &path("u"));
+    a.sync().unwrap();
+    a.sync().unwrap();
+    settle(&world, &mut [&mut a, &mut b]);
+    let paths: Vec<String> = a.tree().keys().map(ToString::to_string).collect();
+    assert_eq!(paths, ["q", "q/c", "q/c/d", "r", "r/s", "u"]);
+    assert_eq!(b.tree(), a.tree());
+}
+
 /// The user moves a folder away at every point of a sync that downloads into it (found by
 /// the simulator: the sync failed instead of leaving it to the next one).
 #[test]
