@@ -497,3 +497,46 @@ fn a_file_deleted_right_before_its_download() {
     settle(&world, &mut [&mut a, &mut b]);
     assert_eq!(a.fs.content(&path("f")).unwrap(), b"edited");
 }
+
+/// Device b deletes x and moves y onto its name while device a edits x, before or at any
+/// point of a's sync: a's edit keeps x, so the move into x is blocked by an entry that is not
+/// moving. That entry stays where it is (no temporary name; b's move wins x and the edit
+/// becomes a conflict copy), and the devices settle. DR-67: kills break_cycle's occupant
+/// filter mutant (&& -> ||), which parks the kept edit under a temporary name and never settles.
+#[test]
+fn a_move_onto_a_kept_edit_moves_nothing_aside() {
+    for n in 0..30 {
+        let world = World::new(FsRules::default(), 9);
+        let mut a = world.device(0).unwrap();
+        let mut b = world.device(1).unwrap();
+        a.fs.write(&path("x"), b"old x");
+        a.fs.write(&path("y"), b"why");
+        a.sync().unwrap();
+        b.sync().unwrap();
+        b.fs.remove(&path("x"));
+        b.fs.move_entry(&path("y"), &path("x"));
+        b.sync().unwrap();
+        if n == 0 {
+            a.fs.write(&path("x"), b"edited x");
+        } else {
+            a.fs.act_after(n - 1, UserAction::Write(path("x"), b"edited x".to_vec()));
+        }
+        a.sync().unwrap();
+        a.fs.cancel_failures();
+        settle(&world, &mut [&mut a, &mut b]);
+        // Late values of `n` come after the sync's last operation: then nothing was edited.
+        let tree = a.tree();
+        let all = contents(&tree);
+        assert_eq!(a.fs.content(&path("x")).unwrap(), b"why", "n {n}: {tree:?}");
+        assert!(
+            all.iter()
+                .all(|c| c.as_slice() == b"why" || c.as_slice() == b"edited x"),
+            "n {n}: {tree:?}"
+        );
+        assert!(n > 0 || all.len() == 2, "the edit is kept: {tree:?}");
+        assert!(
+            tree.keys().all(|p| !p.to_string().contains(".oxidrive-")),
+            "n {n}: {tree:?}"
+        );
+    }
+}
