@@ -3,7 +3,7 @@
 #![cfg(test)]
 
 use oxisoft_drive_core::{FsRules, RelPath};
-use oxisoft_drive_testkit::{ServerOp, UserAction, World};
+use oxisoft_drive_testkit::{ServerFailure, ServerOp, UserAction, World};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{Rng, SeedableRng};
 
@@ -257,6 +257,29 @@ fn a_case_only_rename_skips_the_target_check() {
     let case_only = rename_cost(rules, &[("Notes.txt", "notes.txt"), ("Dir", "dir")]);
     let new_name = rename_cost(rules, &[("Notes.txt", "Memo.txt"), ("Dir", "Box")]);
     assert!(case_only < new_name, "{case_only} vs {new_name}");
+}
+
+/// An `Appended` answer naming another head than the new commit's is not taken as success:
+/// the sync tries again and the commit really lands (DR-67, `commit_uploads`' head guard).
+#[test]
+fn an_append_answer_with_a_foreign_head_is_not_trusted() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("first.txt"), b"1");
+    a.sync().unwrap();
+    a.fs.write(&path("second.txt"), b"2");
+    world
+        .server
+        .fail_next(ServerOp::Append, ServerFailure::WrongHead);
+    let appends = world.server.calls(ServerOp::Append);
+    let report = a.sync().unwrap();
+    assert_eq!(report.commits, 1, "{report:?}");
+    assert_eq!(world.server.calls(ServerOp::Append) - appends, 2);
+    b.sync().unwrap();
+    assert_eq!(b.fs.content(&path("second.txt")).unwrap(), b"2");
+    assert_eq!(b.tree(), a.tree());
+    assert_eq!(a.sync().unwrap().planned, 0);
 }
 
 /// A file rewritten with the same size while it is being uploaded is not committed with a
