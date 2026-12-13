@@ -124,3 +124,102 @@ fn a_big_repetitive_file_flushes_twice_and_uploads_its_chunk_once() {
     // Zeros cut at the maximum chunk size: every chunk is the same one.
     assert_eq!(world.server.calls(ServerOp::PutChunk), 1);
 }
+
+/// A commit holds at most 1000 records (`MAX_RECORDS`): 1001 new files go out as two commits,
+/// the first one full, and the index ends on the second head (DR-67: commit batching and the
+/// head written after each batch).
+#[test]
+fn more_than_a_thousand_records_split_into_two_commits() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    for n in 0..1001 {
+        a.fs.write(&path(&format!("f{n}")), b"x");
+    }
+    let report = a.sync().unwrap();
+    assert_eq!(report.commits, 2, "{report:?}");
+    let commits = world.server.inner().commits(world.collection);
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0].records.len(), 1000);
+    assert_eq!(commits[1].records.len(), 1);
+    let head = a.index.snapshot().head.unwrap();
+    assert_eq!(head.seq, 2);
+    assert_eq!(head.hash, commits[1].hash());
+    b.sync().unwrap();
+    assert_eq!(b.tree(), a.tree());
+}
+
+/// A commit holds at most 1 MiB of sealed records (`MAX_COMMIT_BYTES`): files with long chunk
+/// lists fill it well before 1000 records, and the batch closes just under the limit.
+#[test]
+fn a_commit_closes_before_one_mebibyte_of_records() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut rng = ChaCha20Rng::from_seed([7; 32]);
+    let mut data = vec![0; 40_000];
+    for n in 0..300 {
+        rng.fill_bytes(&mut data);
+        a.fs.write(&path(&format!("f{n}")), &data);
+    }
+    let report = a.sync().unwrap();
+    let commits = world.server.inner().commits(world.collection);
+    let sizes: Vec<(usize, usize)> = commits
+        .iter()
+        .map(|commit| {
+            let records = commit.records().unwrap();
+            (records.len(), records.iter().map(|r| r.sealed.len()).sum())
+        })
+        .collect();
+    assert_eq!(report.commits, commits.len(), "{report:?}");
+    assert!(commits.len() >= 2, "{sizes:?}");
+    let per_record = sizes[0].1 / sizes[0].0;
+    for (index, &(records, bytes)) in sizes.iter().enumerate() {
+        assert!(bytes <= 1024 * 1024, "{sizes:?}");
+        if index + 1 < sizes.len() {
+            // Full: one more record of this size would not have fitted.
+            assert!(bytes + per_record > 1024 * 1024 - per_record, "{sizes:?}");
+            assert!(records < 1000, "{sizes:?}");
+        }
+    }
+    assert_eq!(sizes.iter().map(|s| s.0).sum::<usize>(), 300, "{sizes:?}");
+}
+
+/// Debug output names the engine, its config and the synced head, but never secrets.
+#[test]
+fn debug_output_shows_head_and_config() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    a.fs.write(&path("x"), b"1");
+    a.sync().unwrap();
+    let text = format!("{:?}", a.engine);
+    assert!(text.starts_with("Engine {"), "{text}");
+    assert!(text.contains("config: EngineConfig {"), "{text}");
+    assert!(text.contains("head: Some("), "{text}");
+    assert!(text.contains("nodes: 1"), "{text}");
+    assert!(text.contains("trusted: 2"), "{text}");
+    assert!(!text.contains("signing_key"), "{text}");
+}
+
+/// On a case-insensitive folder a rename that only changes case is applied, even though the
+/// new name "exists" (it is the same entry): DR-67, `local_step`'s `same_entry` check.
+#[test]
+fn a_case_only_rename_reaches_a_case_insensitive_device() {
+    let rules = FsRules {
+        case_insensitive: true,
+        ..FsRules::default()
+    };
+    let world = World::new(rules, 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("Notes.txt"), b"n");
+    a.fs.write(&path("Dir/inner.txt"), b"i");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    a.fs.move_entry(&path("Notes.txt"), &path("notes.txt"));
+    a.fs.move_entry(&path("Dir"), &path("dir"));
+    a.sync().unwrap();
+    let report = b.sync().unwrap();
+    assert_eq!(report.deferred, 0, "{report:?}");
+    assert_eq!(b.tree(), a.tree());
+    assert_eq!(b.sync().unwrap().planned, 0);
+}

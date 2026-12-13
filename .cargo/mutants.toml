@@ -20,6 +20,13 @@ exclude_re = [
   # DR-67 (core): every non-live remote node is RemoteKind::Deleted (find_live), so the
   # `if obs.remote_live` guard on the File arm never filters anything.
   "reconcile\\.rs:.*replace match guard obs\\.remote_live with true in Planner<'a>::observe",
+  # DR-67 (core): commit_uploads closes a batch when the next record would pass 1 MiB;
+  # `>` -> `>=` differs only when it lands on exactly 1 048 576 bytes, which padded record
+  # sizes don't reach in practice (the limit itself is pinned by a testkit engine test).
+  "engine\\.rs:.*replace > with >= in Engine<F, S, I, C, R>::commit_uploads",
+  # DR-67 (core): the counter was stored before the append and nothing hands out versions in
+  # between, so dropping it from the post-append IndexTxn changes nothing.
+  "engine\\.rs:1148:.*delete field counter from struct IndexTxn expression in Engine<F, S, I, C, R>::commit_uploads",
   # DR-67 (core): after a set-aside the same claim is looked at again (`*= 1` keeps the
   # index); its new place is free by construction (set_aside checks remote_owned), so the
   # second look just steps on. One extra iteration, same plan. (The pattern also covers the
