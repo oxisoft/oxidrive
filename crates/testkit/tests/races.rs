@@ -501,7 +501,7 @@ fn a_file_deleted_right_before_its_download() {
 /// Device b deletes x and moves y onto its name while device a edits x, before or at any
 /// point of a's sync: a's edit keeps x, so the move into x is blocked by an entry that is not
 /// moving. That entry stays where it is (no temporary name; b's move wins x and the edit
-/// becomes a conflict copy), and the devices settle. DR-67: kills break_cycle's occupant
+/// becomes a conflict copy), and the devices settle. DR-67: kills `break_cycle`'s occupant
 /// filter mutant (&& -> ||), which parks the kept edit under a temporary name and never settles.
 #[test]
 fn a_move_onto_a_kept_edit_moves_nothing_aside() {
