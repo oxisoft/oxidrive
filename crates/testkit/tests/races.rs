@@ -4,7 +4,7 @@
 #![cfg(test)]
 
 use oxisoft_drive_core::{EngineError, FsRules, RelPath, RemoteKind};
-use oxisoft_drive_testkit::{Device, ServerFailure, ServerOp, UserAction, World, contents};
+use oxisoft_drive_testkit::{Device, FsOp, ServerFailure, ServerOp, UserAction, World, contents};
 
 fn path(text: &str) -> RelPath {
     RelPath::parse(text).unwrap()
@@ -400,4 +400,43 @@ fn a_folder_replaced_by_a_file_while_it_is_removed() {
                 .is_none_or(|content| content == file);
         assert!(kept, "n {n}");
     }
+}
+
+/// A remotely edited file deleted locally right before the sync checks it to download the
+/// edit: the edit wins and the file is written fresh in the same sync, not skipped because the
+/// copy it expected to replace has gone.
+#[test]
+fn a_file_deleted_right_before_its_download() {
+    let setup = || {
+        let world = World::new(FsRules::default(), 9);
+        let mut a = world.device(0).unwrap();
+        let mut b = world.device(1).unwrap();
+        a.fs.write(&path("f"), b"first");
+        a.sync().unwrap();
+        b.sync().unwrap();
+        a.fs.write(&path("f"), b"edited");
+        a.sync().unwrap();
+        (world, a, b)
+    };
+    // Where the download stats the file: the stat right before its temp file.
+    let (_world, _a, mut b) = setup();
+    let start = b.fs.operations();
+    b.sync().unwrap();
+    let log = b.fs.log();
+    let temp = log[start..]
+        .iter()
+        .position(|op| *op == FsOp::CreateTemp)
+        .unwrap();
+    assert_eq!(
+        log[start + temp - 1],
+        FsOp::Stat,
+        "the download checks its own copy before writing"
+    );
+
+    let (world, mut a, mut b) = setup();
+    b.fs.act_after(temp - 1, UserAction::Remove(path("f")));
+    b.sync().unwrap();
+    assert_eq!(b.fs.content(&path("f")).unwrap(), b"edited");
+    settle(&world, &mut [&mut a, &mut b]);
+    assert_eq!(a.fs.content(&path("f")).unwrap(), b"edited");
 }
