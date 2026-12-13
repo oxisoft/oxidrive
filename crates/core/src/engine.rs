@@ -888,82 +888,12 @@ where
     /// one place, a live entry in a missing or deleted folder, or a folder inside itself.
     /// Other devices would have to repair or pause on such a tree. What is dropped is still
     /// on disk and planned again next time.
-    fn keep_consistent(&self, mut pending: Vec<Pending>) -> Vec<Pending> {
-        let case_insensitive = self.fs.rules().case_insensitive;
-        let key = |name: &Name| {
-            if case_insensitive {
-                name.fold_case()
-            } else {
-                name.as_str().to_owned()
-            }
-        };
-        loop {
-            // The tree after the commit: node → (parent, name, live).
-            let mut tree: BTreeMap<NodeId, (Option<NodeId>, &Name, bool)> = self
-                .remote
-                .entries
-                .iter()
-                .map(|(node, entry)| {
-                    let live = !matches!(entry.node.kind, RemoteKind::Deleted);
-                    (*node, (entry.node.parent, &entry.node.name, live))
-                })
-                .collect();
-            // Records that put a node somewhere it isn't yet (new, moved or restored).
-            let mut placing = BTreeSet::new();
-            for item in &pending {
-                let live = !matches!(item.payload.kind, NodeKind::Deleted);
-                let placement = (item.payload.parent, &item.payload.name, live);
-                if live && tree.get(&item.node) != Some(&placement) {
-                    placing.insert(item.node);
-                }
-                tree.insert(item.node, placement);
-            }
-            let changed: BTreeSet<NodeId> = pending.iter().map(|item| item.node).collect();
-            let mut dropped = BTreeSet::new();
-
-            let mut places: BTreeMap<(Option<NodeId>, String), Vec<NodeId>> = BTreeMap::new();
-            for (node, (parent, name, live)) in &tree {
-                if *live {
-                    places.entry((*parent, key(name))).or_default().push(*node);
-                }
-            }
-            for members in places.values().filter(|members| members.len() > 1) {
-                dropped.extend(members.iter().filter(|node| placing.contains(*node)));
-            }
-            for (node, (parent, _, live)) in &tree {
-                let Some(parent) = parent.filter(|_| *live) else {
-                    continue;
-                };
-                match tree.get(&parent) {
-                    Some((_, _, true)) => {}
-                    Some((_, _, false)) if changed.contains(&parent) => {
-                        dropped.insert(parent);
-                    }
-                    _ if changed.contains(node) => {
-                        dropped.insert(*node);
-                    }
-                    _ => {}
-                }
-            }
-            for &node in &placing {
-                let mut seen = BTreeSet::new();
-                let mut current = tree.get(&node).and_then(|(parent, _, _)| *parent);
-                while let Some(ancestor) = current {
-                    if ancestor == node {
-                        dropped.insert(node);
-                        break;
-                    }
-                    if !seen.insert(ancestor) {
-                        break;
-                    }
-                    current = tree.get(&ancestor).and_then(|(parent, _, _)| *parent);
-                }
-            }
-            if dropped.is_empty() {
-                return pending;
-            }
-            pending.retain(|item| !dropped.contains(&item.node));
-        }
+    fn keep_consistent(&self, pending: Vec<Pending>) -> Vec<Pending> {
+        consistent(
+            &self.remote.entries,
+            self.fs.rules().case_insensitive,
+            pending,
+        )
     }
 
     /// The tombstone record for a node deleted locally.
@@ -1230,4 +1160,238 @@ fn carry(path: &RelPath, moves: &[(RelPath, RelPath)]) -> RelPath {
         }
     }
     current
+}
+
+/// [`Engine::keep_consistent`] over the known remote entries: the records left once every
+/// one that would break the remote tree is dropped.
+fn consistent(
+    remote: &BTreeMap<NodeId, RemoteEntry>,
+    case_insensitive: bool,
+    mut pending: Vec<Pending>,
+) -> Vec<Pending> {
+    let key = |name: &Name| {
+        if case_insensitive {
+            name.fold_case()
+        } else {
+            name.as_str().to_owned()
+        }
+    };
+    loop {
+        // The tree after the commit: node → (parent, name, live).
+        let mut tree: BTreeMap<NodeId, (Option<NodeId>, &Name, bool)> = remote
+            .iter()
+            .map(|(node, entry)| {
+                let live = !matches!(entry.node.kind, RemoteKind::Deleted);
+                (*node, (entry.node.parent, &entry.node.name, live))
+            })
+            .collect();
+        // Records that put a node somewhere it isn't yet (new, moved or restored).
+        let mut placing = BTreeSet::new();
+        for item in &pending {
+            let live = !matches!(item.payload.kind, NodeKind::Deleted);
+            let placement = (item.payload.parent, &item.payload.name, live);
+            if live && tree.get(&item.node) != Some(&placement) {
+                placing.insert(item.node);
+            }
+            tree.insert(item.node, placement);
+        }
+        let changed: BTreeSet<NodeId> = pending.iter().map(|item| item.node).collect();
+        let mut dropped = BTreeSet::new();
+
+        let mut places: BTreeMap<(Option<NodeId>, String), Vec<NodeId>> = BTreeMap::new();
+        for (node, (parent, name, live)) in &tree {
+            if *live {
+                places.entry((*parent, key(name))).or_default().push(*node);
+            }
+        }
+        for members in places.values().filter(|members| members.len() > 1) {
+            dropped.extend(members.iter().filter(|node| placing.contains(*node)));
+        }
+        for (node, (parent, _, live)) in &tree {
+            let Some(parent) = parent.filter(|_| *live) else {
+                continue;
+            };
+            match tree.get(&parent) {
+                Some((_, _, true)) => {}
+                Some((_, _, false)) if changed.contains(&parent) => {
+                    dropped.insert(parent);
+                }
+                // Only records are dropped: a node no record touches (a remote tree that
+                // is already broken) stays as it is.
+                _ => {
+                    dropped.insert(*node);
+                }
+            }
+        }
+        for &node in &placing {
+            let mut seen = BTreeSet::new();
+            let mut current = tree.get(&node).and_then(|(parent, _, _)| *parent);
+            while let Some(ancestor) = current {
+                if ancestor == node {
+                    dropped.insert(node);
+                    break;
+                }
+                if !seen.insert(ancestor) {
+                    break;
+                }
+                current = tree.get(&ancestor).and_then(|(parent, _, _)| *parent);
+            }
+        }
+        // Everything dropped is a record, so a pass that removes none is the last one.
+        let before = pending.len();
+        pending.retain(|item| !dropped.contains(&item.node));
+        if pending.len() == before {
+            return pending;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: u8) -> NodeId {
+        NodeId::from_bytes([n; 16])
+    }
+
+    fn version(counter: u64) -> Version {
+        Version {
+            device: DeviceId::from_bytes([9; 16]),
+            counter,
+        }
+    }
+
+    fn payload(parent: Option<u8>, name: &str, kind: NodeKind) -> NodePayload {
+        NodePayload {
+            format: NODE_FORMAT,
+            parent: parent.map(id),
+            name: Name::new(name).unwrap(),
+            kind,
+            version: version(1),
+            base: None,
+        }
+    }
+
+    /// A remote tree from (node, parent, name, kind).
+    fn remote(entries: &[(u8, Option<u8>, &str, NodeKind)]) -> BTreeMap<NodeId, RemoteEntry> {
+        entries
+            .iter()
+            .map(|(node, parent, name, kind)| {
+                (
+                    id(*node),
+                    RemoteEntry::from_payload(&payload(*parent, name, kind.clone()), 0),
+                )
+            })
+            .collect()
+    }
+
+    fn record(node: u8, parent: Option<u8>, name: &str, kind: NodeKind) -> Pending {
+        Pending {
+            node: id(node),
+            payload: payload(parent, name, kind),
+            base: None,
+        }
+    }
+
+    fn kept(remote: &BTreeMap<NodeId, RemoteEntry>, pending: Vec<Pending>) -> Vec<NodeId> {
+        consistent(remote, false, pending)
+            .iter()
+            .map(|item| item.node)
+            .collect()
+    }
+
+    #[test]
+    fn a_new_entry_at_a_taken_place_is_dropped_but_the_occupants_own_record_stays() {
+        // 1 stays at "x" (a record that keeps its place, e.g. a rename back or an edit);
+        // 2 is new at "x" and must yield.
+        let remote = remote(&[(1, None, "x", NodeKind::Folder)]);
+        let pending = vec![
+            record(1, None, "x", NodeKind::Folder),
+            record(2, None, "x", NodeKind::Folder),
+        ];
+        assert_eq!(kept(&remote, pending), vec![id(1)]);
+    }
+
+    #[test]
+    fn deleting_a_folder_that_keeps_a_live_child_is_dropped() {
+        let remote = remote(&[
+            (1, None, "d", NodeKind::Folder),
+            (2, Some(1), "child", NodeKind::Folder),
+        ]);
+        let pending = vec![
+            record(1, None, "d", NodeKind::Deleted),
+            record(3, None, "new", NodeKind::Folder),
+        ];
+        assert_eq!(kept(&remote, pending), vec![id(3)]);
+    }
+
+    #[test]
+    fn a_new_entry_in_a_folder_deleted_remotely_is_dropped() {
+        let remote = remote(&[(1, None, "d", NodeKind::Deleted)]);
+        let pending = vec![
+            record(2, Some(1), "child", NodeKind::Folder),
+            record(3, None, "new", NodeKind::Folder),
+        ];
+        assert_eq!(kept(&remote, pending), vec![id(3)]);
+    }
+
+    #[test]
+    fn a_new_entry_in_an_unknown_folder_is_dropped() {
+        let pending = vec![
+            record(2, Some(1), "child", NodeKind::Folder),
+            record(3, None, "new", NodeKind::Folder),
+        ];
+        assert_eq!(kept(&BTreeMap::new(), pending), vec![id(3)]);
+    }
+
+    #[test]
+    fn an_already_broken_remote_tree_does_not_drop_unrelated_records() {
+        // 2 lives in a deleted folder and 4 in an unknown one: other devices' problem, not a
+        // reason to hold back a record that does not touch them.
+        let remote = remote(&[
+            (1, None, "d", NodeKind::Deleted),
+            (2, Some(1), "orphan", NodeKind::Folder),
+            (4, Some(5), "lost", NodeKind::Folder),
+        ]);
+        let pending = vec![record(3, None, "new", NodeKind::Folder)];
+        assert_eq!(kept(&remote, pending), vec![id(3)]);
+    }
+
+    #[test]
+    fn two_folders_moved_into_each_other_are_both_dropped() {
+        let remote = remote(&[
+            (1, None, "a", NodeKind::Folder),
+            (2, None, "b", NodeKind::Folder),
+        ]);
+        let pending = vec![
+            record(1, Some(2), "a", NodeKind::Folder),
+            record(2, Some(1), "b", NodeKind::Folder),
+            record(3, None, "new", NodeKind::Folder),
+        ];
+        assert_eq!(kept(&remote, pending), vec![id(3)]);
+    }
+
+    #[test]
+    fn a_folder_moved_into_its_own_grandchild_is_dropped() {
+        let remote = remote(&[
+            (1, None, "a", NodeKind::Folder),
+            (2, Some(1), "b", NodeKind::Folder),
+            (3, Some(2), "c", NodeKind::Folder),
+        ]);
+        let pending = vec![record(1, Some(3), "a", NodeKind::Folder)];
+        assert_eq!(kept(&remote, pending), Vec::<NodeId>::new());
+    }
+
+    #[test]
+    fn a_folder_moved_under_a_preexisting_loop_is_kept_and_the_check_ends() {
+        // 1 and 2 already point at each other (a broken remote tree). Placing 3 inside 1
+        // must neither hang nor count as 3 inside itself.
+        let remote = remote(&[
+            (1, Some(2), "a", NodeKind::Folder),
+            (2, Some(1), "b", NodeKind::Folder),
+            (3, None, "c", NodeKind::Folder),
+        ]);
+        let pending = vec![record(3, Some(1), "c", NodeKind::Folder)];
+        assert_eq!(kept(&remote, pending), vec![id(3)]);
+    }
 }
