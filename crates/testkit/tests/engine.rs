@@ -224,6 +224,28 @@ fn a_case_only_rename_reaches_a_case_insensitive_device() {
     assert_eq!(b.sync().unwrap().planned, 0);
 }
 
+/// A deletion applied from the server leaves nothing behind in the index: the next sync has
+/// nothing to plan (DR-67, `local_step`'s `DeleteLocal` index removal).
+#[test]
+fn a_remote_deletion_is_applied_once() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("gone.txt"), b"g");
+    a.fs.write(&path("old/inner.txt"), b"i");
+    a.fs.write(&path("kept.txt"), b"k");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    a.fs.remove(&path("gone.txt"));
+    a.fs.remove(&path("old"));
+    a.sync().unwrap();
+    let report = b.sync().unwrap();
+    assert!(report.planned > 0, "{report:?}");
+    assert_eq!(b.tree(), a.tree());
+    assert_eq!(b.fs.content(&path("gone.txt")), None);
+    assert_eq!(b.sync().unwrap().planned, 0);
+}
+
 /// Device B's local file system operations while it applies renames made on device A.
 fn rename_cost(rules: FsRules, renames: &[(&str, &str)]) -> usize {
     let world = World::new(rules, 1);
