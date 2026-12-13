@@ -224,6 +224,41 @@ fn a_case_only_rename_reaches_a_case_insensitive_device() {
     assert_eq!(b.sync().unwrap().planned, 0);
 }
 
+/// Device B's local file system operations while it applies renames made on device A.
+fn rename_cost(rules: FsRules, renames: &[(&str, &str)]) -> usize {
+    let world = World::new(rules, 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("Notes.txt"), b"n");
+    a.fs.write(&path("Dir/inner.txt"), b"i");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    for (from, to) in renames {
+        a.fs.move_entry(&path(from), &path(to));
+    }
+    a.sync().unwrap();
+    let before = b.fs.operations();
+    let report = b.sync().unwrap();
+    assert_eq!(report.deferred, 0, "{report:?}");
+    assert_eq!(b.tree(), a.tree());
+    b.fs.operations() - before
+}
+
+/// A case-only rename on a case-insensitive device goes straight to `rename`: the target is
+/// the same entry, so it is neither stat-checked nor treated as taken (DR-67, `local_step`'s
+/// `same_entry` and pre-rename checks). A rename to a new name stats its target first, so it
+/// costs more operations than the case-only one.
+#[test]
+fn a_case_only_rename_skips_the_target_check() {
+    let rules = FsRules {
+        case_insensitive: true,
+        ..FsRules::default()
+    };
+    let case_only = rename_cost(rules, &[("Notes.txt", "notes.txt"), ("Dir", "dir")]);
+    let new_name = rename_cost(rules, &[("Notes.txt", "Memo.txt"), ("Dir", "Box")]);
+    assert!(case_only < new_name, "{case_only} vs {new_name}");
+}
+
 /// A file rewritten with the same size while it is being uploaded is not committed with a
 /// stale stat: the sync leaves it out and the next one uploads the new bytes (DR-67: the
 /// size/mtime/offset check after reading).
