@@ -83,6 +83,32 @@ fn deletions_and_moves_propagate() {
     assert_eq!(a.fs.content(&path("moved.txt")).unwrap(), b"moves");
 }
 
+/// A pure remote move (content unchanged) records the remote version with the new place, so
+/// the next sync has nothing to do and a later local edit uploads against the current version
+/// without a conflict. DR-67: kills `record_move`'s guard mutant (keeping the old version).
+#[test]
+fn a_remote_move_adopts_the_remote_version() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("moving.txt"), b"moves");
+    a.sync().unwrap();
+    b.sync().unwrap();
+
+    b.fs.move_entry(&path("moving.txt"), &path("moved.txt"));
+    b.sync().unwrap();
+    a.sync().unwrap();
+    assert_eq!(a.fs.content(&path("moved.txt")).unwrap(), b"moves");
+    let report = a.sync().unwrap();
+    assert_eq!(report.planned, 0, "{report:?}");
+
+    a.fs.write(&path("moved.txt"), b"edited");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    assert_eq!(b.tree(), a.tree());
+    assert_eq!(b.fs.content(&path("moved.txt")).unwrap(), b"edited");
+}
+
 /// The engine reads files in 1 MiB blocks (`READ_BLOCK`) and asks the server which chunks it
 /// lacks once per 32 MiB of plaintext (`UPLOAD_BATCH_BYTES`). DR-67: pins both, and that a file
 /// of whole blocks (end found by an empty read) is uploaded, not taken for a changed file.
