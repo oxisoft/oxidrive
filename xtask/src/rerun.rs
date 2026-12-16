@@ -4,9 +4,9 @@
 //! the annotation "The job was not acquired by Runner of type hosted even after multiple
 //! attempts" and main stays red until someone re-runs it by hand (DR-58). The
 //! `rerun-capacity` workflow calls `cargo xtask rerun-capacity <run-id>` when CI or Daily
-//! completes. A run is re-run only on its first attempt and only when every failed job
-//! carries that annotation, so a real failure (or a run cancelled by a newer push) is never
-//! re-run.
+//! completes. A run is re-run at most twice (attempts 1 and 2: one re-run was not enough
+//! when the macOS shortage lasted, DR-72) and only when every failed job carries that
+//! annotation, so a real failure (or a run cancelled by a newer push) is never re-run.
 
 use std::path::Path;
 use std::process::Command;
@@ -49,10 +49,15 @@ pub(crate) enum Decision {
     Skip(String),
 }
 
+/// The last attempt that may still be re-run: at most this many automatic re-runs.
+const MAX_RERUNS: u64 = 2;
+
 /// Decides from the run's attempt number and the jobs of that attempt.
 pub(crate) fn decide(attempt: u64, jobs: &[Job]) -> Decision {
-    if attempt != 1 {
-        return Decision::Skip(format!("attempt {attempt}: a run is re-run only once"));
+    if attempt > MAX_RERUNS {
+        return Decision::Skip(format!(
+            "attempt {attempt}: a run is re-run at most {MAX_RERUNS} times"
+        ));
     }
     let failed: Vec<&Job> = jobs.iter().filter(|job| job.failed()).collect();
     if failed.is_empty() {
@@ -224,9 +229,29 @@ mod tests {
     }
 
     #[test]
-    fn never_reruns_a_second_attempt() {
+    fn reruns_a_second_attempt_cancelled_for_capacity_again() {
+        // Daily 49839887826 (2026-12-16): the iOS job was not acquired on attempts 1 and 2.
+        let jobs = [
+            job("client lib (iOS)", "cancelled", &[NOT_ACQUIRED]),
+            job("cargo xtask deny", "success", &[]),
+        ];
+        assert_eq!(
+            decide(2, &jobs),
+            Decision::Rerun(vec!["client lib (iOS)".to_owned()])
+        );
+    }
+
+    #[test]
+    fn never_reruns_a_third_attempt() {
         let jobs = [job("test (macos-latest)", "cancelled", &[NOT_ACQUIRED])];
-        assert!(matches!(decide(2, &jobs), Decision::Skip(reason) if reason.contains("attempt 2")));
+        assert!(matches!(decide(3, &jobs), Decision::Skip(reason) if reason.contains("attempt 3")));
+        assert!(matches!(decide(4, &jobs), Decision::Skip(_)));
+    }
+
+    #[test]
+    fn never_reruns_a_real_failure_on_the_second_attempt() {
+        let jobs = [job("client lib (iOS)", "failure", &["exit code 101"])];
+        assert!(matches!(decide(2, &jobs), Decision::Skip(reason) if reason.contains("iOS")));
     }
 
     #[test]
