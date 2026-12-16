@@ -515,6 +515,39 @@ fn answers_without_an_error_body_and_engine_error_mapping() {
 }
 
 #[test]
+fn a_token_close_to_expiry_is_renewed_early() {
+    // Sessions of three minutes: inside the five-minute renewal margin from the start.
+    let prepared = prepare(1, None, "[limits]\nsession = \"3m\"\n");
+    runtime().block_on(async {
+        let server = start(&prepared).await;
+        let session = session(&prepared, 0);
+        let first = session.token().await.unwrap();
+        assert_ne!(session.token().await.unwrap(), first);
+        stop(server).await;
+    });
+}
+
+#[test]
+fn dropping_the_event_socket_ends_its_task() {
+    let prepared = prepare(0, None, "");
+    runtime().block_on(async {
+        // Never started: the task waits a second before it tries again.
+        let api = Api::new(&prepared.origin, Trust::System).unwrap();
+        let session = Session::new(api, device_key(0));
+        let mut events = Events::start(Arc::clone(&session));
+        assert!(matches!(notice(&mut events).await, Notice::Disconnected(_)));
+        assert_eq!(Arc::strong_count(&session), 2);
+        drop(events);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            Arc::strong_count(&session),
+            1,
+            "the task let go of the session"
+        );
+    });
+}
+
+#[test]
 fn the_event_socket_follows_tls_and_reports_losing_the_server() {
     let certs = tempfile::tempdir().unwrap();
     let (cert, key, der) = certificate(certs.path());

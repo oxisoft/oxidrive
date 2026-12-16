@@ -518,3 +518,26 @@ impl FileSystem for OsFs {
         std::future::ready(self.discard_temp_now(temp))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_errors_map_to_fs_errors() {
+        // A folder that filled up again between the engine's check and its removal (a race
+        // the public calls can't stage) is "not empty": the engine sees the step blocked.
+        let kinds = [
+            (io::ErrorKind::NotFound, FsError::NotFound),
+            (io::ErrorKind::AlreadyExists, FsError::AlreadyExists),
+            (io::ErrorKind::DirectoryNotEmpty, FsError::NotEmpty),
+        ];
+        for (kind, expected) in kinds {
+            assert_eq!(io_error(&io::Error::from(kind)), expected);
+        }
+        assert!(matches!(
+            io_error(&io::Error::from(io::ErrorKind::PermissionDenied)),
+            FsError::Io(_)
+        ));
+    }
+}
