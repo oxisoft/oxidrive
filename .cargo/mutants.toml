@@ -1,4 +1,9 @@
-# cargo-mutants settings (DR-57). Run: cargo mutants -p oxisoft-drive-crypto -p oxisoft-drive-chunking
+# cargo-mutants settings (DR-57, DR-67). Runs (as in .github/workflows/daily.yml):
+#   cargo mutants -p oxisoft-drive-crypto -p oxisoft-drive-chunking
+#   cargo mutants -p oxisoft-drive-proto
+#   cargo mutants -p oxisoft-drive-core \
+#     --test-package oxisoft-drive-core,oxisoft-drive-sim,oxisoft-drive-testkit --timeout 240 \
+#     -- -- --skip seeds_on_ --skip seeds_over_http --skip postgres
 #
 # Every exclusion is an equivalent or unobservable mutant, with the reason next to it.
 # Anything new that cargo-mutants reports as MISSED needs a test, not an entry here.
@@ -9,6 +14,32 @@ exclude_re = [
   "hash\\.rs:.*replace <impl Drop for KeyedHasher>::drop with \\(\\)",
   # Suite::V1's id is 1, so `Suite::id -> 1` is equivalent while V1 is the only suite.
   "suite\\.rs:.*replace Suite::id -> u8 with 1",
+  # DR-67 (core): there is one key per epoch, so a second key of the current epoch never
+  # arrives; `>` -> `>=` only differs in which of two same-epoch keys is current.
+  "remote\\.rs:.*replace > with >= in CollectionKeys::add",
+  # DR-67 (core): every non-live remote node is RemoteKind::Deleted (find_live), so the
+  # `if obs.remote_live` guard on the File arm never filters anything.
+  "reconcile\\.rs:.*replace match guard obs\\.remote_live with true in Planner<'a>::observe",
+  # DR-67 (core): commit_uploads closes a batch when the next record would pass 1 MiB;
+  # `>` -> `>=` differs only when it lands on exactly 1 048 576 bytes, which padded record
+  # sizes don't reach in practice (the limit itself is pinned by a testkit engine test).
+  "engine\\.rs:.*replace > with >= in Engine<F, S, I, C, R>::commit_uploads",
+  # DR-67 (core): carried_descendants' move filter. With `||` the batch also yields
+  # (path, path) pairs for folders that stay put (carrying is then the identity) and pairs for
+  # moved files, which hold no entries below them; the filter at 1194 excludes the entry
+  # itself. Same carried paths, a few no-op puts.
+  "engine\\.rs:1179:65: replace && with \\|\\| in Engine<F, S, I, C, R>::carried_descendants",
+  # DR-67 (core): after a set-aside the same claim is looked at again (`*= 1` keeps the
+  # index); its new place is free by construction (set_aside checks remote_owned), so the
+  # second look just steps on. One extra iteration, same plan. (The pattern also covers the
+  # two other `index += 1` lines there, which `*=` turns into an endless loop: timeouts.)
+  "reconcile\\.rs:.*replace \\+= with \\*= in Planner<'a>::resolve_collisions",
+  # DR-67 (core): upload_content's buffer bound (not the EOF test below it) only limits how
+  # much is buffered. `<` -> `<=`
+  # reads one more block when the buffer holds exactly one maximum chunk; the cut never passes
+  # max and every block is read until EOF either way, so the same reads (earlier), the same
+  # chunks and the same hash. Only peak memory differs by one 1 MiB block.
+  "engine\\.rs:935:40: replace < with <= in Engine<F, S, I, C, R>::upload_content",
 ]
 
 # Tests that seal 16 MiB chunks are slow in debug builds.

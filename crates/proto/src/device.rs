@@ -399,6 +399,29 @@ mod tests {
     }
 
     #[test]
+    fn trust_needs_listed_and_not_revoked() {
+        // Listed and revoked at once: revocation wins.
+        let both = list(1, &[1, 2], &[2]);
+        assert!(both.is_trusted(&DeviceId::from_bytes([1; 16])));
+        assert!(!both.is_trusted(&DeviceId::from_bytes([2; 16])));
+        // Neither listed nor revoked: not trusted either.
+        assert!(!both.is_trusted(&DeviceId::from_bytes([3; 16])));
+    }
+
+    #[test]
+    fn revocations_carry_forward() {
+        let revoked = list(2, &[1], &[2]);
+        // Keeping the revocation and not listing the device again is a valid update.
+        assert_eq!(list(3, &[1], &[2]).check_update(Some(&revoked)), Ok(()));
+        assert_eq!(list(4, &[1, 3], &[2]).check_update(Some(&revoked)), Ok(()));
+        // Dropping the revocation is not, even when the device stays unlisted.
+        assert_eq!(
+            list(3, &[1], &[]).check_update(Some(&revoked)),
+            Err(ProtoError::Inconsistent("revoked device trusted again"))
+        );
+    }
+
+    #[test]
     fn publications_and_attestations_round_trip() {
         let account = account(9);
         let kem = oxisoft_drive_crypto::keys::AccountKemKey::generate(&mut rng(10));

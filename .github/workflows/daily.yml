@@ -73,6 +73,75 @@ jobs:
             exit "$status"
           fi
 
+  # Mutation testing of the wire decoding of untrusted server input (DR-67), same rules.
+  mutants-proto:
+    name: cargo mutants (proto)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: cargo mutants
+        run: |
+          ulimit -v 6291456
+          status=0
+          cargo mutants -p oxisoft-drive-proto || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
+            cat mutants.out/missed.txt || true
+            exit "$status"
+          fi
+
+  # Mutation testing of the sync engine (DR-67), same rules, in 10 shards (~450 mutants, ~1 min each).
+  # The engine's logic is tested by sim (fixed seeds) and testkit (engine model, failures,
+  # races) too, so those test packages run against every core mutant; core's own tests
+  # alone would report most engine mutants as missed. --timeout is explicit: the automatic
+  # one comes from the baseline, which runs core's tests only. The seeds against a real
+  # server need Postgres; the same engine logic runs in memory in the other seeds.
+  mutants-core:
+    name: cargo mutants (core ${{ matrix.shard }}/10)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-mutants@27.1.0
+      # cargo-mutants' baseline runs core's tests only. A sim/testkit test that always fails
+      # (one needing Postgres) would make every mutant look caught, so prove they pass first.
+      - name: baseline (all test packages, same filters)
+        run: |
+          ulimit -v 6291456
+          cargo test -p oxisoft-drive-core -p oxisoft-drive-sim -p oxisoft-drive-testkit \
+            -- --skip seeds_on_ --skip seeds_over_http --skip postgres
+      - name: cargo mutants
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          ulimit -v 6291456
+          status=0
+          cargo mutants -p oxisoft-drive-core \
+            --test-package oxisoft-drive-core,oxisoft-drive-sim,oxisoft-drive-testkit \
+            --shard "$SHARD/10" --timeout 240 \
+            -- -- --skip seeds_on_ --skip seeds_over_http --skip postgres || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
+            cat mutants.out/missed.txt || true
+            exit "$status"
+          fi
+
   # Fuzz smoke run of the decoders of untrusted bytes (DR-61): 60 s per target from the seed
   # corpus (fuzz/src/bin/seeds.rs). Nightly only here: libFuzzer needs -Zsanitizer. No ulimit
   # (AddressSanitizer reserves terabytes of address space): -rss_limit_mb (also the malloc

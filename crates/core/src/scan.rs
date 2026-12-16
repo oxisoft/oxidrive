@@ -134,3 +134,188 @@ pub async fn content_hash<F: FileSystem>(
     }
     Ok(ContentHash(hasher.finalize()))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::{Future, ready};
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    use oxisoft_drive_crypto::keys::CollectionKey;
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+
+    use super::*;
+    use crate::reconcile::FsRules;
+    use crate::traits::{DirList, TempId};
+
+    /// The futures here never wait, so one poll finishes them.
+    fn now<T>(future: impl Future<Output = T>) -> T {
+        match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => value,
+            Poll::Pending => unreachable!("the test file system never waits"),
+        }
+    }
+
+    /// One file, `data`, served in blocks; counts the reads.
+    struct OneFile {
+        data: Vec<u8>,
+        reads: AtomicUsize,
+    }
+
+    fn unused<T>() -> std::future::Ready<Result<T, FsError>> {
+        ready(Err(FsError::Io("not used by the scanner".into())))
+    }
+
+    impl FileSystem for OneFile {
+        fn rules(&self) -> FsRules {
+            FsRules::default()
+        }
+        fn list(&self, _: &RelPath) -> impl Future<Output = Result<DirList, FsError>> + Send {
+            unused()
+        }
+        fn stat(
+            &self,
+            _: &RelPath,
+        ) -> impl Future<Output = Result<Option<FsEntry>, FsError>> + Send {
+            unused()
+        }
+        fn read(
+            &self,
+            _: &RelPath,
+            offset: u64,
+            len: usize,
+        ) -> impl Future<Output = Result<Vec<u8>, FsError>> + Send {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let start = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(self.data.len());
+            let end = start.saturating_add(len).min(self.data.len());
+            ready(Ok(self.data[start..end].to_vec()))
+        }
+        fn create_dir(&self, _: &RelPath) -> impl Future<Output = Result<u64, FsError>> + Send {
+            unused()
+        }
+        fn rename(
+            &self,
+            _: &RelPath,
+            _: &RelPath,
+        ) -> impl Future<Output = Result<(), FsError>> + Send {
+            unused()
+        }
+        fn remove_file(
+            &self,
+            _: &RelPath,
+            _: Stat,
+        ) -> impl Future<Output = Result<(), FsError>> + Send {
+            unused()
+        }
+        fn remove_dir(&self, _: &RelPath) -> impl Future<Output = Result<(), FsError>> + Send {
+            unused()
+        }
+        fn create_temp(&self) -> impl Future<Output = Result<TempId, FsError>> + Send {
+            unused()
+        }
+        fn append_temp(
+            &self,
+            _: TempId,
+            _: &[u8],
+        ) -> impl Future<Output = Result<(), FsError>> + Send {
+            unused()
+        }
+        fn commit_temp(
+            &self,
+            _: TempId,
+            _: &RelPath,
+            _: Option<Stat>,
+            _: i64,
+            _: bool,
+        ) -> impl Future<Output = Result<Stat, FsError>> + Send {
+            unused()
+        }
+        fn discard_temp(&self, _: TempId) -> impl Future<Output = Result<(), FsError>> + Send {
+            unused()
+        }
+    }
+
+    fn id_key() -> IdKey {
+        CollectionKey::generate(&mut ChaCha20Rng::from_seed([7; 32]), 1).id()
+    }
+
+    fn expected(key: &IdKey, data: &[u8]) -> ContentHash {
+        ContentHash(KeyedHasher::new(key).update(data).finalize())
+    }
+
+    /// The block size, spelled out so a changed `READ_BLOCK` shows up as a different read count.
+    const MIB: usize = 1 << 20;
+
+    /// 2.5 MiB of non-repeating bytes, so a hash of the wrong range never matches.
+    fn file() -> OneFile {
+        let data = (0..MIB * 5 / 2)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        OneFile {
+            data,
+            reads: AtomicUsize::new(0),
+        }
+    }
+
+    fn path() -> RelPath {
+        RelPath::parse("a.bin").unwrap()
+    }
+
+    #[test]
+    fn a_file_is_hashed_whole_in_one_megabyte_blocks() {
+        let key = id_key();
+        let fs = file();
+        let size = fs.data.len() as u64;
+        assert_eq!(
+            now(content_hash(&fs, &path(), size, &key)).unwrap(),
+            expected(&key, &fs.data)
+        );
+        // Three reads: two full blocks and the half block that ends it.
+        assert_eq!(fs.reads.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_file_that_grew_since_its_stat_is_hashed_up_to_the_stat_size() {
+        let key = id_key();
+        let fs = file();
+        let size = MIB as u64;
+        // The stat said one block; the scan hashes what the stat describes and stops.
+        assert_eq!(
+            now(content_hash(&fs, &path(), size, &key)).unwrap(),
+            expected(&key, &fs.data[..MIB])
+        );
+        assert_eq!(fs.reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_file_that_shrank_since_its_stat_ends_at_its_real_end() {
+        let key = id_key();
+        let fs = file();
+        let size = fs.data.len() as u64 * 2;
+        assert_eq!(
+            now(content_hash(&fs, &path(), size, &key)).unwrap(),
+            expected(&key, &fs.data)
+        );
+        assert_eq!(fs.reads.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn only_the_top_level_engine_folder_is_the_engine_path() {
+        for engine in [".oxidrive", ".oxidrive/marker", ".oxidrive/tmp/x"] {
+            assert!(is_engine_path(&RelPath::parse(engine).unwrap()), "{engine}");
+        }
+        for user in [
+            "a.txt",
+            "docs/.oxidrive",
+            "docs/.oxidrive/marker",
+            ".oxidrive2",
+        ] {
+            assert!(!is_engine_path(&RelPath::parse(user).unwrap()), "{user}");
+        }
+        assert_eq!(marker_path().to_string(), ".oxidrive/marker");
+    }
+}

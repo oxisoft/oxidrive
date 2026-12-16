@@ -58,6 +58,8 @@ struct Inner {
     changes: u64,
     failures: Vec<(FsOp, FsError)>,
     operations: usize,
+    /// Every trait operation so far, in order (to find an exact point for a race).
+    log: Vec<FsOp>,
     fail_at: Option<(usize, FsError)>,
     act_at: Option<(usize, UserAction)>,
 }
@@ -164,6 +166,13 @@ impl MemFs {
         inner.failures.clear();
     }
 
+    /// Every trait operation so far, in order: `log()[n]` is the operation `act_after(n, ..)`
+    /// counted from a fresh file system lands before.
+    #[must_use]
+    pub fn log(&self) -> Vec<FsOp> {
+        self.lock().log.clone()
+    }
+
     /// How many trait operations ran so far (to inject failures at every point).
     #[must_use]
     pub fn operations(&self) -> usize {
@@ -184,6 +193,7 @@ impl MemFs {
         }
         let mut inner = self.lock();
         inner.operations += 1;
+        inner.log.push(op);
         if inner
             .fail_at
             .as_ref()

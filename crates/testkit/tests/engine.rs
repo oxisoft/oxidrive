@@ -3,7 +3,7 @@
 #![cfg(test)]
 
 use oxisoft_drive_core::{FsRules, RelPath};
-use oxisoft_drive_testkit::World;
+use oxisoft_drive_testkit::{ServerFailure, ServerOp, UserAction, World};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{Rng, SeedableRng};
 
@@ -81,4 +81,298 @@ fn deletions_and_moves_propagate() {
     assert_eq!(a.tree(), b.tree());
     assert!(a.fs.content(&path("gone.txt")).is_none());
     assert_eq!(a.fs.content(&path("moved.txt")).unwrap(), b"moves");
+}
+
+/// A pure remote move (content unchanged) records the remote version with the new place, so
+/// the next sync has nothing to do and a later local edit uploads against the current version
+/// without a conflict. DR-67: kills `record_move`'s guard mutant (keeping the old version).
+#[test]
+fn a_remote_move_adopts_the_remote_version() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("moving.txt"), b"moves");
+    a.sync().unwrap();
+    b.sync().unwrap();
+
+    b.fs.move_entry(&path("moving.txt"), &path("moved.txt"));
+    b.sync().unwrap();
+    a.sync().unwrap();
+    assert_eq!(a.fs.content(&path("moved.txt")).unwrap(), b"moves");
+    let report = a.sync().unwrap();
+    assert_eq!(report.planned, 0, "{report:?}");
+
+    a.fs.write(&path("moved.txt"), b"edited");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    assert_eq!(b.tree(), a.tree());
+    assert_eq!(b.fs.content(&path("moved.txt")).unwrap(), b"edited");
+}
+
+/// A device far behind reads the server's commits in pages of 256 and keeps reading while the
+/// server says there are more, so one sync brings it fully up to date. DR-67: kills the
+/// `!page.more` mutant in `RemoteState::refresh` (stopping after the first page).
+#[test]
+fn a_device_far_behind_reads_every_page_in_one_sync() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    for n in 0..260 {
+        a.fs.write(&path(&format!("f{n}")), format!("file {n}").as_bytes());
+        assert_eq!(a.sync().unwrap().commits, 1);
+    }
+    b.sync().unwrap();
+    assert_eq!(b.tree(), a.tree());
+}
+
+/// The engine reads files in 1 MiB blocks (`READ_BLOCK`) and asks the server which chunks it
+/// lacks once per 32 MiB of plaintext (`UPLOAD_BATCH_BYTES`). DR-67: pins both, and that a file
+/// of whole blocks (end found by an empty read) is uploaded, not taken for a changed file.
+#[test]
+fn a_file_of_whole_read_blocks_is_read_in_blocks_and_asked_for_once() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    let mut data = vec![0; 2 * 1024 * 1024];
+    ChaCha20Rng::from_seed([6; 32]).fill_bytes(&mut data);
+    a.fs.write(&path("two-blocks.bin"), &data);
+    let fs_before = a.fs.operations();
+    let missing_before = world.server.calls(ServerOp::Missing);
+    let report = a.sync().unwrap();
+    assert_eq!(report.commits, 1, "{report:?}");
+    assert_eq!(report.deferred, 0, "{report:?}");
+    // Two full blocks and one empty read, plus a few stats: far fewer than 2 KiB blocks.
+    assert!(
+        a.fs.operations() - fs_before < 50,
+        "{}",
+        a.fs.operations() - fs_before
+    );
+    assert_eq!(world.server.calls(ServerOp::Missing) - missing_before, 1);
+    b.sync().unwrap();
+    assert_eq!(b.fs.content(&path("two-blocks.bin")).unwrap(), data);
+}
+
+/// Past 32 MiB the engine flushes a batch mid-file, and a chunk the file repeats is uploaded
+/// once (DR-67: batch byte counting and the per-batch `sent` set).
+#[test]
+fn a_big_repetitive_file_flushes_twice_and_uploads_its_chunk_once() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let data = vec![0; 33 * 1024 * 1024];
+    a.fs.write(&path("zeros.bin"), &data);
+    let report = a.sync().unwrap();
+    assert_eq!(report.commits, 1, "{report:?}");
+    assert_eq!(world.server.calls(ServerOp::Missing), 2);
+    // Zeros cut at the maximum chunk size: every chunk is the same one.
+    assert_eq!(world.server.calls(ServerOp::PutChunk), 1);
+}
+
+/// A commit holds at most 1000 records (`MAX_RECORDS`): 1001 new files go out as two commits,
+/// the first one full, and the index ends on the second head (DR-67: commit batching and the
+/// head written after each batch).
+#[test]
+fn more_than_a_thousand_records_split_into_two_commits() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    for n in 0..1001 {
+        a.fs.write(&path(&format!("f{n}")), b"x");
+    }
+    let report = a.sync().unwrap();
+    assert_eq!(report.commits, 2, "{report:?}");
+    let commits = world.server.inner().commits(world.collection);
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0].records.len(), 1000);
+    assert_eq!(commits[1].records.len(), 1);
+    let head = a.index.snapshot().head.unwrap();
+    assert_eq!(head.seq, 2);
+    assert_eq!(head.hash, commits[1].hash());
+    b.sync().unwrap();
+    assert_eq!(b.tree(), a.tree());
+}
+
+/// A commit holds at most 1 MiB of sealed records (`MAX_COMMIT_BYTES`): files with long chunk
+/// lists fill it well before 1000 records, and the batch closes just under the limit.
+#[test]
+fn a_commit_closes_before_one_mebibyte_of_records() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut rng = ChaCha20Rng::from_seed([7; 32]);
+    let mut data = vec![0; 40_000];
+    for n in 0..300 {
+        rng.fill_bytes(&mut data);
+        a.fs.write(&path(&format!("f{n}")), &data);
+    }
+    let report = a.sync().unwrap();
+    let commits = world.server.inner().commits(world.collection);
+    let sizes: Vec<(usize, usize)> = commits
+        .iter()
+        .map(|commit| {
+            let records = commit.records().unwrap();
+            (records.len(), records.iter().map(|r| r.sealed.len()).sum())
+        })
+        .collect();
+    assert_eq!(report.commits, commits.len(), "{report:?}");
+    assert!(commits.len() >= 2, "{sizes:?}");
+    let per_record = sizes[0].1 / sizes[0].0;
+    for (index, &(records, bytes)) in sizes.iter().enumerate() {
+        assert!(bytes <= 1024 * 1024, "{sizes:?}");
+        if index + 1 < sizes.len() {
+            // Full: one more record of this size would not have fitted.
+            assert!(bytes + per_record > 1024 * 1024 - per_record, "{sizes:?}");
+            assert!(records < 1000, "{sizes:?}");
+        }
+    }
+    assert_eq!(sizes.iter().map(|s| s.0).sum::<usize>(), 300, "{sizes:?}");
+}
+
+/// Debug output names the engine, its config and the synced head, but never secrets.
+#[test]
+fn debug_output_shows_head_and_config() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    a.fs.write(&path("x"), b"1");
+    a.sync().unwrap();
+    let text = format!("{:?}", a.engine);
+    assert!(text.starts_with("Engine {"), "{text}");
+    assert!(text.contains("config: EngineConfig {"), "{text}");
+    assert!(text.contains("head: Some("), "{text}");
+    assert!(text.contains("nodes: 1"), "{text}");
+    assert!(text.contains("trusted: 2"), "{text}");
+    assert!(!text.contains("signing_key"), "{text}");
+}
+
+/// On a case-insensitive folder a rename that only changes case is applied, even though the
+/// new name "exists" (it is the same entry): DR-67, `local_step`'s `same_entry` check.
+#[test]
+fn a_case_only_rename_reaches_a_case_insensitive_device() {
+    let rules = FsRules {
+        case_insensitive: true,
+        ..FsRules::default()
+    };
+    let world = World::new(rules, 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("Notes.txt"), b"n");
+    a.fs.write(&path("Dir/inner.txt"), b"i");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    a.fs.move_entry(&path("Notes.txt"), &path("notes.txt"));
+    a.fs.move_entry(&path("Dir"), &path("dir"));
+    a.sync().unwrap();
+    let report = b.sync().unwrap();
+    assert_eq!(report.deferred, 0, "{report:?}");
+    assert_eq!(b.tree(), a.tree());
+    assert_eq!(b.sync().unwrap().planned, 0);
+}
+
+/// A deletion applied from the server leaves nothing behind in the index: the next sync has
+/// nothing to plan (DR-67, `local_step`'s `DeleteLocal` index removal).
+#[test]
+fn a_remote_deletion_is_applied_once() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("gone.txt"), b"g");
+    a.fs.write(&path("old/inner.txt"), b"i");
+    a.fs.write(&path("kept.txt"), b"k");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    a.fs.remove(&path("gone.txt"));
+    a.fs.remove(&path("old"));
+    a.sync().unwrap();
+    let report = b.sync().unwrap();
+    assert!(report.planned > 0, "{report:?}");
+    assert_eq!(b.tree(), a.tree());
+    assert_eq!(b.fs.content(&path("gone.txt")), None);
+    assert_eq!(b.sync().unwrap().planned, 0);
+}
+
+/// Device B's local file system operations while it applies renames made on device A.
+fn rename_cost(rules: FsRules, renames: &[(&str, &str)]) -> usize {
+    let world = World::new(rules, 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("Notes.txt"), b"n");
+    a.fs.write(&path("Dir/inner.txt"), b"i");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    for (from, to) in renames {
+        a.fs.move_entry(&path(from), &path(to));
+    }
+    a.sync().unwrap();
+    let before = b.fs.operations();
+    let report = b.sync().unwrap();
+    assert_eq!(report.deferred, 0, "{report:?}");
+    assert_eq!(b.tree(), a.tree());
+    b.fs.operations() - before
+}
+
+/// A case-only rename on a case-insensitive device goes straight to `rename`: the target is
+/// the same entry, so it is neither stat-checked nor treated as taken (DR-67, `local_step`'s
+/// `same_entry` and pre-rename checks). A rename to a new name stats its target first, so it
+/// costs more operations than the case-only one.
+#[test]
+fn a_case_only_rename_skips_the_target_check() {
+    let rules = FsRules {
+        case_insensitive: true,
+        ..FsRules::default()
+    };
+    let case_only = rename_cost(rules, &[("Notes.txt", "notes.txt"), ("Dir", "dir")]);
+    let new_name = rename_cost(rules, &[("Notes.txt", "Memo.txt"), ("Dir", "Box")]);
+    assert!(case_only < new_name, "{case_only} vs {new_name}");
+}
+
+/// An `Appended` answer naming another head than the new commit's is not taken as success:
+/// the sync tries again and the commit really lands (DR-67, `commit_uploads`' head guard).
+#[test]
+fn an_append_answer_with_a_foreign_head_is_not_trusted() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("first.txt"), b"1");
+    a.sync().unwrap();
+    a.fs.write(&path("second.txt"), b"2");
+    world
+        .server
+        .fail_next(ServerOp::Append, ServerFailure::WrongHead);
+    let appends = world.server.calls(ServerOp::Append);
+    let report = a.sync().unwrap();
+    assert_eq!(report.commits, 1, "{report:?}");
+    assert_eq!(world.server.calls(ServerOp::Append) - appends, 2);
+    b.sync().unwrap();
+    assert_eq!(b.fs.content(&path("second.txt")).unwrap(), b"2");
+    assert_eq!(b.tree(), a.tree());
+    assert_eq!(a.sync().unwrap().planned, 0);
+}
+
+/// A file rewritten with the same size while it is being uploaded is not committed with a
+/// stale stat: the sync leaves it out and the next one uploads the new bytes (DR-67: the
+/// size/mtime/offset check after reading).
+#[test]
+fn a_same_size_rewrite_during_upload_waits_for_the_next_sync() {
+    let plain = World::new(FsRules::default(), 1);
+    let mut probe = plain.device(0).unwrap();
+    probe.fs.write(&path("f.txt"), b"aaaa");
+    let before = probe.fs.operations();
+    probe.sync().unwrap();
+    let total = probe.fs.operations() - before;
+    for n in 0..total {
+        let world = World::new(FsRules::default(), 1);
+        let mut a = world.device(0).unwrap();
+        let mut b = world.device(1).unwrap();
+        a.fs.write(&path("f.txt"), b"aaaa");
+        a.fs.act_after(n, UserAction::Write(path("f.txt"), b"bbbb".to_vec()));
+        let report = a.sync().unwrap();
+        if report.commits > 0 {
+            continue;
+        }
+        b.sync().unwrap();
+        assert_eq!(b.fs.content(&path("f.txt")), None);
+        assert_eq!(a.sync().unwrap().commits, 1);
+        b.sync().unwrap();
+        assert_eq!(b.fs.content(&path("f.txt")).unwrap(), b"bbbb");
+        return;
+    }
+    panic!("no rewrite point kept the upload for the next sync");
 }

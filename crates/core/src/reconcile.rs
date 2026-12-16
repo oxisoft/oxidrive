@@ -1390,6 +1390,21 @@ mod tests {
             };
         });
         assert_eq!(strict.paused, Some(Pause::MassDelete { deletions: 9 }));
+        // Both limits are exclusive: exactly the maximum count or share still syncs.
+        let brake = |max_count, max_percent, min_count| {
+            plan_with(&setup, |o| {
+                o.brake = MassDeleteBrake {
+                    max_count,
+                    max_percent,
+                    min_count,
+                };
+            })
+            .paused
+        };
+        assert_eq!(brake(9, 100, 100), None);
+        // 9 of 20 files is 45 %.
+        assert_eq!(brake(100, 45, 1), None);
+        assert_eq!(brake(100, 44, 1), Some(Pause::MassDelete { deletions: 9 }));
     }
 
     #[test]
@@ -1823,6 +1838,193 @@ mod tests {
                 node: id(1),
                 resurrect: false
             }]
+        );
+    }
+
+    #[test]
+    fn a_three_way_case_clash_keeps_the_synced_one() {
+        // Three names folding to one: the node already synced at its path stays, the other
+        // two are skipped. An ignored folder's child is excluded silently, not reported as
+        // inside a skipped folder, even while other skips exist.
+        let setup = Setup {
+            base: [(id(2), base_file("Ab", 2, 200, 1))].into(),
+            local: [(path("Ab"), local_file(2, 200))].into(),
+            remote: [
+                (id(1), remote_file(None, "ab", 1, 1)),
+                (id(2), remote_file(None, "Ab", 2, 1)),
+                (id(3), remote_file(None, "AB", 3, 1)),
+                (id(6), remote_folder(None, "cache", 1)),
+                (id(7), remote_file(Some(6), "inside", 7, 1)),
+            ]
+            .into(),
+        };
+        let ignored = |p: &RelPath, _: bool| p.to_string() == "cache";
+        let plan = plan_with(&setup, |o| {
+            o.fs = FsRules {
+                case_insensitive: true,
+                windows_names: false,
+            };
+            o.is_ignored = &ignored;
+        });
+        let mut skipped: Vec<(NodeId, SkipReason)> =
+            plan.skipped.iter().map(|s| (s.node, s.reason)).collect();
+        skipped.sort_by_key(|(node, _)| *node);
+        assert_eq!(
+            skipped,
+            vec![
+                (id(1), SkipReason::CaseClash),
+                (id(3), SkipReason::CaseClash)
+            ]
+        );
+        assert_eq!(plan.steps, [] as [Step; 0]);
+    }
+
+    #[test]
+    fn a_paused_plan_still_reports_its_skips() {
+        let setup = Setup {
+            base: [(id(1), base_file("f", 1, 100, 1))].into(),
+            local: LocalTree::new(),
+            remote: [
+                (id(1), remote_file(None, "f", 1, 1)),
+                (id(2), remote_folder(None, "aux", 1)),
+            ]
+            .into(),
+        };
+        let plan = plan_with(&setup, |o| {
+            o.fs = FsRules {
+                case_insensitive: false,
+                windows_names: true,
+            };
+            o.brake = MassDeleteBrake {
+                max_count: 0,
+                max_percent: 100,
+                min_count: 1,
+            };
+        });
+        assert_eq!(plan.paused, Some(Pause::MassDelete { deletions: 1 }));
+        let skipped: Vec<(NodeId, SkipReason)> =
+            plan.skipped.iter().map(|s| (s.node, s.reason)).collect();
+        assert_eq!(skipped, vec![(id(2), SkipReason::WindowsName)]);
+    }
+
+    #[test]
+    fn both_sides_moving_a_file_takes_the_remote_place_only() {
+        let setup = Setup {
+            base: [(id(1), base_file("f", 1, 100, 1))].into(),
+            local: [(path("g"), local_file(1, 100))].into(),
+            remote: [(id(1), remote_file(None, "h", 1, 2))].into(),
+        };
+        assert_eq!(plan_of(&setup).steps, vec![Step::MoveLocal { node: id(1) }]);
+    }
+
+    #[test]
+    fn a_new_file_takes_the_name_a_moved_file_left() {
+        let setup = Setup {
+            base: [(id(1), base_file("f", 1, 100, 1))].into(),
+            local: [
+                (path("g"), local_file(1, 100)),
+                (path("f"), local_file(5, 500)),
+            ]
+            .into(),
+            remote: [(id(1), remote_file(None, "f", 1, 1))].into(),
+        };
+        let steps = plan_of(&setup).steps;
+        assert!(
+            steps.contains(&Step::UploadNew {
+                path: path("f"),
+                folder: false
+            }),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_resurrected_folder_in_its_own_place_is_not_set_aside() {
+        // Another device deleted d while this one edited d/f: d comes back from deletion at
+        // the place it still owns remotely, so it is no collision with itself.
+        let setup = Setup {
+            base: [
+                (
+                    id(1),
+                    BaseEntry {
+                        path: path("d"),
+                        kind: BaseKind::Folder { file_id: 10 },
+                        version: version(1),
+                    },
+                ),
+                (id(2), base_file("d/f", 2, 20, 1)),
+            ]
+            .into(),
+            local: [
+                (path("d"), LocalEntry::Folder { file_id: 10 }),
+                (path("d/f"), local_file(2, 20)),
+            ]
+            .into(),
+            remote: [
+                (
+                    id(1),
+                    RemoteNode {
+                        parent: None,
+                        name: name("d"),
+                        kind: RemoteKind::Deleted,
+                        version: version(2),
+                    },
+                ),
+                (id(2), remote_file(Some(1), "f", 3, 2)),
+            ]
+            .into(),
+        };
+        let plan = plan_of(&setup);
+        assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+        assert_eq!(
+            plan.steps,
+            vec![
+                Step::Download { node: id(2) },
+                Step::UploadChange {
+                    node: id(1),
+                    resurrect: true
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_replaced_file_inside_a_renamed_folder_is_the_same_node() {
+        // An editor saved d/f by replacing it (new file ID) and the folder was renamed to e:
+        // the folder move carries the old path, so e/f is still node 2, edited.
+        let setup = Setup {
+            base: [
+                (
+                    id(1),
+                    BaseEntry {
+                        path: path("d"),
+                        kind: BaseKind::Folder { file_id: 10 },
+                        version: version(1),
+                    },
+                ),
+                (id(2), base_file("d/f", 2, 20, 1)),
+            ]
+            .into(),
+            local: [
+                (path("e"), LocalEntry::Folder { file_id: 10 }),
+                (path("e/f"), local_file(3, 30)),
+            ]
+            .into(),
+            remote: [
+                (id(1), remote_folder(None, "d", 1)),
+                (id(2), remote_file(Some(1), "f", 2, 1)),
+            ]
+            .into(),
+        };
+        let plan = plan_of(&setup);
+        assert_eq!(plan.located[&id(2)], path("e/f"));
+        assert!(
+            !plan
+                .steps
+                .iter()
+                .any(|s| matches!(s, Step::UploadNew { .. })),
+            "{:?}",
+            plan.steps
         );
     }
 }

@@ -3,8 +3,8 @@
 
 #![cfg(test)]
 
-use oxisoft_drive_core::{EngineError, FsRules, RelPath, RemoteKind};
-use oxisoft_drive_testkit::{Device, ServerFailure, ServerOp, UserAction, World, contents};
+use oxisoft_drive_core::{EngineError, FsError, FsRules, RelPath, RemoteKind};
+use oxisoft_drive_testkit::{Device, FsOp, ServerFailure, ServerOp, UserAction, World, contents};
 
 fn path(text: &str) -> RelPath {
     RelPath::parse(text).unwrap()
@@ -132,6 +132,60 @@ fn swapped_names() {
     settle(&world, &mut [&mut a, &mut b]);
 }
 
+/// Names swapped inside a folder: the cycle is broken by moving one of them to a temporary
+/// name in that same folder (not staged at the root), so a sync interrupted right after that
+/// move leaves the temporary where the entry was, and the next sync finishes the swap.
+#[test]
+fn a_swap_in_a_folder_parks_the_occupant_beside_it() {
+    let swapped = || {
+        let world = World::new(FsRules::default(), 9);
+        let mut a = world.device(0).unwrap();
+        let mut b = world.device(1).unwrap();
+        a.fs.write(&path("d/x"), b"content of x");
+        a.fs.write(&path("d/y"), b"content of y");
+        a.sync().unwrap();
+        b.sync().unwrap();
+        b.fs.move_entry(&path("d/x"), &path("d/t"));
+        b.fs.move_entry(&path("d/y"), &path("d/x"));
+        b.fs.move_entry(&path("d/t"), &path("d/y"));
+        b.sync().unwrap();
+        (world, a, b)
+    };
+    // Where the second rename of a's sync lands (the first one breaks the cycle).
+    let second_rename = {
+        let (_world, mut a, _b) = swapped();
+        let before = a.fs.operations();
+        a.sync().unwrap();
+        let log = a.fs.log();
+        let renames: Vec<usize> = log[before..]
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| **op == FsOp::Rename)
+            .map(|(n, _)| n)
+            .collect();
+        assert!(renames.len() >= 2, "a swap needs a cycle move: {renames:?}");
+        renames[1]
+    };
+    let (world, mut a, mut b) = swapped();
+    a.fs.fail_after(second_rename, FsError::Io("injected".into()));
+    assert!(a.sync().is_err());
+    let names: Vec<String> = a.tree().keys().map(ToString::to_string).collect();
+    assert!(
+        names
+            .iter()
+            .any(|name| name.starts_with("d/.oxidrive-tmp-")),
+        "the occupant waits beside its target: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.starts_with(".oxidrive-")),
+        "nothing staged at the root: {names:?}"
+    );
+    a.sync().unwrap();
+    assert_eq!(a.fs.content(&path("d/x")).unwrap(), b"content of y");
+    assert_eq!(a.fs.content(&path("d/y")).unwrap(), b"content of x");
+    settle(&world, &mut [&mut a, &mut b]);
+}
+
 #[test]
 fn a_folder_taking_the_place_of_the_file_moving_into_it() {
     let world = World::new(FsRules::default(), 9);
@@ -243,6 +297,29 @@ fn a_recreated_folder_inside_a_moved_folder() {
     assert_eq!(paths, ["q", "q/c", "q/c/d"]);
 }
 
+/// The same, with a deeper folder moved in the same commit: each index entry is carried by
+/// the deepest moved folder that really holds it, not by the deepest move of the batch
+/// (DR-67, `carried_descendants`).
+#[test]
+fn a_recreated_folder_inside_a_moved_folder_next_to_a_deeper_move() {
+    let world = World::new(FsRules::default(), 9);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.mkdir(&path("p/c"));
+    a.fs.mkdir(&path("r/s/t"));
+    a.sync().unwrap();
+    a.fs.remove(&path("p/c"));
+    a.fs.mkdir(&path("p/c/d"));
+    a.fs.move_entry(&path("p"), &path("q"));
+    a.fs.move_entry(&path("r/s/t"), &path("u"));
+    a.sync().unwrap();
+    a.sync().unwrap();
+    settle(&world, &mut [&mut a, &mut b]);
+    let paths: Vec<String> = a.tree().keys().map(ToString::to_string).collect();
+    assert_eq!(paths, ["q", "q/c", "q/c/d", "r", "r/s", "u"]);
+    assert_eq!(b.tree(), a.tree());
+}
+
 /// The user moves a folder away at every point of a sync that downloads into it (found by
 /// the simulator: the sync failed instead of leaving it to the next one).
 #[test]
@@ -298,6 +375,7 @@ fn a_local_rename_survives_a_lost_race_after_downloading_an_edit() {
 /// two entries at one place (found by the simulator).
 #[test]
 fn a_rename_racing_a_new_entry_at_the_old_name() {
+    let mut deferred = 0;
     for n in 0..40 {
         let world = World::new(FsRules::default(), 9);
         let mut a = world.device(0).unwrap();
@@ -308,7 +386,7 @@ fn a_rename_racing_a_new_entry_at_the_old_name() {
         a.fs.move_entry(&path("x"), &path("y"));
         a.fs.mkdir(&path("x"));
         a.fs.act_after(n, UserAction::Move(path("y"), path("w")));
-        a.sync().unwrap();
+        deferred += a.sync().unwrap().deferred;
         a.fs.cancel_failures();
         let mut places = std::collections::BTreeSet::new();
         for entry in a.engine.state().remote.values() {
@@ -323,6 +401,8 @@ fn a_rename_racing_a_new_entry_at_the_old_name() {
         settle(&world, &mut [&mut a, &mut b]);
         assert_eq!(contents(&a.tree()).len(), 1, "n {n}");
     }
+    // Some points make the sync hold records back: the report counts them.
+    assert!(deferred > 0);
 }
 
 /// Both devices reach the same content, so the second one adopts the other's version
@@ -376,5 +456,87 @@ fn a_folder_replaced_by_a_file_while_it_is_removed() {
             a.fs.content(&path("d"))
                 .is_none_or(|content| content == file);
         assert!(kept, "n {n}");
+    }
+}
+
+/// A remotely edited file deleted locally right before the sync checks it to download the
+/// edit: the edit wins and the file is written fresh in the same sync, not skipped because the
+/// copy it expected to replace has gone.
+#[test]
+fn a_file_deleted_right_before_its_download() {
+    let setup = || {
+        let world = World::new(FsRules::default(), 9);
+        let mut a = world.device(0).unwrap();
+        let mut b = world.device(1).unwrap();
+        a.fs.write(&path("f"), b"first");
+        a.sync().unwrap();
+        b.sync().unwrap();
+        a.fs.write(&path("f"), b"edited");
+        a.sync().unwrap();
+        (world, a, b)
+    };
+    // Where the download stats the file: the stat right before its temp file.
+    let (_world, _a, mut b) = setup();
+    let start = b.fs.operations();
+    b.sync().unwrap();
+    let log = b.fs.log();
+    let temp = log[start..]
+        .iter()
+        .position(|op| *op == FsOp::CreateTemp)
+        .unwrap();
+    assert_eq!(
+        log[start + temp - 1],
+        FsOp::Stat,
+        "the download checks its own copy before writing"
+    );
+
+    let (world, mut a, mut b) = setup();
+    b.fs.act_after(temp - 1, UserAction::Remove(path("f")));
+    b.sync().unwrap();
+    assert_eq!(b.fs.content(&path("f")).unwrap(), b"edited");
+    settle(&world, &mut [&mut a, &mut b]);
+    assert_eq!(a.fs.content(&path("f")).unwrap(), b"edited");
+}
+
+/// Device b deletes x and moves y onto its name while device a edits x, before or at any
+/// point of a's sync: a's edit keeps x, so the move into x is blocked by an entry that is not
+/// moving. That entry stays where it is (no temporary name; b's move wins x and the edit
+/// becomes a conflict copy), and the devices settle. DR-67: kills `break_cycle`'s occupant
+/// filter mutant (&& -> ||), which parks the kept edit under a temporary name and never settles.
+#[test]
+fn a_move_onto_a_kept_edit_moves_nothing_aside() {
+    for n in 0..30 {
+        let world = World::new(FsRules::default(), 9);
+        let mut a = world.device(0).unwrap();
+        let mut b = world.device(1).unwrap();
+        a.fs.write(&path("x"), b"old x");
+        a.fs.write(&path("y"), b"why");
+        a.sync().unwrap();
+        b.sync().unwrap();
+        b.fs.remove(&path("x"));
+        b.fs.move_entry(&path("y"), &path("x"));
+        b.sync().unwrap();
+        if n == 0 {
+            a.fs.write(&path("x"), b"edited x");
+        } else {
+            a.fs.act_after(n - 1, UserAction::Write(path("x"), b"edited x".to_vec()));
+        }
+        a.sync().unwrap();
+        a.fs.cancel_failures();
+        settle(&world, &mut [&mut a, &mut b]);
+        // Late values of `n` come after the sync's last operation: then nothing was edited.
+        let tree = a.tree();
+        let all = contents(&tree);
+        assert_eq!(a.fs.content(&path("x")).unwrap(), b"why", "n {n}: {tree:?}");
+        assert!(
+            all.iter()
+                .all(|c| c.as_slice() == b"why" || c.as_slice() == b"edited x"),
+            "n {n}: {tree:?}"
+        );
+        assert!(n > 0 || all.len() == 2, "the edit is kept: {tree:?}");
+        assert!(
+            tree.keys().all(|p| !p.to_string().contains(".oxidrive-")),
+            "n {n}: {tree:?}"
+        );
     }
 }

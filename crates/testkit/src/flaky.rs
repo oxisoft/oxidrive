@@ -35,6 +35,10 @@ pub enum ServerFailure {
     LostResponse,
     /// For `append`: another device committed first (the request is refused as a conflict).
     Conflict,
+    /// For `append`: nothing is appended, yet the answer says `Appended` with the current
+    /// head, which isn't the new commit's (a stale or confused answer the client must not
+    /// trust).
+    WrongHead,
 }
 
 /// Something that happens elsewhere at an exact moment of a device's conversation with the
@@ -53,6 +57,7 @@ impl std::fmt::Debug for PendingHook {
 struct State {
     failures: Vec<(ServerOp, ServerFailure)>,
     operations: usize,
+    calls: [usize; 6],
     fail_at: Option<(usize, ServerFailure)>,
     hook_at: Option<(usize, PendingHook)>,
 }
@@ -121,6 +126,12 @@ impl<S> Flaky<S> {
         self.lock().operations
     }
 
+    /// How many calls of `op` ran so far.
+    #[must_use]
+    pub fn calls(&self, op: ServerOp) -> usize {
+        self.lock().calls[op as usize]
+    }
+
     /// Runs a due hook, counts the operation, and says whether (and how) it fails.
     fn failure(&self, op: ServerOp) -> Option<ServerFailure> {
         let hook = {
@@ -137,6 +148,7 @@ impl<S> Flaky<S> {
         }
         let mut state = self.lock();
         state.operations += 1;
+        state.calls[op as usize] += 1;
         if state
             .fail_at
             .is_some_and(|(at, _)| at + 1 == state.operations)
@@ -194,6 +206,10 @@ impl<S: ServerApi> ServerApi for Flaky<S> {
                 Some(ServerFailure::Conflict) => {
                     Ok(AppendResult::Conflict(self.inner.head(collection).await?))
                 }
+                Some(ServerFailure::WrongHead) => match self.inner.head(collection).await? {
+                    Some(head) => Ok(AppendResult::Appended(head)),
+                    None => Ok(AppendResult::Conflict(None)),
+                },
                 Some(ServerFailure::LostResponse) => {
                     self.inner.append(collection, expected, commit).await?;
                     Err(unavailable())
@@ -227,7 +243,9 @@ impl<S: ServerApi> ServerApi for Flaky<S> {
         let failure = self.failure(ServerOp::PutChunk);
         async move {
             match failure {
-                Some(ServerFailure::Unavailable | ServerFailure::Conflict) => Err(unavailable()),
+                Some(
+                    ServerFailure::Unavailable | ServerFailure::Conflict | ServerFailure::WrongHead,
+                ) => Err(unavailable()),
                 Some(ServerFailure::LostResponse) => {
                     self.inner.put_chunk(collection, lease, id, object).await?;
                     Err(unavailable())

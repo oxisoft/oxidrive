@@ -154,6 +154,23 @@ mod tests {
     }
 
     #[test]
+    fn bytes_are_the_encoded_value_and_equality_needs_both_parts() {
+        let key = SigningKey::generate(&mut rng(6));
+        let signed = Signed::sign(&key, &note("hello"));
+        assert_eq!(signed.bytes(), cbor::to_vec(&note("hello")).as_slice());
+
+        // Same bytes, another signer: not equal.
+        let other = Signed::sign(&SigningKey::generate(&mut rng(7)), &note("hello"));
+        assert_eq!(other.bytes(), signed.bytes());
+        assert_ne!(other, signed);
+        // Same signature, other bytes: not equal.
+        let mut tampered = signed.clone();
+        tampered.bytes[0] ^= 1;
+        assert_ne!(tampered, signed);
+        assert_eq!(signed.clone(), signed);
+    }
+
+    #[test]
     fn any_change_fails() {
         let key = SigningKey::generate(&mut rng(2));
         let signed = Signed::sign(&key, &note("hello"));
