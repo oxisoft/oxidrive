@@ -4,6 +4,7 @@
 #   cargo mutants -p oxisoft-drive-core \
 #     --test-package oxisoft-drive-core,oxisoft-drive-sim,oxisoft-drive-testkit --timeout 240 \
 #     -- -- --skip seeds_on_ --skip seeds_over_http --skip postgres
+#   cargo mutants -p oxisoft-drive-client
 #
 # Every exclusion is an equivalent or unobservable mutant, with the reason next to it.
 # Anything new that cargo-mutants reports as MISSED needs a test, not an entry here.
@@ -40,6 +41,29 @@ exclude_re = [
   # max and every block is read until EOF either way, so the same reads (earlier), the same
   # chunks and the same hash. Only peak memory differs by one 1 MiB block.
   "engine\\.rs:935:40: replace < with <= in Engine<F, S, I, C, R>::upload_content",
+  # DR-70 (client): bodies behind cfg(windows) / cfg(not(unix)) (file_id on Windows, the
+  # executable bit and change time where there are none). cargo-mutants mutates them but the
+  # Linux build never compiles them, so no Linux test can see them. Line-anchored: the Unix
+  # versions of the same functions carry the same mutant names and are caught.
+  "fs\\.rs:(70:5|73:35|88:5|104:5): ",
+  # DR-70 (client): syncing the folder after a rename only matters on power loss; the rename
+  # itself is the same either way.
+  "fs\\.rs:.*replace sync_dir -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+  # DR-70 (client): on Linux, where Daily runs, a folder is case-sensitive and has no Windows
+  # name rules, so FsRules::default(), a case probe saying "sensitive", `||` -> `&&` in the
+  # windows_names rule and a name check that allows everything are the real values there.
+  # the_name_rules_are_probed and the conformance suite's name tests check them on the macOS
+  # and Windows CI legs.
+  "fs\\.rs:.*replace probe_case -> io::Result<bool> with Ok\\(false\\)",
+  "fs\\.rs:.*replace <impl FileSystem for OsFs>::rules -> FsRules with Default::default\\(\\)",
+  "fs\\.rs:.*replace \\|\\| with && in OsFs::open",
+  "fs\\.rs:.*replace OsFs::allowed -> Result<\\(\\), FsError> with Ok\\(\\(\\)\\)",
+  # DR-70 (client): temporary file ids only name files in the engine's tmp folder; counting
+  # from 0 (`+ 1` -> `* 1`) gives the same unique ids.
+  "fs\\.rs:.*replace \\+ with \\* in OsFs::create_temp_now",
+  # DR-70 (client): `<` -> `<=` in the renewal check differs only for a token that expires
+  # exactly five minutes from the current millisecond.
+  "session\\.rs:.*replace < with <= in Session::token",
 ]
 
 # Tests that seal 16 MiB chunks are slow in debug builds.

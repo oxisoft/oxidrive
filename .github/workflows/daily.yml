@@ -142,6 +142,31 @@ jobs:
             exit "$status"
           fi
 
+  # Mutation testing of the client (DR-70): the local folder, the index and the HTTP remote,
+  # same rules. Its tests are its own (sim reaches the client only through the Postgres seeds).
+  mutants-client:
+    name: cargo mutants (client)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: cargo mutants
+        run: |
+          ulimit -v 6291456
+          status=0
+          cargo mutants -p oxisoft-drive-client || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
+            cat mutants.out/missed.txt || true
+            exit "$status"
+          fi
+
   # Fuzz smoke run of the decoders of untrusted bytes (DR-61): 60 s per target from the seed
   # corpus (fuzz/src/bin/seeds.rs). Nightly only here: libFuzzer needs -Zsanitizer. No ulimit
   # (AddressSanitizer reserves terabytes of address space): -rss_limit_mb (also the malloc

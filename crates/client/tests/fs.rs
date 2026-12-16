@@ -185,6 +185,151 @@ fn the_executable_bit_follows_the_read_bits() {
     assert_eq!(mode & 0o111, (mode & 0o444) >> 2);
 }
 
+/// The mode `commit_temp` leaves on a temporary file that had `before` on disk.
+#[cfg(unix)]
+fn committed_mode(before: u32, executable: bool) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    let (folder, _dir) = fresh();
+    let temp = block_on(folder.fs.create_temp()).unwrap();
+    let part = folder.full(&format!(".oxidrive/tmp/{}.part", temp.0));
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(before)).unwrap();
+    block_on(folder.fs.commit_temp(temp, &path("f"), None, 0, executable)).unwrap();
+    std::fs::metadata(folder.full("f"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+#[cfg(unix)]
+#[test]
+fn setting_the_executable_bit_keeps_the_other_bits() {
+    // Executable for whoever may read it, nobody else.
+    assert_eq!(committed_mode(0o600, true), 0o700);
+    assert_eq!(committed_mode(0o640, true), 0o750);
+    // Bits already set stay set.
+    assert_eq!(committed_mode(0o755, true), 0o755);
+    // Clearing takes away only the executable bits.
+    assert_eq!(committed_mode(0o755, false), 0o644);
+    assert_eq!(committed_mode(0o600, false), 0o600);
+}
+
+/// Whether this process is kept out of a folder without permissions (not so as root).
+#[cfg(unix)]
+fn permissions_hold(locked: &Path) -> bool {
+    std::fs::read_dir(locked).is_err()
+}
+
+#[cfg(unix)]
+#[test]
+fn errors_other_than_not_found_are_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let (folder, dir) = fresh();
+    folder.mkdir("locked/inner");
+    folder.write("locked/inner/file", b"x");
+    let locked = folder.full("locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if permissions_hold(&locked) {
+        // Can't look inside: an error, not "nothing there".
+        assert!(matches!(
+            block_on(folder.fs.stat(&path("locked/inner"))),
+            Err(FsError::Io(_))
+        ));
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Leftover temporary files that can't be removed stop the folder from opening.
+    let tmp = dir.path().join(".oxidrive").join("tmp");
+    std::fs::create_dir_all(tmp.join("stuck")).unwrap();
+    std::fs::write(tmp.join("stuck").join("7.part"), b"x").unwrap();
+    std::fs::set_permissions(tmp.join("stuck"), std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::remove_file(tmp.join("stuck").join("7.part")).is_err() {
+        assert!(matches!(OsFs::open(dir.path()), Err(FsError::Io(_))));
+    }
+    std::fs::set_permissions(tmp.join("stuck"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn discarding_a_temporary_file_that_is_gone_or_stuck() {
+    let (folder, _dir) = fresh();
+    // Already gone from the disk: nothing left to do.
+    let gone = block_on(folder.fs.create_temp()).unwrap();
+    std::fs::remove_file(folder.full(&format!(".oxidrive/tmp/{}.part", gone.0))).unwrap();
+    assert_eq!(block_on(folder.fs.discard_temp(gone)), Ok(()));
+    // Something that can't be removed as a file: an error.
+    let stuck = block_on(folder.fs.create_temp()).unwrap();
+    let part = folder.full(&format!(".oxidrive/tmp/{}.part", stuck.0));
+    std::fs::remove_file(&part).unwrap();
+    std::fs::create_dir(&part).unwrap();
+    assert!(matches!(
+        block_on(folder.fs.discard_temp(stuck)),
+        Err(FsError::Io(_))
+    ));
+}
+
+#[test]
+fn a_file_is_no_parent_folder() {
+    let (folder, _dir) = fresh();
+    folder.write("file", b"x");
+    folder.write("other", b"y");
+    assert_eq!(
+        block_on(folder.fs.create_dir(&path("file/sub"))),
+        Err(FsError::NotFound)
+    );
+    assert_eq!(
+        block_on(folder.fs.rename(&path("other"), &path("file/sub"))),
+        Err(FsError::NotFound)
+    );
+    let temp = block_on(folder.fs.create_temp()).unwrap();
+    assert_eq!(
+        block_on(
+            folder
+                .fs
+                .commit_temp(temp, &path("file/sub"), None, 0, false)
+        ),
+        Err(FsError::NotFound)
+    );
+}
+
+#[test]
+fn renaming_to_the_same_name_changes_nothing() {
+    let (folder, _dir) = fresh();
+    folder.write("file", b"x");
+    folder.mkdir("dir");
+    assert_eq!(
+        block_on(folder.fs.rename(&path("file"), &path("file"))),
+        Ok(())
+    );
+    assert_eq!(
+        block_on(folder.fs.rename(&path("dir"), &path("dir"))),
+        Ok(())
+    );
+    assert_eq!(std::fs::read(folder.full("file")).unwrap(), b"x");
+    assert!(folder.full("dir").is_dir());
+}
+
+#[test]
+fn another_case_of_the_name_is_another_file_where_case_counts() {
+    let (folder, _dir) = fresh();
+    if folder.fs.rules().case_insensitive {
+        return;
+    }
+    folder.write("name", b"lower");
+    folder.write("NAME", b"upper");
+    assert_eq!(
+        block_on(folder.fs.rename(&path("name"), &path("NAME"))),
+        Err(FsError::AlreadyExists)
+    );
+    assert_eq!(std::fs::read(folder.full("NAME")).unwrap(), b"upper");
+    // Same for a folder whose other-case name is a file.
+    folder.mkdir("dir");
+    folder.write("DIR", b"file");
+    assert_eq!(
+        block_on(folder.fs.rename(&path("dir"), &path("DIR"))),
+        Err(FsError::AlreadyExists)
+    );
+}
+
 #[test]
 fn times_before_1970_survive() {
     let (folder, _dir) = fresh();
