@@ -213,12 +213,10 @@ jobs:
   # The client library on the mobile targets: aws-lc-sys (TLS provider, DR-33) has no
   # pregenerated bindings for every one of them, so this proves what each target needs
   # (docs/tls-provider.md). Library only: nothing links, no app or SDK packaging yet.
+  # Both iOS targets build in ONE macOS job (DR-72): hosted macOS arm64 runners run out
+  # often, and every extra job is one more runner that may never be acquired (DR-58).
   mobile-ios:
-    name: client lib (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-apple-ios, aarch64-apple-ios-sim]
+    name: client lib (iOS)
     runs-on: macos-latest
     permissions:
       contents: read
@@ -228,13 +226,11 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.target }}
-      - run: rustup target add "$TARGET"
-        env:
-          TARGET: ${{ matrix.target }}
-      - run: cargo build --locked -p oxisoft-drive-client --lib --target "$TARGET"
-        env:
-          TARGET: ${{ matrix.target }}
+          key: ios
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - run: >-
+          cargo build --locked -p oxisoft-drive-client --lib
+          --target aarch64-apple-ios --target aarch64-apple-ios-sim
 
   mobile-android:
     name: client lib (${{ matrix.target }})
