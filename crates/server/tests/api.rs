@@ -1186,7 +1186,8 @@ async fn limits<M: MetaStore + 'static>(mut f: Fixture<M>) {
     let mut device = f.new_device();
     let _account = f.create_account(&device).await;
     f.sign_in(&mut device).await;
-    // Commits may carry the commit limit (100 000 bytes here) plus 64 KiB of framing.
+    // Commits may carry the commit limit (100 000 bytes here) plus 64 KiB of framing: a body of
+    // exactly that size reaches the decoder, one byte more is refused by the limit.
     let commits = format!("/v1/collections/{}/commits", hex(&[1; 16]));
     let reply = f
         .send(
@@ -1194,7 +1195,7 @@ async fn limits<M: MetaStore + 'static>(mut f: Fixture<M>) {
             &commits,
             device.token.as_deref(),
             "application/cbor",
-            garbage(100_000),
+            garbage(100_000 + 64 * 1024),
         )
         .await;
     assert_eq!(reply.code(), ErrorCode::BadRequest);
