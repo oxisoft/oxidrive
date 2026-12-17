@@ -1015,3 +1015,50 @@ fn a_restore_is_clean_only_without_missing_or_wrong_sized_objects() {
     };
     assert!(!wrong_size.is_clean());
 }
+
+#[tokio::test]
+async fn a_heartbeat_is_alive_until_exactly_its_window_has_passed() {
+    // DR-73: a beat `within_ms` old no longer counts.
+    let f = Fixture::new().await;
+    assert!(!f.service.is_alive("gc", 1000).await.unwrap());
+    f.service.beat("gc").await.unwrap();
+    assert!(f.service.is_alive("gc", 1000).await.unwrap());
+    f.advance(999);
+    assert!(f.service.is_alive("gc", 1000).await.unwrap());
+    f.advance(1);
+    assert!(!f.service.is_alive("gc", 1000).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_restore_forgets_garbage_and_reports_real_damage() {
+    // DR-73: a missing object of a garbage-marked chunk is forgotten and counted; a missing
+    // object of a live chunk and an object of the wrong size are reported.
+    let mut f = Fixture::new().await;
+    let garbage = f.chunk(b"garbage");
+    let live = f.chunk(b"live");
+    let resized = f.chunk(b"resized");
+    f.upload(std::slice::from_ref(&garbage)).await;
+    f.advance(Settings::default().lease_ms + 1);
+    assert_eq!(f.service.collect_garbage().await.unwrap().marked, 1);
+    f.upload(&[live.clone(), resized.clone()]).await;
+    let key = |id| BlobKey::new(f.account, f.collection, id);
+    f.blobs.remove(&key(garbage.0));
+    f.blobs.remove(&key(live.0));
+    f.blobs.insert(key(resized.0), vec![0; 3]);
+    let report = f.service.repair_after_restore().await.unwrap();
+    assert_eq!(
+        (
+            report.orphans_removed,
+            report.forgotten,
+            report.missing_objects,
+            report.wrong_sizes
+        ),
+        (0, 1, vec![key(live.0)], vec![key(resized.0)])
+    );
+    assert_eq!(
+        f.service
+            .get_chunk(f.account, f.collection, garbage.0)
+            .await,
+        Err(ServiceError::NotFound)
+    );
+}

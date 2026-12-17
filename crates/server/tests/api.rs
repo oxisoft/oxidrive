@@ -1311,6 +1311,39 @@ async fn collections_commits_and_chunks<M: MetaStore + 'static>(mut f: Fixture<M
     );
     let attested: Vec<Signed<HeadAttestation>> =
         f.get(&format!("{base}/heads"), token.as_deref()).await.ok();
+    assert_eq!(attested, std::slice::from_ref(&attestation));
+    // DR-73: signed by the caller, but stating another collection or another device: each
+    // mismatch alone is refused, and nothing is stored.
+    let stranger = DeviceId::from_key(&DeviceIdentity::generate(&mut f.rng).verifying_key());
+    for (stated_collection, stated_device) in [
+        (CollectionId::from_bytes([1; 16]), device.id()),
+        (collection, stranger),
+    ] {
+        let forged = Signed::sign(
+            device.identity.signing_key(),
+            &HeadAttestation {
+                format: DEVICE_FORMAT,
+                collection: stated_collection,
+                seq: head.seq,
+                hash: head.hash,
+                device: stated_device,
+                time_ms: 6,
+            },
+        );
+        assert_eq!(
+            f.call(
+                Method::POST,
+                &format!("{base}/heads"),
+                token.as_deref(),
+                Some(&forged)
+            )
+            .await
+            .code(),
+            ErrorCode::BadRequest
+        );
+    }
+    let attested: Vec<Signed<HeadAttestation>> =
+        f.get(&format!("{base}/heads"), token.as_deref()).await.ok();
     assert_eq!(attested, [attestation]);
 
     // Listing, changing, trashing.
@@ -1319,6 +1352,37 @@ async fn collections_commits_and_chunks<M: MetaStore + 'static>(mut f: Fixture<M
     assert_eq!(
         (listed[0].keys.len(), listed[0].head, listed[0].usage),
         (1, Some(head), sealed.object.len() as u64)
+    );
+    // DR-73: with a second collection, each lists only its own key.
+    let other = CollectionId::random(&mut f.rng);
+    let create_other = CreateCollection {
+        id: other,
+        key: envelope(EnvelopeKind::CollectionKey, 0, None, Some(other)),
+        config: vec![2],
+    };
+    assert_eq!(
+        f.call(
+            Method::POST,
+            "/v1/collections",
+            token.as_deref(),
+            Some(&create_other)
+        )
+        .await
+        .status,
+        StatusCode::CREATED
+    );
+    let listed: Vec<CollectionInfo> = f.get("/v1/collections", token.as_deref()).await.ok();
+    assert_eq!(listed.len(), 2);
+    for info in &listed {
+        let owners: Vec<_> = info.keys.iter().map(|key| key.collection).collect();
+        assert_eq!(owners, [Some(info.id)]);
+    }
+    let other_path = format!("/v1/collections/{}", hex(other.as_bytes()));
+    assert_eq!(
+        f.call::<()>(Method::DELETE, &other_path, token.as_deref(), None)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
     );
     let patch = PatchCollection {
         retention_days: Some(2),

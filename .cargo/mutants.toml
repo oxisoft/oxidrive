@@ -72,6 +72,11 @@ exclude_re = [
   # idle_clients_are_forgotten pins; dropping recovered limiter state changes memory use only,
   # nothing a request can see.
   "api\\.rs:.*replace Api<D>::forget_idle_clients with \\(\\)",
+  # DR-73 (server): repair_after_restore only asks the store to forget garbage-marked rows,
+  # and MetaStore::forget_chunks itself deletes only rows with `garbage_ms <= before` (NULL
+  # never matches), so with the guard `true` an unmarked row is still not forgotten and is
+  # reported missing; a_restore_forgets_garbage_and_reports_real_damage pins that outcome.
+  "admin\\.rs:.*replace match guard row\\.garbage_ms\\.is_some\\(\\) with true in Service<M, B, C, R>::repair_after_restore",
 ]
 
 # Tests that seal 16 MiB chunks are slow in debug builds.
