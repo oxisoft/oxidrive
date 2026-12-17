@@ -33,7 +33,7 @@ use oxisoft_drive_proto::{
     NodeRecord, RecordContext, Signed, Version, auth_message,
 };
 use oxisoft_drive_server::{
-    Api, ApiConfig, Clock, MemBlobStore, RateLimits, Service, Settings, With,
+    Api, ApiConfig, Clock, MemBlobStore, RateLimits, Service, ServiceError, Settings, With,
 };
 use oxisoft_drive_server_store::MetaStore;
 use rand_chacha::ChaCha20Rng;
@@ -509,6 +509,58 @@ async fn accounts_and_sign_in<M: MetaStore + 'static>(mut f: Fixture<M>) {
             .code(),
         ErrorCode::BadRequest
     );
+    // Each first-list rule on its own (DR-73): a list naming another account, and a list
+    // that is not version 1, both trusting exactly the first device.
+    let first_list = account
+        .list(1, &[first.id()], &[])
+        .decode_unverified()
+        .unwrap();
+    for list in [
+        DeviceList {
+            account: AccountId::random(&mut f.rng),
+            ..first_list.clone()
+        },
+        DeviceList {
+            version: 2,
+            ..first_list.clone()
+        },
+    ] {
+        let mut bad = CreateAccount {
+            invite: invite.clone(),
+            ..request.clone()
+        };
+        bad.list = Signed::sign(account.signing.signing_key(), &list);
+        // Straight to the service: the HTTP limit of 5 new accounts a minute is not under test.
+        let refused = f.api.service().create_account_by_invite(&bad).await;
+        assert!(
+            matches!(refused, Err(ServiceError::Invalid(_))),
+            "{refused:?}"
+        );
+    }
+    // Each envelope rule on its own (DR-73): a kind a new account can't have, an epoch
+    // other than 0, an envelope for a collection.
+    for extra in [
+        envelope(EnvelopeKind::OlderAccountKey, 0, None, None),
+        envelope(EnvelopeKind::AccountKeyToRecovery, 1, None, None),
+        envelope(
+            EnvelopeKind::AccountKeyToRecovery,
+            0,
+            None,
+            Some(CollectionId::random(&mut f.rng)),
+        ),
+    ] {
+        let mut bad = CreateAccount {
+            invite: invite.clone(),
+            ..request.clone()
+        };
+        bad.envelopes.push(extra);
+        // Straight to the service: the HTTP limit of 5 new accounts a minute is not under test.
+        let refused = f.api.service().create_account_by_invite(&bad).await;
+        assert!(
+            matches!(refused, Err(ServiceError::Invalid(_))),
+            "{refused:?}"
+        );
+    }
     let good = CreateAccount {
         invite: invite.clone(),
         ..request
@@ -750,6 +802,32 @@ async fn devices_keys_pairing_and_recovery<M: MetaStore + 'static>(mut f: Fixtur
             None,
         )],
     };
+    // Only account keys, not for a collection (DR-73): each rule on its own.
+    for stray in [
+        envelope(
+            EnvelopeKind::AccountKeyToRecovery,
+            0,
+            Some(second.id()),
+            None,
+        ),
+        envelope(
+            EnvelopeKind::AccountKeyToDevice,
+            0,
+            Some(second.id()),
+            Some(CollectionId::random(&mut f.rng)),
+        ),
+    ] {
+        let bad = PutDevices {
+            envelopes: vec![stray],
+            ..put.clone()
+        };
+        assert_eq!(
+            f.call(Method::PUT, "/v1/devices", token.as_deref(), Some(&bad))
+                .await
+                .code(),
+            ErrorCode::BadRequest
+        );
+    }
     let devices: Devices = f
         .call(Method::PUT, "/v1/devices", token.as_deref(), Some(&put))
         .await
@@ -761,6 +839,50 @@ async fn devices_keys_pairing_and_recovery<M: MetaStore + 'static>(mut f: Fixtur
             .await
             .code(),
         ErrorCode::Conflict
+    );
+    // An approval naming another account, with this account's signing key (DR-73).
+    let elsewhere = PairingApproval {
+        account: AccountId::random(&mut f.rng),
+        ..approval.clone()
+    };
+    assert_eq!(
+        f.call(
+            Method::POST,
+            &format!("{path}/approve"),
+            token.as_deref(),
+            Some(&elsewhere)
+        )
+        .await
+        .code(),
+        ErrorCode::Forbidden
+    );
+    // A certificate for the right verifying key but another KEM key (DR-73).
+    let other_kem = DeviceCertificate::new(
+        account.id,
+        (
+            second.identity.verifying_key(),
+            f.new_device().identity.kem_public_key(),
+        ),
+        "device",
+        &account.key.meta(),
+        &mut f.rng,
+        1,
+    )
+    .unwrap();
+    let swapped = PairingApproval {
+        certificate: Signed::sign(account.signing.signing_key(), &other_kem),
+        ..approval.clone()
+    };
+    assert_eq!(
+        f.call(
+            Method::POST,
+            &format!("{path}/approve"),
+            token.as_deref(),
+            Some(&swapped)
+        )
+        .await
+        .code(),
+        ErrorCode::BadRequest
     );
     assert_eq!(
         f.call(
@@ -815,6 +937,38 @@ async fn devices_keys_pairing_and_recovery<M: MetaStore + 'static>(mut f: Fixtur
             .code(),
         ErrorCode::BadRequest
     );
+    // Each part on its own (DR-73): the second device's key, the recovery envelope, the
+    // older key.
+    for missing in [
+        (EnvelopeKind::AccountKeyToDevice, Some(second.id())),
+        (EnvelopeKind::AccountKeyToRecovery, None),
+        (EnvelopeKind::OlderAccountKey, None),
+    ] {
+        let envelopes = [
+            envelope(EnvelopeKind::AccountKeyToDevice, 1, Some(first.id()), None),
+            envelope(EnvelopeKind::AccountKeyToDevice, 1, Some(second.id()), None),
+            envelope(EnvelopeKind::AccountKeyToRecovery, 1, None, None),
+            envelope(EnvelopeKind::OlderAccountKey, 1, None, None),
+        ]
+        .into_iter()
+        .filter(|e| (e.kind, e.device) != missing)
+        .collect();
+        assert_eq!(
+            f.call(
+                Method::PUT,
+                "/v1/keys",
+                token.as_deref(),
+                Some(&PutKeys {
+                    epoch: 1,
+                    envelopes
+                })
+            )
+            .await
+            .code(),
+            ErrorCode::BadRequest,
+            "{missing:?}"
+        );
+    }
     let full = PutKeys {
         epoch: 1,
         envelopes: vec![
@@ -860,6 +1014,12 @@ async fn devices_keys_pairing_and_recovery<M: MetaStore + 'static>(mut f: Fixtur
         .await
         .ok();
     assert_eq!(recovery.account_key.epoch, 1);
+    // The right kinds, not just the newest envelopes (DR-73).
+    assert_eq!(
+        recovery.account_key.kind,
+        EnvelopeKind::AccountKeyToRecovery
+    );
+    assert_eq!(recovery.signing_key.kind, EnvelopeKind::AccountSigningKey);
     assert_eq!(recovery.signing_public, account.signing.verifying_key());
     assert_eq!(
         f.get(&format!("/v1/accounts/{}/recovery", hex(&[3; 16])), None)
@@ -903,11 +1063,38 @@ async fn devices_keys_pairing_and_recovery<M: MetaStore + 'static>(mut f: Fixtur
             .code(),
         ErrorCode::BadRequest
     );
+    // A pending pairing approved at the very millisecond it expires is gone (DR-73);
+    // the approval is for other keys, so only the expiry check answers NotFound.
+    let third = f.new_device();
+    let late: PairingCreated = f
+        .call(
+            Method::POST,
+            "/v1/pairings",
+            None,
+            Some(&PairingRequest {
+                verifying_key: third.identity.verifying_key(),
+                kem_key: third.identity.kem_public_key(),
+            }),
+        )
+        .await
+        .ok();
+    let late_path = format!("/v1/pairings/{}", hex(late.pairing.as_bytes()));
     // Unknown and expired pairings.
     f.advance(Settings::default().pairing_ms);
     assert_eq!(
         f.get(&path, None).await.ok::<PairingState>(),
         PairingState::Expired
+    );
+    assert_eq!(
+        f.call(
+            Method::POST,
+            &format!("{late_path}/approve"),
+            token.as_deref(),
+            Some(&approval)
+        )
+        .await
+        .code(),
+        ErrorCode::NotFound
     );
 }
 

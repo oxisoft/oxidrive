@@ -15,7 +15,10 @@ use oxisoft_drive_proto::{
     DEVICE_FORMAT, DeviceCertificate, DeviceEntry, DeviceList, FileInfo, LeaseId, NODE_FORMAT,
     Name, NodeId, NodeKind, NodePayload, NodeRecord, RecordContext, RecordSlot, Signed, Version,
 };
-use oxisoft_drive_server::{BlobKey, BlobOp, Clock, MemBlobStore, Service, ServiceError, Settings};
+use oxisoft_drive_server::{
+    BlobKey, BlobOp, ChunkBytes, Clock, MemBlobStore, RestoreReport, Service, ServiceError,
+    Settings,
+};
 use oxisoft_drive_server_sqlite::SqliteStore;
 use oxisoft_drive_server_store::MetaStore;
 use rand_chacha::ChaCha20Rng;
@@ -989,4 +992,26 @@ proptest::proptest! {
         ops.push(Op::Collect);
         runtime.block_on(garbage_run(ops));
     }
+}
+
+#[test]
+fn a_restore_is_clean_only_without_missing_or_wrong_sized_objects() {
+    // DR-73: each kind of damage on its own makes the report unclean.
+    let mut rng = ChaCha20Rng::seed_from_u64(73);
+    let key = BlobKey {
+        account: AccountId::random(&mut rng),
+        collection: CollectionId::random(&mut rng),
+        chunk: ChunkBytes([1; 32]),
+    };
+    assert!(RestoreReport::default().is_clean());
+    let missing = RestoreReport {
+        missing_objects: vec![key],
+        ..RestoreReport::default()
+    };
+    assert!(!missing.is_clean());
+    let wrong_size = RestoreReport {
+        wrong_sizes: vec![key],
+        ..RestoreReport::default()
+    };
+    assert!(!wrong_size.is_clean());
 }
