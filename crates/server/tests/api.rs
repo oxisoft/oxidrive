@@ -33,7 +33,7 @@ use oxisoft_drive_proto::{
     NodeRecord, RecordContext, Signed, Version, auth_message,
 };
 use oxisoft_drive_server::{
-    Api, ApiConfig, Clock, MemBlobStore, RateLimits, Service, Settings, With,
+    Api, ApiConfig, Clock, MemBlobStore, RateLimits, Service, ServiceError, Settings, With,
 };
 use oxisoft_drive_server_store::MetaStore;
 use rand_chacha::ChaCha20Rng;
@@ -509,6 +509,58 @@ async fn accounts_and_sign_in<M: MetaStore + 'static>(mut f: Fixture<M>) {
             .code(),
         ErrorCode::BadRequest
     );
+    // Each first-list rule on its own (DR-73): a list naming another account, and a list
+    // that is not version 1, both trusting exactly the first device.
+    let first_list = account
+        .list(1, &[first.id()], &[])
+        .decode_unverified()
+        .unwrap();
+    for list in [
+        DeviceList {
+            account: AccountId::random(&mut f.rng),
+            ..first_list.clone()
+        },
+        DeviceList {
+            version: 2,
+            ..first_list.clone()
+        },
+    ] {
+        let mut bad = CreateAccount {
+            invite: invite.clone(),
+            ..request.clone()
+        };
+        bad.list = Signed::sign(account.signing.signing_key(), &list);
+        // Straight to the service: the HTTP limit of 5 new accounts a minute is not under test.
+        let refused = f.api.service().create_account_by_invite(&bad).await;
+        assert!(
+            matches!(refused, Err(ServiceError::Invalid(_))),
+            "{refused:?}"
+        );
+    }
+    // Each envelope rule on its own (DR-73): a kind a new account can't have, an epoch
+    // other than 0, an envelope for a collection.
+    for extra in [
+        envelope(EnvelopeKind::OlderAccountKey, 0, None, None),
+        envelope(EnvelopeKind::AccountKeyToRecovery, 1, None, None),
+        envelope(
+            EnvelopeKind::AccountKeyToRecovery,
+            0,
+            None,
+            Some(CollectionId::random(&mut f.rng)),
+        ),
+    ] {
+        let mut bad = CreateAccount {
+            invite: invite.clone(),
+            ..request.clone()
+        };
+        bad.envelopes.push(extra);
+        // Straight to the service: the HTTP limit of 5 new accounts a minute is not under test.
+        let refused = f.api.service().create_account_by_invite(&bad).await;
+        assert!(
+            matches!(refused, Err(ServiceError::Invalid(_))),
+            "{refused:?}"
+        );
+    }
     let good = CreateAccount {
         invite: invite.clone(),
         ..request
@@ -600,6 +652,58 @@ async fn accounts_and_sign_in<M: MetaStore + 'static>(mut f: Fixture<M>) {
         .code(),
         ErrorCode::Unauthorized
     );
+    // A nonce the server never handed out, even when properly signed (DR-73).
+    let _: Challenge = f
+        .call(
+            Method::POST,
+            "/v1/auth/challenge",
+            None,
+            Some(&ChallengeRequest { device: first.id() }),
+        )
+        .await
+        .ok();
+    let made_up = [7; 32];
+    let signed = first.identity.signing_key().sign(
+        SignContext::AuthChallenge,
+        &auth_message(ORIGIN, &made_up, first.id()),
+    );
+    assert_eq!(
+        f.call(
+            Method::POST,
+            "/v1/auth/session",
+            None,
+            Some(&session(made_up, signed))
+        )
+        .await
+        .code(),
+        ErrorCode::Unauthorized
+    );
+    // A challenge answered at the very millisecond it expires (DR-73).
+    let late: Challenge = f
+        .call(
+            Method::POST,
+            "/v1/auth/challenge",
+            None,
+            Some(&ChallengeRequest { device: first.id() }),
+        )
+        .await
+        .ok();
+    f.advance(Settings::default().challenge_ms);
+    let signed = first.identity.signing_key().sign(
+        SignContext::AuthChallenge,
+        &auth_message(ORIGIN, &late.nonce, first.id()),
+    );
+    assert_eq!(
+        f.call(
+            Method::POST,
+            "/v1/auth/session",
+            None,
+            Some(&session(late.nonce, signed))
+        )
+        .await
+        .code(),
+        ErrorCode::Unauthorized
+    );
     // Unknown devices get a challenge they can't use.
     let unknown: Challenge = f
         .call(
@@ -656,8 +760,13 @@ async fn devices_keys_pairing_and_recovery<M: MetaStore + 'static>(mut f: Fixtur
         .await
         .ok();
     let path = format!("/v1/pairings/{}", hex(created.pairing.as_bytes()));
+    // Without `wait` (or with `wait=0`) a pending pairing answers at once, no long poll.
+    let started = std::time::Instant::now();
     let pending: PairingState = f.get(&format!("{path}?wait=0"), None).await.ok();
     assert_eq!(pending, PairingState::Pending(Box::new(request.clone())));
+    let pending: PairingState = f.get(&path, None).await.ok();
+    assert_eq!(pending, PairingState::Pending(Box::new(request.clone())));
+    assert!(started.elapsed() < std::time::Duration::from_millis(900));
     let certificate = account.certificate(&second, &mut f.rng);
     let approval = PairingApproval {
         account: account.id,
@@ -693,6 +802,32 @@ async fn devices_keys_pairing_and_recovery<M: MetaStore + 'static>(mut f: Fixtur
             None,
         )],
     };
+    // Only account keys, not for a collection (DR-73): each rule on its own.
+    for stray in [
+        envelope(
+            EnvelopeKind::AccountKeyToRecovery,
+            0,
+            Some(second.id()),
+            None,
+        ),
+        envelope(
+            EnvelopeKind::AccountKeyToDevice,
+            0,
+            Some(second.id()),
+            Some(CollectionId::random(&mut f.rng)),
+        ),
+    ] {
+        let bad = PutDevices {
+            envelopes: vec![stray],
+            ..put.clone()
+        };
+        assert_eq!(
+            f.call(Method::PUT, "/v1/devices", token.as_deref(), Some(&bad))
+                .await
+                .code(),
+            ErrorCode::BadRequest
+        );
+    }
     let devices: Devices = f
         .call(Method::PUT, "/v1/devices", token.as_deref(), Some(&put))
         .await
@@ -704,6 +839,50 @@ async fn devices_keys_pairing_and_recovery<M: MetaStore + 'static>(mut f: Fixtur
             .await
             .code(),
         ErrorCode::Conflict
+    );
+    // An approval naming another account, with this account's signing key (DR-73).
+    let elsewhere = PairingApproval {
+        account: AccountId::random(&mut f.rng),
+        ..approval.clone()
+    };
+    assert_eq!(
+        f.call(
+            Method::POST,
+            &format!("{path}/approve"),
+            token.as_deref(),
+            Some(&elsewhere)
+        )
+        .await
+        .code(),
+        ErrorCode::Forbidden
+    );
+    // A certificate for the right verifying key but another KEM key (DR-73).
+    let other_kem = DeviceCertificate::new(
+        account.id,
+        (
+            second.identity.verifying_key(),
+            f.new_device().identity.kem_public_key(),
+        ),
+        "device",
+        &account.key.meta(),
+        &mut f.rng,
+        1,
+    )
+    .unwrap();
+    let swapped = PairingApproval {
+        certificate: Signed::sign(account.signing.signing_key(), &other_kem),
+        ..approval.clone()
+    };
+    assert_eq!(
+        f.call(
+            Method::POST,
+            &format!("{path}/approve"),
+            token.as_deref(),
+            Some(&swapped)
+        )
+        .await
+        .code(),
+        ErrorCode::BadRequest
     );
     assert_eq!(
         f.call(
@@ -758,6 +937,38 @@ async fn devices_keys_pairing_and_recovery<M: MetaStore + 'static>(mut f: Fixtur
             .code(),
         ErrorCode::BadRequest
     );
+    // Each part on its own (DR-73): the second device's key, the recovery envelope, the
+    // older key.
+    for missing in [
+        (EnvelopeKind::AccountKeyToDevice, Some(second.id())),
+        (EnvelopeKind::AccountKeyToRecovery, None),
+        (EnvelopeKind::OlderAccountKey, None),
+    ] {
+        let envelopes = [
+            envelope(EnvelopeKind::AccountKeyToDevice, 1, Some(first.id()), None),
+            envelope(EnvelopeKind::AccountKeyToDevice, 1, Some(second.id()), None),
+            envelope(EnvelopeKind::AccountKeyToRecovery, 1, None, None),
+            envelope(EnvelopeKind::OlderAccountKey, 1, None, None),
+        ]
+        .into_iter()
+        .filter(|e| (e.kind, e.device) != missing)
+        .collect();
+        assert_eq!(
+            f.call(
+                Method::PUT,
+                "/v1/keys",
+                token.as_deref(),
+                Some(&PutKeys {
+                    epoch: 1,
+                    envelopes
+                })
+            )
+            .await
+            .code(),
+            ErrorCode::BadRequest,
+            "{missing:?}"
+        );
+    }
     let full = PutKeys {
         epoch: 1,
         envelopes: vec![
@@ -803,6 +1014,12 @@ async fn devices_keys_pairing_and_recovery<M: MetaStore + 'static>(mut f: Fixtur
         .await
         .ok();
     assert_eq!(recovery.account_key.epoch, 1);
+    // The right kinds, not just the newest envelopes (DR-73).
+    assert_eq!(
+        recovery.account_key.kind,
+        EnvelopeKind::AccountKeyToRecovery
+    );
+    assert_eq!(recovery.signing_key.kind, EnvelopeKind::AccountSigningKey);
     assert_eq!(recovery.signing_public, account.signing.verifying_key());
     assert_eq!(
         f.get(&format!("/v1/accounts/{}/recovery", hex(&[3; 16])), None)
@@ -846,11 +1063,38 @@ async fn devices_keys_pairing_and_recovery<M: MetaStore + 'static>(mut f: Fixtur
             .code(),
         ErrorCode::BadRequest
     );
+    // A pending pairing approved at the very millisecond it expires is gone (DR-73);
+    // the approval is for other keys, so only the expiry check answers NotFound.
+    let third = f.new_device();
+    let late: PairingCreated = f
+        .call(
+            Method::POST,
+            "/v1/pairings",
+            None,
+            Some(&PairingRequest {
+                verifying_key: third.identity.verifying_key(),
+                kem_key: third.identity.kem_public_key(),
+            }),
+        )
+        .await
+        .ok();
+    let late_path = format!("/v1/pairings/{}", hex(late.pairing.as_bytes()));
     // Unknown and expired pairings.
     f.advance(Settings::default().pairing_ms);
     assert_eq!(
         f.get(&path, None).await.ok::<PairingState>(),
         PairingState::Expired
+    );
+    assert_eq!(
+        f.call(
+            Method::POST,
+            &format!("{late_path}/approve"),
+            token.as_deref(),
+            Some(&approval)
+        )
+        .await
+        .code(),
+        ErrorCode::NotFound
     );
 }
 
@@ -1067,6 +1311,39 @@ async fn collections_commits_and_chunks<M: MetaStore + 'static>(mut f: Fixture<M
     );
     let attested: Vec<Signed<HeadAttestation>> =
         f.get(&format!("{base}/heads"), token.as_deref()).await.ok();
+    assert_eq!(attested, std::slice::from_ref(&attestation));
+    // DR-73: signed by the caller, but stating another collection or another device: each
+    // mismatch alone is refused, and nothing is stored.
+    let stranger = DeviceId::from_key(&DeviceIdentity::generate(&mut f.rng).verifying_key());
+    for (stated_collection, stated_device) in [
+        (CollectionId::from_bytes([1; 16]), device.id()),
+        (collection, stranger),
+    ] {
+        let forged = Signed::sign(
+            device.identity.signing_key(),
+            &HeadAttestation {
+                format: DEVICE_FORMAT,
+                collection: stated_collection,
+                seq: head.seq,
+                hash: head.hash,
+                device: stated_device,
+                time_ms: 6,
+            },
+        );
+        assert_eq!(
+            f.call(
+                Method::POST,
+                &format!("{base}/heads"),
+                token.as_deref(),
+                Some(&forged)
+            )
+            .await
+            .code(),
+            ErrorCode::BadRequest
+        );
+    }
+    let attested: Vec<Signed<HeadAttestation>> =
+        f.get(&format!("{base}/heads"), token.as_deref()).await.ok();
     assert_eq!(attested, [attestation]);
 
     // Listing, changing, trashing.
@@ -1075,6 +1352,37 @@ async fn collections_commits_and_chunks<M: MetaStore + 'static>(mut f: Fixture<M
     assert_eq!(
         (listed[0].keys.len(), listed[0].head, listed[0].usage),
         (1, Some(head), sealed.object.len() as u64)
+    );
+    // DR-73: with a second collection, each lists only its own key.
+    let other = CollectionId::random(&mut f.rng);
+    let create_other = CreateCollection {
+        id: other,
+        key: envelope(EnvelopeKind::CollectionKey, 0, None, Some(other)),
+        config: vec![2],
+    };
+    assert_eq!(
+        f.call(
+            Method::POST,
+            "/v1/collections",
+            token.as_deref(),
+            Some(&create_other)
+        )
+        .await
+        .status,
+        StatusCode::CREATED
+    );
+    let listed: Vec<CollectionInfo> = f.get("/v1/collections", token.as_deref()).await.ok();
+    assert_eq!(listed.len(), 2);
+    for info in &listed {
+        let owners: Vec<_> = info.keys.iter().map(|key| key.collection).collect();
+        assert_eq!(owners, [Some(info.id)]);
+    }
+    let other_path = format!("/v1/collections/{}", hex(other.as_bytes()));
+    assert_eq!(
+        f.call::<()>(Method::DELETE, &other_path, token.as_deref(), None)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
     );
     let patch = PatchCollection {
         retention_days: Some(2),
@@ -1124,21 +1432,89 @@ async fn collections_commits_and_chunks<M: MetaStore + 'static>(mut f: Fixture<M
     assert_eq!((report.collections, report.chunks), (0, 1));
 }
 
-async fn limits<M: MetaStore + 'static>(mut f: Fixture<M>) {
-    // Two requests a minute for `info` (see the fixture's limits).
-    assert_eq!(f.get("/v1/info", None).await.status, StatusCode::OK);
-    assert_eq!(f.get("/v1/info", None).await.status, StatusCode::OK);
-    let limited = f.get("/v1/info", None).await;
+/// `Retry-After` of a limited request: never earlier than the limiter allows. `interval_s` is
+/// the quota's replenish interval, `since` was taken before the first counted request, so the
+/// real wait is at least `interval_s` minus the time passed since then.
+fn assert_retry_after(reply: &Reply, interval_s: u64, since: std::time::Instant) {
     assert_eq!(
-        (limited.status, limited.code()),
+        (reply.status, reply.code()),
         (StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited)
     );
-    let seconds: u64 = limited.retry_after.unwrap().parse().unwrap();
-    assert!((1..=61).contains(&seconds));
-    // A chunk over the object limit (1 KiB here) is refused before it reaches the service.
+    let seconds: u64 = reply.retry_after.as_deref().unwrap().parse().unwrap();
+    assert!(seconds <= interval_s + 1, "{seconds} s");
+    // Rounded up: whole seconds below the real wait would send the client back too early.
+    #[expect(clippy::cast_precision_loss, reason = "small numbers")]
+    let earliest = interval_s as f64 - since.elapsed().as_secs_f64();
+    #[expect(clippy::cast_precision_loss, reason = "small numbers")]
+    let told = seconds as f64;
+    assert!(told >= earliest, "{seconds} s < {earliest} s");
+}
+
+async fn limits<M: MetaStore + 'static>(mut f: Fixture<M>) {
+    let api = format!("{:?}", f.api);
+    assert!(api.starts_with("Api {") && api.contains(ORIGIN), "{api}");
+    // Two requests a minute for `info` (see the fixture's limits): one every 30 s.
+    let since = std::time::Instant::now();
+    assert_eq!(f.get("/v1/info", None).await.status, StatusCode::OK);
+    assert_eq!(f.get("/v1/info", None).await.status, StatusCode::OK);
+    assert_retry_after(&f.get("/v1/info", None).await, 30, since);
+    // Small bodies (1 MiB) on the other endpoints: 3 KiB of garbage reaches the decoder, a
+    // body past 1 MiB is refused by the limit.
+    let garbage = |len| vec![0xff_u8; len];
+    let reply = f
+        .send(
+            Method::POST,
+            "/v1/auth/challenge",
+            None,
+            "application/cbor",
+            garbage(3 * 1024),
+        )
+        .await;
+    assert_eq!(reply.code(), ErrorCode::BadRequest);
+    let reply = f
+        .send(
+            Method::POST,
+            "/v1/auth/challenge",
+            None,
+            "application/cbor",
+            garbage(1024 * 1024 + 1),
+        )
+        .await;
+    assert_eq!(
+        (reply.status, reply.code()),
+        (StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::TooLarge)
+    );
+    // Four requests a minute per signed-in device: one every 15 s.
+    let since = std::time::Instant::now();
     let mut device = f.new_device();
     let _account = f.create_account(&device).await;
     f.sign_in(&mut device).await;
+    // Commits may carry the commit limit (100 000 bytes here) plus 64 KiB of framing: a body of
+    // exactly that size reaches the decoder, one byte more is refused by the limit.
+    let commits = format!("/v1/collections/{}/commits", hex(&[1; 16]));
+    let reply = f
+        .send(
+            Method::POST,
+            &commits,
+            device.token.as_deref(),
+            "application/cbor",
+            garbage(100_000 + 64 * 1024),
+        )
+        .await;
+    assert_eq!(reply.code(), ErrorCode::BadRequest);
+    let reply = f
+        .send(
+            Method::POST,
+            &commits,
+            device.token.as_deref(),
+            "application/cbor",
+            garbage(100_000 + 64 * 1024 + 1),
+        )
+        .await;
+    assert_eq!(
+        (reply.status, reply.code()),
+        (StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::TooLarge)
+    );
     let path = format!(
         "/v1/collections/{}/chunks/{}?lease={}",
         hex(&[1; 16]),
@@ -1158,16 +1534,29 @@ async fn limits<M: MetaStore + 'static>(mut f: Fixture<M>) {
         (big.status, big.code()),
         (StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::TooLarge)
     );
+    // The device has used up its four requests by now, give or take one.
+    let mut limited = None;
+    for _ in 0..3 {
+        let reply = f.get("/v1/collections", device.token.as_deref()).await;
+        if reply.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some(reply);
+            break;
+        }
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+    assert_retry_after(&limited.expect("the device limit holds"), 15, since);
     f.api.forget_idle_clients();
 }
 
 fn tight_limits() -> (RateLimits, Settings) {
     let limits = RateLimits {
         info_per_minute: 2,
+        device_per_minute: 4,
         ..RateLimits::default()
     };
     let mut settings = Settings::default();
     settings.limits.max_object = 1024;
+    settings.limits.max_commit = 100_000;
     (limits, settings)
 }
 

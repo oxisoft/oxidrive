@@ -115,3 +115,29 @@ impl Limiters {
         self.devices.retain_recent();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_clients_are_forgotten() {
+        // One request a millisecond: recovered almost at once.
+        let limits = RateLimits {
+            info_per_minute: 60_000,
+            device_per_minute: 60_000,
+            ..RateLimits::default()
+        };
+        let limiters = Limiters::new(&limits);
+        limiters
+            .check(Class::Info, IpAddr::from([192, 0, 2, 1]))
+            .unwrap();
+        limiters
+            .check_device(DeviceId::from_bytes([1; 16]))
+            .unwrap();
+        assert_eq!((limiters.info.len(), limiters.devices.len()), (1, 1));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        limiters.forget_idle();
+        assert_eq!((limiters.info.len(), limiters.devices.len()), (0, 0));
+    }
+}

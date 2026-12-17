@@ -15,7 +15,10 @@ use oxisoft_drive_proto::{
     DEVICE_FORMAT, DeviceCertificate, DeviceEntry, DeviceList, FileInfo, LeaseId, NODE_FORMAT,
     Name, NodeId, NodeKind, NodePayload, NodeRecord, RecordContext, RecordSlot, Signed, Version,
 };
-use oxisoft_drive_server::{BlobKey, BlobOp, Clock, MemBlobStore, Service, ServiceError, Settings};
+use oxisoft_drive_server::{
+    BlobKey, BlobOp, ChunkBytes, Clock, MemBlobStore, RestoreReport, Service, ServiceError,
+    Settings,
+};
 use oxisoft_drive_server_sqlite::SqliteStore;
 use oxisoft_drive_server_store::MetaStore;
 use rand_chacha::ChaCha20Rng;
@@ -306,6 +309,13 @@ async fn upload_commit_and_read_back() {
         .await
         .unwrap();
     assert_eq!((page.commits.len(), page.more), (1, true));
+    // A page exactly as long as what is left has no more after it.
+    let page = f
+        .service
+        .commits_after(f.account, f.collection, 0, 2)
+        .await
+        .unwrap();
+    assert_eq!((page.commits.len(), page.more), (2, false));
     assert_eq!(
         f.service
             .get_chunk(f.account, f.collection, ChunkId(hash::hash(b"x")))
@@ -522,6 +532,55 @@ async fn malformed_and_stale_commits_are_refused() {
 }
 
 #[tokio::test]
+async fn a_commit_exactly_at_the_size_limit_passes() {
+    let mut f = Fixture::new().await;
+    let fine = f.commit(0, None, &[(1, Vec::new())]);
+    // Exactly at the limit the size check passes (and the missing device list refuses it);
+    // one byte less of limit and the size check refuses it.
+    let size = fine.header.bytes().len()
+        + fine
+            .records
+            .iter()
+            .map(|slot| match slot {
+                RecordSlot::Present(body) => body.len(),
+                RecordSlot::Pruned(_) => 0,
+            })
+            .sum::<usize>();
+    for (limit, expected) in [
+        (size, ServiceError::Untrusted),
+        (size - 1, ServiceError::TooLarge),
+    ] {
+        let exact = Service::new(
+            SqliteStore::open(&f.dir.path().join(format!("exact-{limit}.db")))
+                .await
+                .unwrap(),
+            MemBlobStore::new(),
+            f.clock.clone(),
+            ChaCha20Rng::seed_from_u64(1),
+            Settings {
+                limits: oxisoft_drive_proto::api::Limits {
+                    max_commit: limit.try_into().unwrap(),
+                    ..Settings::default().limits
+                },
+                ..Settings::default()
+            },
+        );
+        exact
+            .create_account(f.account, &f.signing.verifying_key(), 1)
+            .await
+            .unwrap();
+        exact
+            .create_collection(f.account, f.collection, Vec::new(), 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            exact.append(f.account, f.collection, None, &fine).await,
+            Err(expected)
+        );
+    }
+}
+
+#[tokio::test]
 async fn leases_objects_and_quotas() {
     let mut f = Fixture::with_quota(3000).await;
     let (id, object) = f.chunk(&[7; 500]);
@@ -603,6 +662,96 @@ async fn leases_objects_and_quotas() {
         f.service.missing(f.account, f.collection, &too_many).await,
         Err(ServiceError::TooLarge)
     );
+}
+
+#[tokio::test]
+async fn limits_and_quota_hold_exactly_at_their_edge() {
+    // One chunk object fills both the object limit and the quota to the byte.
+    let mut probe = Fixture::new().await;
+    let (_, sample) = probe.chunk(&[5; 300]);
+    let size = sample.len() as u64;
+    let mut f = Fixture::with_quota(size).await;
+    let (id, object) = f.chunk(&[5; 300]);
+    let (other, _) = f.chunk(&[6; 300]);
+    assert_eq!(object.len() as u64, size);
+    let mut settings = Settings::default();
+    settings.limits.max_object = size.try_into().unwrap();
+    let service = Service::new(
+        SqliteStore::open(&f.dir.path().join("edge.db"))
+            .await
+            .unwrap(),
+        MemBlobStore::new(),
+        f.clock.clone(),
+        ChaCha20Rng::seed_from_u64(2),
+        settings,
+    );
+    service
+        .create_account(f.account, &f.signing.verifying_key(), size)
+        .await
+        .unwrap();
+    service
+        .create_collection(f.account, f.collection, Vec::new(), 1)
+        .await
+        .unwrap();
+    // A batch of exactly max_batch IDs is fine.
+    let batch = vec![id; Settings::default().limits.max_batch as usize];
+    let missing = service
+        .missing(f.account, f.collection, &batch)
+        .await
+        .unwrap();
+    assert_eq!(missing.ids, [id]);
+    // An object of exactly max_object bytes that fills the quota exactly is stored.
+    service
+        .put_chunk(f.account, f.collection, missing.lease, id, &object)
+        .await
+        .unwrap();
+    // The quota is full now: asking for a chunk the server has still works, a new one not.
+    let known = service
+        .missing(f.account, f.collection, &[id])
+        .await
+        .unwrap();
+    assert_eq!(known.ids, Vec::<ChunkId>::new());
+    assert_eq!(
+        service.missing(f.account, f.collection, &[other]).await,
+        Err(ServiceError::QuotaExceeded)
+    );
+}
+
+#[tokio::test]
+async fn garbage_collection_counts_expired_sessions_and_pairings() {
+    use oxisoft_drive_proto::{DeviceId, PairingId};
+    use oxisoft_drive_server_store::{PairingRow, SessionRow};
+    let f = Fixture::new().await;
+    let now = f.clock.now_ms();
+    let device = DeviceId::from_key(&f.devices[0].verifying_key());
+    for hash in [[1; 32], [2; 32]] {
+        f.service
+            .meta()
+            .create_session(
+                hash,
+                &SessionRow {
+                    account: f.account,
+                    device,
+                    expires_ms: now + 1,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    f.service
+        .meta()
+        .create_pairing(&PairingRow {
+            id: PairingId::from_bytes([4; 16]),
+            request: vec![1],
+            expires_ms: now + 1,
+            approval: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.service.collect_garbage().await.unwrap().sign_ins, 0);
+    f.advance(2);
+    // Two sessions and one pairing: three sign-ins.
+    assert_eq!(f.service.collect_garbage().await.unwrap().sign_ins, 3);
 }
 
 #[tokio::test]
@@ -843,4 +992,73 @@ proptest::proptest! {
         ops.push(Op::Collect);
         runtime.block_on(garbage_run(ops));
     }
+}
+
+#[test]
+fn a_restore_is_clean_only_without_missing_or_wrong_sized_objects() {
+    // DR-73: each kind of damage on its own makes the report unclean.
+    let mut rng = ChaCha20Rng::seed_from_u64(73);
+    let key = BlobKey {
+        account: AccountId::random(&mut rng),
+        collection: CollectionId::random(&mut rng),
+        chunk: ChunkBytes([1; 32]),
+    };
+    assert!(RestoreReport::default().is_clean());
+    let missing = RestoreReport {
+        missing_objects: vec![key],
+        ..RestoreReport::default()
+    };
+    assert!(!missing.is_clean());
+    let wrong_size = RestoreReport {
+        wrong_sizes: vec![key],
+        ..RestoreReport::default()
+    };
+    assert!(!wrong_size.is_clean());
+}
+
+#[tokio::test]
+async fn a_heartbeat_is_alive_until_exactly_its_window_has_passed() {
+    // DR-73: a beat `within_ms` old no longer counts.
+    let f = Fixture::new().await;
+    assert!(!f.service.is_alive("gc", 1000).await.unwrap());
+    f.service.beat("gc").await.unwrap();
+    assert!(f.service.is_alive("gc", 1000).await.unwrap());
+    f.advance(999);
+    assert!(f.service.is_alive("gc", 1000).await.unwrap());
+    f.advance(1);
+    assert!(!f.service.is_alive("gc", 1000).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_restore_forgets_garbage_and_reports_real_damage() {
+    // DR-73: a missing object of a garbage-marked chunk is forgotten and counted; a missing
+    // object of a live chunk and an object of the wrong size are reported.
+    let mut f = Fixture::new().await;
+    let garbage = f.chunk(b"garbage");
+    let live = f.chunk(b"live");
+    let resized = f.chunk(b"resized");
+    f.upload(std::slice::from_ref(&garbage)).await;
+    f.advance(Settings::default().lease_ms + 1);
+    assert_eq!(f.service.collect_garbage().await.unwrap().marked, 1);
+    f.upload(&[live.clone(), resized.clone()]).await;
+    let key = |id| BlobKey::new(f.account, f.collection, id);
+    f.blobs.remove(&key(garbage.0));
+    f.blobs.remove(&key(live.0));
+    f.blobs.insert(key(resized.0), vec![0; 3]);
+    let report = f.service.repair_after_restore().await.unwrap();
+    assert_eq!(
+        (
+            report.orphans_removed,
+            report.forgotten,
+            report.missing_objects,
+            report.wrong_sizes
+        ),
+        (0, 1, vec![key(live.0)], vec![key(resized.0)])
+    );
+    assert_eq!(
+        f.service
+            .get_chunk(f.account, f.collection, garbage.0)
+            .await,
+        Err(ServiceError::NotFound)
+    );
 }
