@@ -600,6 +600,58 @@ async fn accounts_and_sign_in<M: MetaStore + 'static>(mut f: Fixture<M>) {
         .code(),
         ErrorCode::Unauthorized
     );
+    // A nonce the server never handed out, even when properly signed (DR-73).
+    let _: Challenge = f
+        .call(
+            Method::POST,
+            "/v1/auth/challenge",
+            None,
+            Some(&ChallengeRequest { device: first.id() }),
+        )
+        .await
+        .ok();
+    let made_up = [7; 32];
+    let signed = first.identity.signing_key().sign(
+        SignContext::AuthChallenge,
+        &auth_message(ORIGIN, &made_up, first.id()),
+    );
+    assert_eq!(
+        f.call(
+            Method::POST,
+            "/v1/auth/session",
+            None,
+            Some(&session(made_up, signed))
+        )
+        .await
+        .code(),
+        ErrorCode::Unauthorized
+    );
+    // A challenge answered at the very millisecond it expires (DR-73).
+    let late: Challenge = f
+        .call(
+            Method::POST,
+            "/v1/auth/challenge",
+            None,
+            Some(&ChallengeRequest { device: first.id() }),
+        )
+        .await
+        .ok();
+    f.advance(Settings::default().challenge_ms);
+    let signed = first.identity.signing_key().sign(
+        SignContext::AuthChallenge,
+        &auth_message(ORIGIN, &late.nonce, first.id()),
+    );
+    assert_eq!(
+        f.call(
+            Method::POST,
+            "/v1/auth/session",
+            None,
+            Some(&session(late.nonce, signed))
+        )
+        .await
+        .code(),
+        ErrorCode::Unauthorized
+    );
     // Unknown devices get a challenge they can't use.
     let unknown: Challenge = f
         .call(
