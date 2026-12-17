@@ -307,6 +307,14 @@ mod tests {
     }
 
     #[test]
+    fn only_internal_errors_hide_their_message() {
+        let error = ApiError::from(ServiceError::TooLarge);
+        assert_eq!(error.code, ErrorCode::TooLarge);
+        assert_eq!(error.message, ServiceError::TooLarge.to_string());
+        assert_ne!(error.message, "internal error");
+    }
+
+    #[test]
     fn ids_are_hex() {
         assert_eq!(hex_id::<2>("0aFf").unwrap(), [10, 255]);
         assert!(hex_id::<2>("0aF").is_err());

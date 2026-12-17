@@ -64,6 +64,10 @@ exclude_re = [
   # DR-70 (client): `<` -> `<=` in the renewal check differs only for a token that expires
   # exactly five minutes from the current millisecond.
   "session\\.rs:.*replace < with <= in Session::token",
+  # DR-73 (server): Api::forget_idle_clients only hands over to Limiters::forget_idle, which
+  # idle_clients_are_forgotten pins; dropping recovered limiter state changes memory use only,
+  # nothing a request can see.
+  "api\\.rs:.*replace Api<D>::forget_idle_clients with \\(\\)",
 ]
 
 # Tests that seal 16 MiB chunks are slow in debug builds.

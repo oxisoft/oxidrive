@@ -656,8 +656,13 @@ async fn devices_keys_pairing_and_recovery<M: MetaStore + 'static>(mut f: Fixtur
         .await
         .ok();
     let path = format!("/v1/pairings/{}", hex(created.pairing.as_bytes()));
+    // Without `wait` (or with `wait=0`) a pending pairing answers at once, no long poll.
+    let started = std::time::Instant::now();
     let pending: PairingState = f.get(&format!("{path}?wait=0"), None).await.ok();
     assert_eq!(pending, PairingState::Pending(Box::new(request.clone())));
+    let pending: PairingState = f.get(&path, None).await.ok();
+    assert_eq!(pending, PairingState::Pending(Box::new(request.clone())));
+    assert!(started.elapsed() < std::time::Duration::from_millis(900));
     let certificate = account.certificate(&second, &mut f.rng);
     let approval = PairingApproval {
         account: account.id,
@@ -1124,21 +1129,88 @@ async fn collections_commits_and_chunks<M: MetaStore + 'static>(mut f: Fixture<M
     assert_eq!((report.collections, report.chunks), (0, 1));
 }
 
-async fn limits<M: MetaStore + 'static>(mut f: Fixture<M>) {
-    // Two requests a minute for `info` (see the fixture's limits).
-    assert_eq!(f.get("/v1/info", None).await.status, StatusCode::OK);
-    assert_eq!(f.get("/v1/info", None).await.status, StatusCode::OK);
-    let limited = f.get("/v1/info", None).await;
+/// `Retry-After` of a limited request: never earlier than the limiter allows. `interval_s` is
+/// the quota's replenish interval, `since` was taken before the first counted request, so the
+/// real wait is at least `interval_s` minus the time passed since then.
+fn assert_retry_after(reply: &Reply, interval_s: u64, since: std::time::Instant) {
     assert_eq!(
-        (limited.status, limited.code()),
+        (reply.status, reply.code()),
         (StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited)
     );
-    let seconds: u64 = limited.retry_after.unwrap().parse().unwrap();
-    assert!((1..=61).contains(&seconds));
-    // A chunk over the object limit (1 KiB here) is refused before it reaches the service.
+    let seconds: u64 = reply.retry_after.as_deref().unwrap().parse().unwrap();
+    assert!(seconds <= interval_s + 1, "{seconds} s");
+    // Rounded up: whole seconds below the real wait would send the client back too early.
+    #[expect(clippy::cast_precision_loss, reason = "small numbers")]
+    let earliest = interval_s as f64 - since.elapsed().as_secs_f64();
+    #[expect(clippy::cast_precision_loss, reason = "small numbers")]
+    let told = seconds as f64;
+    assert!(told >= earliest, "{seconds} s < {earliest} s");
+}
+
+async fn limits<M: MetaStore + 'static>(mut f: Fixture<M>) {
+    let api = format!("{:?}", f.api);
+    assert!(api.starts_with("Api {") && api.contains(ORIGIN), "{api}");
+    // Two requests a minute for `info` (see the fixture's limits): one every 30 s.
+    let since = std::time::Instant::now();
+    assert_eq!(f.get("/v1/info", None).await.status, StatusCode::OK);
+    assert_eq!(f.get("/v1/info", None).await.status, StatusCode::OK);
+    assert_retry_after(&f.get("/v1/info", None).await, 30, since);
+    // Small bodies (1 MiB) on the other endpoints: 3 KiB of garbage reaches the decoder, a
+    // body past 1 MiB is refused by the limit.
+    let garbage = |len| vec![0xff_u8; len];
+    let reply = f
+        .send(
+            Method::POST,
+            "/v1/auth/challenge",
+            None,
+            "application/cbor",
+            garbage(3 * 1024),
+        )
+        .await;
+    assert_eq!(reply.code(), ErrorCode::BadRequest);
+    let reply = f
+        .send(
+            Method::POST,
+            "/v1/auth/challenge",
+            None,
+            "application/cbor",
+            garbage(1024 * 1024 + 1),
+        )
+        .await;
+    assert_eq!(
+        (reply.status, reply.code()),
+        (StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::TooLarge)
+    );
+    // Four requests a minute per signed-in device: one every 15 s.
+    let since = std::time::Instant::now();
     let mut device = f.new_device();
     let _account = f.create_account(&device).await;
     f.sign_in(&mut device).await;
+    // Commits may carry the commit limit (100 000 bytes here) plus 64 KiB of framing.
+    let commits = format!("/v1/collections/{}/commits", hex(&[1; 16]));
+    let reply = f
+        .send(
+            Method::POST,
+            &commits,
+            device.token.as_deref(),
+            "application/cbor",
+            garbage(100_000),
+        )
+        .await;
+    assert_eq!(reply.code(), ErrorCode::BadRequest);
+    let reply = f
+        .send(
+            Method::POST,
+            &commits,
+            device.token.as_deref(),
+            "application/cbor",
+            garbage(100_000 + 64 * 1024 + 1),
+        )
+        .await;
+    assert_eq!(
+        (reply.status, reply.code()),
+        (StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::TooLarge)
+    );
     let path = format!(
         "/v1/collections/{}/chunks/{}?lease={}",
         hex(&[1; 16]),
@@ -1158,16 +1230,29 @@ async fn limits<M: MetaStore + 'static>(mut f: Fixture<M>) {
         (big.status, big.code()),
         (StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::TooLarge)
     );
+    // The device has used up its four requests by now, give or take one.
+    let mut limited = None;
+    for _ in 0..3 {
+        let reply = f.get("/v1/collections", device.token.as_deref()).await;
+        if reply.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some(reply);
+            break;
+        }
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+    assert_retry_after(&limited.expect("the device limit holds"), 15, since);
     f.api.forget_idle_clients();
 }
 
 fn tight_limits() -> (RateLimits, Settings) {
     let limits = RateLimits {
         info_per_minute: 2,
+        device_per_minute: 4,
         ..RateLimits::default()
     };
     let mut settings = Settings::default();
     settings.limits.max_object = 1024;
+    settings.limits.max_commit = 100_000;
     (limits, settings)
 }
 
