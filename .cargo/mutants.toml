@@ -5,6 +5,10 @@
 #     --test-package oxisoft-drive-core,oxisoft-drive-sim,oxisoft-drive-testkit --timeout 240 \
 #     -- -- --skip seeds_on_ --skip seeds_over_http --skip postgres
 #   cargo mutants -p oxisoft-drive-client
+#   cargo mutants -p oxisoft-drive-server \
+#     --test-package oxisoft-drive-server,oxisoft-drive-testkit --timeout 240 \
+#     -f crates/server/src/service.rs -f 'crates/server/src/service/*.rs' \
+#     -f crates/server/src/api.rs -f 'crates/server/src/api/*.rs' -- -- --skip postgres
 #
 # Every exclusion is an equivalent or unobservable mutant, with the reason next to it.
 # Anything new that cargo-mutants reports as MISSED needs a test, not an entry here.
