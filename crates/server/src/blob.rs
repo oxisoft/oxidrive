@@ -481,6 +481,9 @@ mod tests {
         let mut sorted = keys.to_vec();
         sorted.sort();
         assert_eq!(listed, sorted);
+        // From the middle of an account: the rest of it, then the next, never `after` itself.
+        assert_eq!(store.list(Some(sorted[0]), 10).await.unwrap(), sorted[1..]);
+        assert_eq!(store.list(Some(sorted[1]), 1).await.unwrap(), [sorted[2]]);
 
         store.delete(&keys[1]).await.unwrap();
         store.delete(&keys[1]).await.unwrap();
@@ -509,6 +512,30 @@ mod tests {
         assert_eq!(leftovers, 0);
     }
 
+    /// Only a missing file or directory means "no such object"; any other failure is an error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_system_errors_are_not_missing_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("blobs");
+        let store = FsBlobStore::new(&root).unwrap();
+        // A root that went away lists empty.
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!(store.list(None, 10).await.unwrap(), []);
+        // A root that is a file can't be listed.
+        std::fs::write(&root, b"x").unwrap();
+        assert!(matches!(store.list(None, 10).await, Err(BlobError::Io(_))));
+        std::fs::remove_file(&root).unwrap();
+        // An object whose directory is a file: not a directory, not "not found".
+        let broken = key(5, 5, 5);
+        let leaf = store.path(&broken).parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(leaf.parent().unwrap()).unwrap();
+        std::fs::write(&leaf, b"x").unwrap();
+        assert!(matches!(store.get(&broken).await, Err(BlobError::Io(_))));
+        assert!(matches!(store.size(&broken).await, Err(BlobError::Io(_))));
+        assert!(matches!(store.delete(&broken).await, Err(BlobError::Io(_))));
+    }
+
     fn walk(dir: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -525,6 +552,7 @@ mod tests {
     #[tokio::test]
     async fn memory_store_and_failures() {
         let store = MemBlobStore::new();
+        assert!(store.is_empty());
         round_trip(&store).await;
         assert_eq!(store.len(), 3);
         for op in [

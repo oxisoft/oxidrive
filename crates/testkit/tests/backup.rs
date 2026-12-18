@@ -575,3 +575,113 @@ fn a_restore_refuses_what_it_cant_trust() {
     assert_eq!(restored.objects, 50);
     let _: PathBuf = good.data_dir;
 }
+
+#[test]
+fn a_backup_replaces_a_damaged_object_and_counts_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let config = small_server(root.path(), "1d");
+    let dir = root.path().join("backup");
+    let first = run_backup(&config, &dir).unwrap();
+    assert_eq!(
+        (
+            first.manifest.objects,
+            first.manifest.bytes,
+            first.copied,
+            first.kept
+        ),
+        (50, 5000, 50, 0)
+    );
+    // The backup's copy of one object changes size behind its back.
+    let copies = FsBlobStore::new(&dir.join("objects")).unwrap();
+    let damaged = BlobKey::new(RACE_ACCOUNT, RACE_COLLECTION, chunk_id(7));
+    runtime().block_on(async {
+        copies.delete(&damaged).await.unwrap();
+        copies.put(&damaged, &[9; 10]).await.unwrap();
+    });
+    let second = run_backup(&config, &dir).unwrap();
+    assert_eq!(
+        (
+            second.manifest.bytes,
+            second.copied,
+            second.kept,
+            second.removed
+        ),
+        (5000, 1, 49, 0)
+    );
+    assert_eq!(runtime().block_on(copies.get(&damaged)).unwrap(), [1; 100]);
+}
+
+#[test]
+fn a_restore_takes_an_empty_database_file() {
+    let root = tempfile::tempdir().unwrap();
+    let config = small_server(root.path(), "1d");
+    let dir = root.path().join("backup");
+    run_backup(&config, &dir).unwrap();
+    let target = Backend::Sqlite.config(&root.path().join("target"), "sqlite", "1d");
+    std::fs::create_dir_all(&target.data_dir).unwrap();
+    std::fs::write(target.sqlite_path(), b"").unwrap();
+    assert_eq!(run_restore(&target, &dir).unwrap().objects, 50);
+}
+
+/// File system failures other than "not found" stop a backup or restore where they happen.
+#[cfg(unix)]
+#[test]
+fn backup_and_restore_report_file_system_errors() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let config = small_server(root.path(), "1d");
+    let dir = root.path().join("backup");
+    run_backup(&config, &dir).unwrap();
+
+    // An objects path that is a file isn't an empty target.
+    let target = Backend::Sqlite.config(&root.path().join("target"), "sqlite", "1d");
+    std::fs::create_dir_all(&target.data_dir).unwrap();
+    std::fs::write(target.objects_dir(), b"x").unwrap();
+    let error = run_restore(&target, &dir).unwrap_err().to_string();
+    assert!(error.starts_with("reading "), "{error}");
+
+    // A leftover temporary snapshot that can't be removed.
+    let temporary = dir.join(".tmp-meta.sqlite");
+    std::fs::create_dir_all(temporary.join("x")).unwrap();
+    let error = run_backup(&config, &dir).unwrap_err().to_string();
+    assert!(
+        error.contains("removing an old temporary snapshot"),
+        "{error}"
+    );
+    std::fs::remove_dir_all(&temporary).unwrap();
+
+    // An old manifest that can't be removed (the directory is read-only).
+    run_backup(&config, &dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = dir.join(".tmp-probe");
+    if std::fs::write(&probe, b"x").is_ok() {
+        // Running as root: permissions don't bind.
+        std::fs::remove_file(&probe).unwrap();
+    } else {
+        let error = run_backup(&config, &dir).unwrap_err().to_string();
+        assert!(error.contains("removing the old manifest"), "{error}");
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A dump tool that fails fails the backup, which then has no manifest.
+#[cfg(unix)]
+#[test]
+fn a_failing_dump_tool_fails_the_backup() {
+    let root = tempfile::tempdir().unwrap();
+    let text = format!(
+        "[server]\nlisten = [\"127.0.0.1:0\"]\norigin = \"https://drive.example.com\"\n\
+         [storage]\ndata_dir = '{}'\ndatabase = \"postgresql://drive:pw@127.0.0.1:1/drive\"\n\
+         [maintenance]\ngarbage_grace = \"1d\"\n\
+         [backup]\npg_dump = [\"false\"]\npg_restore = [\"false\"]\n",
+        root.path().join("data").display()
+    );
+    let config = Config::parse(&text, Path::new("server.toml"), None).unwrap();
+    let dir = root.path().join("backup");
+    match run_backup(&config, &dir) {
+        Err(BackupError::Command { program, .. }) => assert_eq!(program, "false"),
+        other => panic!("expected the tool's failure, got {other:?}"),
+    }
+    assert!(!dir.join(MANIFEST).exists());
+}

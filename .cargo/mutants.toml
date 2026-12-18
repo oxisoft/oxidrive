@@ -13,6 +13,10 @@
 #     --test-package oxisoft-drive-server-store,oxisoft-drive-server-sqlite,oxisoft-drive-testkit \
 #     -e crates/server-store/src/conformance.rs --timeout 240 -- -- --skip postgres
 #   (DR-76: the conformance suite is test code; mutating it says nothing about a store.)
+#   cargo mutants -p oxisoft-drive-server \
+#     --test-package oxisoft-drive-server,oxisoft-drive-testkit --timeout 240 \
+#     -f crates/server/src/backup.rs -f crates/server/src/blob.rs -- -- --skip postgres
+#   (DR-77: backup/restore and the object store.)
 #
 # Every exclusion is an equivalent or unobservable mutant, with the reason next to it.
 # Anything new that cargo-mutants reports as MISSED needs a test, not an entry here.
@@ -81,6 +85,11 @@ exclude_re = [
   # never matches), so with the guard `true` an unmarked row is still not forgotten and is
   # reported missing; a_restore_forgets_garbage_and_reports_real_damage pins that outcome.
   "admin\\.rs:.*replace match guard row\\.garbage_ms\\.is_some\\(\\) with true in Service<M, B, C, R>::repair_after_restore",
+  # DR-77: sync_dir fsyncs a directory so a rename survives a power cut. It runs on
+  # directories that were just written to, so it can't fail in a test, and skipping it
+  # changes nothing a test can see without pulling the plug.
+  "backup\\.rs:.*replace sync_dir -> Result<\\(\\), BackupError> with Ok\\(\\(\\)\\)",
+  "blob\\.rs:.*replace sync_dir -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
 ]
 
 # Tests that seal 16 MiB chunks are slow in debug builds.
