@@ -9,6 +9,10 @@
 #     --test-package oxisoft-drive-server,oxisoft-drive-testkit --timeout 240 \
 #     -f crates/server/src/service.rs -f 'crates/server/src/service/*.rs' \
 #     -f crates/server/src/api.rs -f 'crates/server/src/api/*.rs' -- -- --skip postgres
+#   cargo mutants -p oxisoft-drive-server-sqlite -p oxisoft-drive-server-store \
+#     --test-package oxisoft-drive-server-store,oxisoft-drive-server-sqlite,oxisoft-drive-testkit \
+#     -e crates/server-store/src/conformance.rs --timeout 240 -- -- --skip postgres
+#   (DR-76: the conformance suite is test code; mutating it says nothing about a store.)
 #
 # Every exclusion is an equivalent or unobservable mutant, with the reason next to it.
 # Anything new that cargo-mutants reports as MISSED needs a test, not an entry here.
