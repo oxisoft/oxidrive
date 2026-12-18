@@ -592,7 +592,19 @@ fn is_empty_dir(dir: &PathBuf) -> Result<bool, BackupError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{percent_decode, split_password};
+    use super::{now_ms, percent_decode, split_password};
+
+    #[test]
+    fn the_clock_is_wall_time() {
+        // Manifests carry real timestamps: after 2025-01-01, and not running ahead of std.
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let now = u128::from(now_ms());
+        assert!(now > 1_735_689_600_000, "{now}");
+        assert!(now >= before && now < before + 60_000, "{now} vs {before}");
+    }
 
     #[test]
     fn passwords_leave_the_url() {
