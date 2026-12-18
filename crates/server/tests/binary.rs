@@ -104,6 +104,17 @@ fn a_config_error_exits_with_2_and_the_line() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("server.toml:8:"), "{stderr}");
+    // An empty OXIDRIVE_DATABASE_URL counts as unset: the file's database stands, so the
+    // first problem is still the one at line 8.
+    let output = Command::new(BINARY)
+        .args(["--config", config.to_str().unwrap(), "serve"])
+        .env("OXIDRIVE_DATABASE_URL", "")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("server.toml:8:"), "{stderr}");
+    assert!(!stderr.contains("OXIDRIVE_DATABASE_URL"), "{stderr}");
     let version = Command::new(BINARY).arg("--version").output().unwrap();
     assert_eq!(version.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&version.stdout).contains(env!("CARGO_PKG_VERSION")));
