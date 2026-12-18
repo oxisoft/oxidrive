@@ -382,7 +382,8 @@ mod tests {
         // An independent calendar, walked one day at a time from 1970-01-01 to 2600: every
         // year end, leap day and century rule in between (the last days of February are where
         // a wrong year-of-era term shows).
-        let leap = |y: u64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let leap =
+            |y: u64| (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
         let length = |y: u64, m: u64| match m {
             2 if leap(y) => 29,
             2 => 28,
