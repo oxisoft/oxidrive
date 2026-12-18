@@ -85,6 +85,11 @@ exclude_re = [
   # never matches), so with the guard `true` an unmarked row is still not forgotten and is
   # reported missing; a_restore_forgets_garbage_and_reports_real_damage pins that outcome.
   "admin\\.rs:.*replace match guard row\\.garbage_ms\\.is_some\\(\\) with true in Service<M, B, C, R>::repair_after_restore",
+  # DR-77: sync_dir fsyncs a directory so a rename survives a power cut. It runs on
+  # directories that were just written to, so it can't fail in a test, and skipping it
+  # changes nothing a test can see without pulling the plug.
+  "backup\\.rs:.*replace sync_dir -> Result<\\(\\), BackupError> with Ok\\(\\(\\)\\)",
+  "blob\\.rs:.*replace sync_dir -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
 ]
 
 # Tests that seal 16 MiB chunks are slow in debug builds.

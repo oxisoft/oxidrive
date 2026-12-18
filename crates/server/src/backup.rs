@@ -321,10 +321,7 @@ pub async fn backup(
     let took = started.elapsed();
     let grace_ms = config.settings.garbage_grace_ms;
     if u64::try_from(took.as_millis()).unwrap_or(u64::MAX) >= grace_ms {
-        return Err(BackupError::TooSlow {
-            took_s: took.as_secs(),
-            grace_s: grace_ms / 1000,
-        });
+        return Err(too_slow(took, grace_ms));
     }
     let manifest = Manifest {
         format: FORMAT,
@@ -345,6 +342,14 @@ pub async fn backup(
         kept: copied.kept,
         removed: copied.removed,
     })
+}
+
+/// The error of a backup that took `took`, with a grace period of `grace_ms`.
+const fn too_slow(took: std::time::Duration, grace_ms: u64) -> BackupError {
+    BackupError::TooSlow {
+        took_s: took.as_secs(),
+        grace_s: grace_ms / 1000,
+    }
 }
 
 async fn snapshot_sqlite(store: &SqliteStore, dir: &Path) -> Result<(), BackupError> {
@@ -592,7 +597,29 @@ fn is_empty_dir(dir: &PathBuf) -> Result<bool, BackupError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{now_ms, percent_decode, split_password};
+    use super::{
+        BackupError, MANIFEST, now_ms, percent_decode, read_manifest, split_password, too_slow,
+    };
+
+    #[test]
+    fn a_manifest_that_cant_be_read_is_an_error_not_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_manifest(dir.path()).unwrap().is_none());
+        // A directory in its place: reading fails with something other than NotFound.
+        std::fs::create_dir(dir.path().join(MANIFEST)).unwrap();
+        match read_manifest(dir.path()) {
+            Err(BackupError::Io { what, .. }) => assert!(what.starts_with("reading"), "{what}"),
+            other => panic!("expected an Io error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn too_slow_reports_whole_seconds() {
+        match too_slow(std::time::Duration::from_millis(3_700), 2_500) {
+            BackupError::TooSlow { took_s, grace_s } => assert_eq!((took_s, grace_s), (3, 2)),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn the_clock_is_wall_time() {
