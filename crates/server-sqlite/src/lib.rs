@@ -1695,3 +1695,31 @@ impl MetaStore for SqliteStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_takes_exactly_n_bytes() {
+        assert_eq!(fixed::<3>(&[7, 8, 9]).unwrap(), [7, 8, 9]);
+        assert!(matches!(fixed::<3>(&[7, 8]), Err(StoreError::Corrupt(_))));
+        assert!(matches!(
+            fixed::<3>(&[7, 8, 9, 10]),
+            Err(StoreError::Corrupt(_))
+        ));
+    }
+
+    /// Only unique and foreign-key violations get a meaning of their own; any other database
+    /// error (here: a missing table) stays a backend error, never a `NotFound`.
+    #[tokio::test]
+    async fn other_database_errors_stay_backend_errors() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let error = sqlx::query("SELECT * FROM no_such_table")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, sqlx::Error::Database(_)));
+        assert!(matches!(backend(error), StoreError::Backend(_)));
+    }
+}
