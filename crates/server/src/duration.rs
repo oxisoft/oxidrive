@@ -312,6 +312,23 @@ mod tests {
         assert_eq!(ok("4.2s"), Duration::from_millis(4200));
         assert_eq!(ok("1.5h"), Duration::from_mins(90));
         assert_eq!(ok("0.5ms"), Duration::from_micros(500));
+        assert_eq!(ok("1.25s"), Duration::from_millis(1250));
+        assert_eq!(ok("0.125h"), Duration::from_secs(450));
+    }
+
+    #[test]
+    fn a_fraction_has_at_most_30_digits() {
+        let zeros = |n: usize| format!("0.{}s", "0".repeat(n));
+        assert_eq!(ok(&zeros(29)), Duration::ZERO);
+        assert_eq!(ok(&zeros(30)), Duration::ZERO);
+        assert_eq!(
+            parse_duration(&zeros(31)),
+            Err(DurationError::NumberOverflow)
+        );
+        assert_eq!(
+            parse_duration(&zeros(40)),
+            Err(DurationError::NumberOverflow)
+        );
     }
 
     #[test]
@@ -358,6 +375,35 @@ mod tests {
         ] {
             assert_eq!(ok(&format_duration(d).to_string()), d);
         }
+    }
+
+    #[test]
+    fn civil_dates_match_a_day_by_day_calendar() {
+        // An independent calendar, walked one day at a time from 1970-01-01 to 2600: every
+        // year end, leap day and century rule in between (the last days of February are where
+        // a wrong year-of-era term shows).
+        let leap =
+            |y: u64| (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
+        let length = |y: u64, m: u64| match m {
+            2 if leap(y) => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        let (mut year, mut month, mut day) = (1970, 1, 1);
+        for days in 0..230_000 {
+            assert_eq!(civil_from_days(days), (year, month, day), "day {days}");
+            day += 1;
+            if day > length(year, month) {
+                day = 1;
+                month += 1;
+                if month > 12 {
+                    month = 1;
+                    year += 1;
+                }
+            }
+        }
+        assert!(year >= 2599, "{year}");
     }
 
     #[test]

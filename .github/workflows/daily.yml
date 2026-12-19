@@ -301,6 +301,49 @@ jobs:
             exit "$status"
           fi
 
+  # Mutation testing of the server's configuration path (DR-79): config file + environment
+  # (config.rs), durations and timestamps (duration.rs) and TLS settings (tls.rs), same rules,
+  # in 3 shards (~270 mutants, ~60 unviable). A wrong default or a silently accepted bad value
+  # here is an availability or security bug, so binary.rs (the real process) runs against
+  # every mutant too.
+  mutants-config:
+    name: cargo mutants (config ${{ matrix.shard }}/3)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: baseline (all test packages, same filters)
+        run: |
+          ulimit -v 6291456
+          cargo test -p oxisoft-drive-server -p oxisoft-drive-testkit -- --skip postgres
+      - name: cargo mutants
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          ulimit -v 6291456
+          status=0
+          cargo mutants -p oxisoft-drive-server \
+            --test-package oxisoft-drive-server,oxisoft-drive-testkit \
+            -f crates/server/src/config.rs -f crates/server/src/duration.rs \
+            -f crates/server/src/tls.rs \
+            --shard "$SHARD/3" --timeout 240 \
+            -- -- --skip postgres || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
+            cat mutants.out/missed.txt || true
+            exit "$status"
+          fi
+
   # Fuzz smoke run of the decoders of untrusted bytes (DR-61): 60 s per target from the seed
   # corpus (fuzz/src/bin/seeds.rs). Nightly only here: libFuzzer needs -Zsanitizer. No ulimit
   # (AddressSanitizer reserves terabytes of address space): -rss_limit_mb (also the malloc
