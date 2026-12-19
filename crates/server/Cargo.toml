@@ -57,6 +57,8 @@ rand_chacha.workspace = true
 rcgen.workspace = true
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 sqlx = { workspace = true, features = ["postgres"] }
+# test-util: paused time for the certificate watcher's unit test.
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 
 [lints]

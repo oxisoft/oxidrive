@@ -212,16 +212,9 @@ pub fn run(
             return ExitCode::from(2);
         }
     };
-    let mut filter = tracing_subscriber::EnvFilter::new(&config.log_level);
-    if !config.log_level.contains("sqlx") {
-        // PostgreSQL's notices ("relation already exists") at every start are noise.
-        if let Ok(quiet) = "sqlx::postgres::notice=warn".parse() {
-            filter = filter.add_directive(quiet);
-        }
-    }
     // Tests run several commands in one process; the first one sets the subscriber.
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_env_filter(log_filter(&config.log_level))
         .with_writer(std::io::stderr)
         .try_init();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -241,6 +234,20 @@ pub fn run(
             let _ = writeln!(err, "error: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The log filter for the configured `level`: PostgreSQL's notices ("relation already
+/// exists") at every start are noise, so they are kept to warnings unless the level itself
+/// says something about `sqlx`.
+fn log_filter(level: &str) -> tracing_subscriber::EnvFilter {
+    let filter = tracing_subscriber::EnvFilter::new(level);
+    if level.contains("sqlx") {
+        return filter;
+    }
+    match "sqlx::postgres::notice=warn".parse() {
+        Ok(quiet) => filter.add_directive(quiet),
+        Err(_) => filter,
     }
 }
 
@@ -822,4 +829,24 @@ fn check_config(config: &Config, out: &mut dyn Write) -> Result<Outcome, CliErro
     writeln!(out, "log level:      {}", config.log_level)?;
     writeln!(out, "config and database: ok")?;
     Ok(Outcome::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postgres_notices_are_quiet_unless_the_level_names_sqlx() {
+        let quiet = "sqlx::postgres::notice=warn";
+        let plain = log_filter("info").to_string();
+        assert!(plain.contains(quiet), "{plain}");
+        let chosen = log_filter("info,sqlx=debug").to_string();
+        assert!(!chosen.contains(quiet), "{chosen}");
+    }
+
+    #[test]
+    fn dates_are_utc_seconds_after_the_epoch() {
+        assert_eq!(date(0), "1970-01-01T00:00:00Z");
+        assert_eq!(date(1_672_628_645_999), "2023-01-02T03:04:05Z");
+    }
 }

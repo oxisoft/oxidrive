@@ -377,3 +377,56 @@ async fn watch_certificate(resolver: Arc<Resolver>, mut stop: watch::Receiver<bo
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    /// Writes a new self-signed certificate and key, stamped `ahead` into the future so the
+    /// change shows even with coarse file times.
+    fn renew(files: &crate::tls::Files, ahead: Duration) {
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        std::fs::write(&files.certificate, made.cert.pem()).unwrap();
+        std::fs::write(&files.key, made.signing_key.serialize_pem()).unwrap();
+        for path in [&files.certificate, &files.key] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() + ahead)
+                .unwrap();
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_certificate_is_checked_every_interval_not_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::tls::Files {
+            certificate: dir.path().join("cert.pem"),
+            key: dir.path().join("key.pem"),
+        };
+        renew(&files, Duration::ZERO);
+        let resolver = Arc::new(Resolver::new(files.clone()).unwrap());
+        let (stop, stopped) = watch::channel(false);
+        renew(&files, Duration::from_secs(5));
+        let watcher = tokio::spawn(watch_certificate(Arc::clone(&resolver), stopped));
+        // No check at start: the change is still there for us to see.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(resolver.reload_if_changed(), Ok(true));
+        // One interval later the watcher picks up the next renewal by itself.
+        renew(&files, Duration::from_secs(10));
+        tokio::time::advance(CERTIFICATE_CHECK).await;
+        settle().await;
+        assert_eq!(resolver.reload_if_changed(), Ok(false));
+        stop.send(true).unwrap();
+        watcher.await.unwrap();
+    }
+}

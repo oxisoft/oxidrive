@@ -23,6 +23,10 @@
 #     -f crates/server/src/tls.rs -- -- --skip postgres
 #   (DR-79: the configuration path. `settings -> Ok(defaults)` ends as a TIMEOUT,
 #   which counts as detected; exit 3 is accepted like in the other shards.)
+#   cargo mutants -p oxisoft-drive-server \
+#     --test-package oxisoft-drive-server,oxisoft-drive-testkit --timeout 240 \
+#     -f crates/server/src/cli.rs -f crates/server/src/serve.rs -- -- --skip postgres
+#   (DR-81: the process wiring, subcommands, admin actions, listeners, reloads.)
 #
 # Every exclusion is an equivalent or unobservable mutant, with the reason next to it.
 # Anything new that cargo-mutants reports as MISSED needs a test, not an entry here.
@@ -96,6 +100,13 @@ exclude_re = [
   # changes nothing a test can see without pulling the plug.
   "backup\\.rs:.*replace sync_dir -> Result<\\(\\), BackupError> with Ok\\(\\(\\)\\)",
   "blob\\.rs:.*replace sync_dir -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+  # DR-81: the cfg(not(unix)) wait_for_stop (Ctrl-C on Windows) is never compiled on the
+  # Linux Daily. Line-anchored: the Unix version carries the same mutant name.
+  "cli\\.rs:384:5: replace wait_for_stop with \\(\\)",
+  # DR-81: fsck's "only orphans" hint. `(orphans && !missing) && !wrong` -> `(orphans ||
+  # !missing) && !wrong` differs only when there are no orphans, no missing objects and no
+  # wrong sizes: a clean report, which the `is_clean()` branch above already took.
+  "cli\\.rs:.*replace && with \\|\\| in fsck",
 ]
 
 # Tests that seal 16 MiB chunks are slow in debug builds.

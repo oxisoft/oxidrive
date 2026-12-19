@@ -229,9 +229,8 @@ fn the_resolver_notices_changed_files() {
     assert!(Resolver::new(files).is_err());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn maintenance_runs_on_its_own() {
-    let setup = setup("[maintenance]\ninterval = \"100ms\"\ngarbage_grace = \"0s\"\n");
+/// A chunk nothing references or leases (garbage) in `setup`'s store and object store.
+async fn garbage(setup: &Setup) -> (SqliteStore, FsBlobStore, CollectionId, ChunkId, BlobKey) {
     let store = SqliteStore::open(&setup.config.sqlite_path())
         .await
         .unwrap();
@@ -274,12 +273,30 @@ async fn maintenance_runs_on_its_own() {
         })
         .await
         .unwrap();
+    (store, objects, collection, chunk, key)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maintenance_runs_on_its_own() {
+    let setup = setup("[maintenance]\ninterval = \"100ms\"\ngarbage_grace = \"0s\"\n");
+    let (store, objects, collection, chunk, key) = garbage(&setup).await;
     let running = start(&setup).await;
     wait_until(async || store.chunk(collection, chunk).await.unwrap().is_none()).await;
     // The row goes first, the object right after it: on a slow runner (Windows CI) the test
     // can look in between, so wait for the object too instead of reading it once.
     wait_until(async || objects.get(&key).await == Err(oxisoft_drive_server::BlobError::NotFound))
         .await;
+    running.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_maintenance_round_waits_one_interval() {
+    let setup = setup("[maintenance]\ninterval = \"10s\"\ngarbage_grace = \"0s\"\n");
+    let (store, objects, collection, chunk, key) = garbage(&setup).await;
+    let running = start(&setup).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(store.chunk(collection, chunk).await.unwrap().is_some());
+    assert!(objects.get(&key).await.is_ok());
     running.shutdown(Duration::from_secs(5)).await;
 }
 
