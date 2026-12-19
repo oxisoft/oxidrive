@@ -1103,12 +1103,7 @@ where
     fn carried_descendants(&self, batch: &[Pending]) -> Vec<(NodeId, BaseEntry)> {
         let moves: Vec<(RelPath, RelPath)> = batch
             .iter()
-            .filter_map(|item| {
-                let now = item.base.as_ref()?;
-                let before = self.state.base.get(&item.node)?;
-                (matches!(before.kind, BaseKind::Folder { .. }) && before.path != now.path)
-                    .then(|| (before.path.clone(), now.path.clone()))
-            })
+            .filter_map(|item| folder_move(self.state.base.get(&item.node)?, item.base.as_ref()?))
             .collect();
         if moves.is_empty() {
             return Vec::new();
@@ -1133,6 +1128,14 @@ where
             })
             .collect()
     }
+}
+
+/// The move of a synced folder, from its index entry before and after: (old path, new path).
+/// Only a folder whose path changed carries descendants: a moved file holds nothing, and a
+/// folder that stayed put would rewrite its whole subtree for nothing.
+fn folder_move(before: &BaseEntry, now: &BaseEntry) -> Option<(RelPath, RelPath)> {
+    (matches!(before.kind, BaseKind::Folder { .. }) && before.path != now.path)
+        .then(|| (before.path.clone(), now.path.clone()))
 }
 
 /// A temporary name for moving an entry out of the way (cycle breaking). Always a valid
@@ -1249,6 +1252,37 @@ fn consistent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a folder whose path changed counts as a move whose descendants are carried
+    /// (DR-82: `&&` -> `||` survived the mutation run).
+    #[test]
+    fn only_a_moved_folder_carries_descendants() {
+        let at = |text: &str, kind: BaseKind| BaseEntry {
+            path: RelPath::parse(text).unwrap(),
+            kind,
+            version: version(1),
+        };
+        let folder = BaseKind::Folder { file_id: 7 };
+        let file = BaseKind::File {
+            stat: Stat {
+                size: 1,
+                mtime_ms: 1,
+                file_id: 8,
+                executable: false,
+                change: 1,
+            },
+            content: ContentHash(oxisoft_drive_crypto::hash::hash(b"x")),
+        };
+        assert_eq!(
+            folder_move(&at("p", folder.clone()), &at("q/p", folder.clone())),
+            Some((RelPath::parse("p").unwrap(), RelPath::parse("q/p").unwrap()))
+        );
+        assert_eq!(
+            folder_move(&at("p", folder.clone()), &at("p", folder)),
+            None
+        );
+        assert_eq!(folder_move(&at("f", file.clone()), &at("g", file)), None);
+    }
 
     fn id(n: u8) -> NodeId {
         NodeId::from_bytes([n; 16])
