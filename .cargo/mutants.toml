@@ -23,6 +23,10 @@
 #     -f crates/server/src/tls.rs -- -- --skip postgres
 #   (DR-79: the configuration path. `settings -> Ok(defaults)` ends as a TIMEOUT,
 #   which counts as detected; exit 3 is accepted like in the other shards.)
+#   cargo mutants -p oxisoft-drive-server \
+#     --test-package oxisoft-drive-server,oxisoft-drive-testkit --timeout 240 \
+#     -f crates/server/src/cli.rs -f crates/server/src/serve.rs -- -- --skip postgres
+#   (DR-81: the process wiring, subcommands, admin actions, listeners, reloads.)
 #
 # Every exclusion is an equivalent or unobservable mutant, with the reason next to it.
 # Anything new that cargo-mutants reports as MISSED needs a test, not an entry here.
