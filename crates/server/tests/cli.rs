@@ -175,24 +175,7 @@ const BOB: AccountId = AccountId::from_bytes([0xac; 16]);
 
 /// Invites, accounts and every user command, against `store` (the server's database).
 async fn users<S: MetaStore>(server: &Server, store: &S) {
-    let before = now_ms();
-    let invite = server.run(&["invite", "create", "--label", "alice", "--expires", "2d"]);
-    let after = now_ms();
-    ok(&invite);
-    // The expiry is two days ahead, not behind.
-    let expires = invite
-        .out
-        .lines()
-        .find_map(|line| line.strip_prefix("expires:     "))
-        .unwrap();
-    let two_days = 2 * 86_400_000;
-    assert!(
-        [day(before + two_days), day(after + two_days)]
-            .iter()
-            .any(|date| expires.starts_with(date.as_str())),
-        "{}",
-        invite.out
-    );
+    let invite = invite_alice(server);
     let code = invite
         .out
         .lines()
@@ -387,7 +370,32 @@ async fn maintenance<S: MetaStore>(server: &Server, store: &S) {
     assert!(!missing.out.contains("only orphans"));
 }
 
-/// The UTC date of `ms` after the epoch as `YYYY-MM-DD` (Hinnant's civil_from_days).
+/// `invite create` for alice, valid for two days.
+fn invite_alice(server: &Server) -> Ran {
+    let before = now_ms();
+    let invite = server.run(&["invite", "create", "--label", "alice", "--expires", "2d"]);
+    let after = now_ms();
+    ok(&invite);
+    expires_two_days_ahead(&invite.out, before, after);
+    invite
+}
+
+/// The invite's expiry (`expires:` line of `out`) is two days after it was made, not before.
+fn expires_two_days_ahead(out: &str, before: u64, after: u64) {
+    let expires = out
+        .lines()
+        .find_map(|line| line.strip_prefix("expires:     "))
+        .unwrap();
+    let two_days = 2 * 86_400_000;
+    assert!(
+        [day(before + two_days), day(after + two_days)]
+            .iter()
+            .any(|date| expires.starts_with(date.as_str())),
+        "{out}"
+    );
+}
+
+/// The UTC date of `ms` after the epoch as `YYYY-MM-DD` (Hinnant's `civil_from_days`).
 fn day(ms: u64) -> String {
     let days = i64::try_from(ms / 86_400_000).unwrap() + 719_468;
     let era = days.div_euclid(146_097);
