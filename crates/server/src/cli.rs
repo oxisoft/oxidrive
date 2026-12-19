@@ -843,4 +843,10 @@ mod tests {
         let chosen = log_filter("info,sqlx=debug").to_string();
         assert!(!chosen.contains(quiet), "{chosen}");
     }
+
+    #[test]
+    fn dates_are_utc_seconds_after_the_epoch() {
+        assert_eq!(date(0), "1970-01-01T00:00:00Z");
+        assert_eq!(date(1_672_628_645_999), "2023-01-02T03:04:05Z");
+    }
 }

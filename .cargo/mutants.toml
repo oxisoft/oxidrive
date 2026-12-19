@@ -99,6 +99,10 @@ exclude_re = [
   # DR-81: the cfg(not(unix)) wait_for_stop (Ctrl-C on Windows) is never compiled on the
   # Linux Daily. Line-anchored: the Unix version carries the same mutant name.
   "cli\\.rs:384:5: replace wait_for_stop with \\(\\)",
+  # DR-81: fsck's "only orphans" hint. `(orphans && !missing) && !wrong` -> `(orphans ||
+  # !missing) && !wrong` differs only when there are no orphans, no missing objects and no
+  # wrong sizes: a clean report, which the `is_clean()` branch above already took.
+  "cli\\.rs:.*replace && with \\|\\| in fsck",
 ]
 
 # Tests that seal 16 MiB chunks are slow in debug builds.
