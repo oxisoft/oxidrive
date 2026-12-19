@@ -47,7 +47,7 @@ jobs:
       - run: cargo xtask stress
 
   # Mutation testing of the security-critical crates (DR-57): every mutant must be caught,
-  # or excluded with a reason in .cargo/mutants.toml. Exit 3 = only timeouts (a mutant that
+  # or excluded with a reason in .cargo/mutants.toml. Exit 3 = timeouts (a mutant that
   # loops forever is detected too). ulimit keeps a mutant that allocates without end (an
   # endless chunk iterator) from taking the runner down: the test aborts instead.
   mutants:
@@ -68,8 +68,14 @@ jobs:
           ulimit -v 6291456
           status=0
           cargo mutants -p oxisoft-drive-crypto -p oxisoft-drive-chunking || status=$?
+          # Exit 3 also covers a run with timeouts AND missed mutants (DR-82): judge misses by
+          # missed.txt, never by the exit code alone.
+          if [ -s mutants.out/missed.txt ]; then
+            echo "Missed mutants:"
+            cat mutants.out/missed.txt
+            exit 2
+          fi
           if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
-            cat mutants.out/missed.txt || true
             exit "$status"
           fi
 
@@ -92,8 +98,14 @@ jobs:
           ulimit -v 6291456
           status=0
           cargo mutants -p oxisoft-drive-proto || status=$?
+          # Exit 3 also covers a run with timeouts AND missed mutants (DR-82): judge misses by
+          # missed.txt, never by the exit code alone.
+          if [ -s mutants.out/missed.txt ]; then
+            echo "Missed mutants:"
+            cat mutants.out/missed.txt
+            exit 2
+          fi
           if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
-            cat mutants.out/missed.txt || true
             exit "$status"
           fi
 
@@ -137,8 +149,14 @@ jobs:
             --test-package oxisoft-drive-core,oxisoft-drive-sim,oxisoft-drive-testkit \
             --shard "$SHARD/10" --timeout 240 \
             -- -- --skip seeds_on_ --skip seeds_over_http --skip postgres || status=$?
+          # Exit 3 also covers a run with timeouts AND missed mutants (DR-82): judge misses by
+          # missed.txt, never by the exit code alone.
+          if [ -s mutants.out/missed.txt ]; then
+            echo "Missed mutants:"
+            cat mutants.out/missed.txt
+            exit 2
+          fi
           if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
-            cat mutants.out/missed.txt || true
             exit "$status"
           fi
 
@@ -162,8 +180,14 @@ jobs:
           ulimit -v 6291456
           status=0
           cargo mutants -p oxisoft-drive-client || status=$?
+          # Exit 3 also covers a run with timeouts AND missed mutants (DR-82): judge misses by
+          # missed.txt, never by the exit code alone.
+          if [ -s mutants.out/missed.txt ]; then
+            echo "Missed mutants:"
+            cat mutants.out/missed.txt
+            exit 2
+          fi
           if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
-            cat mutants.out/missed.txt || true
             exit "$status"
           fi
 
@@ -208,8 +232,14 @@ jobs:
             -f crates/server/src/api.rs -f 'crates/server/src/api/*.rs' \
             --shard "$SHARD/4" --timeout 240 \
             -- -- --skip postgres || status=$?
+          # Exit 3 also covers a run with timeouts AND missed mutants (DR-82): judge misses by
+          # missed.txt, never by the exit code alone.
+          if [ -s mutants.out/missed.txt ]; then
+            echo "Missed mutants:"
+            cat mutants.out/missed.txt
+            exit 2
+          fi
           if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
-            cat mutants.out/missed.txt || true
             exit "$status"
           fi
 
@@ -253,8 +283,14 @@ jobs:
             -e crates/server-store/src/conformance.rs \
             --shard "$SHARD/2" --timeout 240 \
             -- -- --skip postgres || status=$?
+          # Exit 3 also covers a run with timeouts AND missed mutants (DR-82): judge misses by
+          # missed.txt, never by the exit code alone.
+          if [ -s mutants.out/missed.txt ]; then
+            echo "Missed mutants:"
+            cat mutants.out/missed.txt
+            exit 2
+          fi
           if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
-            cat mutants.out/missed.txt || true
             exit "$status"
           fi
 
@@ -296,8 +332,14 @@ jobs:
             -f crates/server/src/backup.rs -f crates/server/src/blob.rs \
             --shard "$SHARD/2" --timeout 240 \
             -- -- --skip postgres || status=$?
+          # Exit 3 also covers a run with timeouts AND missed mutants (DR-82): judge misses by
+          # missed.txt, never by the exit code alone.
+          if [ -s mutants.out/missed.txt ]; then
+            echo "Missed mutants:"
+            cat mutants.out/missed.txt
+            exit 2
+          fi
           if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
-            cat mutants.out/missed.txt || true
             exit "$status"
           fi
 
@@ -339,8 +381,14 @@ jobs:
             -f crates/server/src/tls.rs \
             --shard "$SHARD/3" --timeout 240 \
             -- -- --skip postgres || status=$?
+          # Exit 3 also covers a run with timeouts AND missed mutants (DR-82): judge misses by
+          # missed.txt, never by the exit code alone.
+          if [ -s mutants.out/missed.txt ]; then
+            echo "Missed mutants:"
+            cat mutants.out/missed.txt
+            exit 2
+          fi
           if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
-            cat mutants.out/missed.txt || true
             exit "$status"
           fi
 
@@ -380,8 +428,14 @@ jobs:
             -f crates/server/src/cli.rs -f crates/server/src/serve.rs \
             --shard "$SHARD/2" --timeout 240 \
             -- -- --skip postgres || status=$?
+          # Exit 3 also covers a run with timeouts AND missed mutants (DR-82): judge misses by
+          # missed.txt, never by the exit code alone.
+          if [ -s mutants.out/missed.txt ]; then
+            echo "Missed mutants:"
+            cat mutants.out/missed.txt
+            exit 2
+          fi
           if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
-            cat mutants.out/missed.txt || true
             exit "$status"
           fi
 
