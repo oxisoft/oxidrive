@@ -175,8 +175,24 @@ const BOB: AccountId = AccountId::from_bytes([0xac; 16]);
 
 /// Invites, accounts and every user command, against `store` (the server's database).
 async fn users<S: MetaStore>(server: &Server, store: &S) {
+    let before = now_ms();
     let invite = server.run(&["invite", "create", "--label", "alice", "--expires", "2d"]);
+    let after = now_ms();
     ok(&invite);
+    // The expiry is two days ahead, not behind.
+    let expires = invite
+        .out
+        .lines()
+        .find_map(|line| line.strip_prefix("expires:     "))
+        .unwrap();
+    let two_days = 2 * 86_400_000;
+    assert!(
+        [day(before + two_days), day(after + two_days)]
+            .iter()
+            .any(|date| expires.starts_with(date.as_str())),
+        "{}",
+        invite.out
+    );
     let code = invite
         .out
         .lines()
@@ -369,6 +385,20 @@ async fn maintenance<S: MetaStore>(server: &Server, store: &S) {
         missing.out
     );
     assert!(!missing.out.contains("only orphans"));
+}
+
+/// The UTC date of `ms` after the epoch as `YYYY-MM-DD` (Hinnant's civil_from_days).
+fn day(ms: u64) -> String {
+    let days = i64::try_from(ms / 86_400_000).unwrap() + 719_468;
+    let era = days.div_euclid(146_097);
+    let of_era = days.rem_euclid(146_097);
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 fn now_ms() -> u64 {
