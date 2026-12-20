@@ -27,6 +27,8 @@
 #     --test-package oxisoft-drive-server,oxisoft-drive-testkit --timeout 240 \
 #     -f crates/server/src/cli.rs -f crates/server/src/serve.rs -- -- --skip postgres
 #   (DR-81: the process wiring, subcommands, admin actions, listeners, reloads.)
+#   OXIDRIVE_TEST_POSTGRES_URL=... cargo mutants -p oxisoft-drive-server-postgres --timeout 240
+#   (DR-84: the PostgreSQL store, against a postgres started with --shm-size=1g.)
 #
 # Every exclusion is an equivalent or unobservable mutant, with the reason next to it.
 # Anything new that cargo-mutants reports as MISSED needs a test, not an entry here.

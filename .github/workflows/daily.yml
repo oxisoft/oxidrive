@@ -439,6 +439,65 @@ jobs:
             exit "$status"
           fi
 
+  # Mutation testing of the PostgreSQL metadata store (DR-84), same rules, one job (~160
+  # mutants, ~40 unviable). Its tests (the conformance suite + unit tests) need a database,
+  # so this job has the same service container as ci.yml. --shm-size: every test makes a
+  # fresh database, and the default 64 MB /dev/shm fills after ~100 mutants; every later test
+  # then fails with "could not resize shared memory segment" and the mutant looks caught.
+  mutants-postgres:
+    name: cargo mutants (postgres)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+        env:
+          # A throwaway database on the runner, reachable only by this job.
+          POSTGRES_PASSWORD: ci
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size=1g
+          --health-cmd "pg_isready --username postgres"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      OXIDRIVE_TEST_POSTGRES_URL: postgres://postgres:ci@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-mutants@27.1.0
+      # The tests fail without a reachable database, which would make every mutant look
+      # caught: prove they pass first.
+      - name: baseline
+        run: |
+          ulimit -v 6291456
+          cargo test -p oxisoft-drive-server-postgres
+      - name: cargo mutants
+        run: |
+          ulimit -v 6291456
+          status=0
+          cargo mutants -p oxisoft-drive-server-postgres --timeout 240 || status=$?
+          # Exit 3 also covers a run with timeouts AND missed mutants (DR-82): judge misses by
+          # missed.txt, never by the exit code alone.
+          if [ -s mutants.out/missed.txt ]; then
+            echo "Missed mutants:"
+            cat mutants.out/missed.txt
+            exit 2
+          fi
+          # A database that ran out of shared memory turns mutants into false catches.
+          if grep -rl "could not resize shared memory segment" mutants.out/log; then
+            echo "PostgreSQL ran out of shared memory: the catches above are not trustworthy"
+            exit 1
+          fi
+          if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
+            exit "$status"
+          fi
+
   # Fuzz smoke run of the decoders of untrusted bytes (DR-61): 60 s per target from the seed
   # corpus (fuzz/src/bin/seeds.rs). Nightly only here: libFuzzer needs -Zsanitizer. No ulimit
   # (AddressSanitizer reserves terabytes of address space): -rss_limit_mb (also the malloc

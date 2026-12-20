@@ -1742,3 +1742,85 @@ impl MetaStore for PostgresStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::Connection;
+
+    /// A new, empty database on `OXIDRIVE_TEST_POSTGRES_URL` (fails without it, like the
+    /// conformance suite); returns its URL.
+    async fn empty_database() -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = std::env::var("OXIDRIVE_TEST_POSTGRES_URL")
+            .expect("OXIDRIVE_TEST_POSTGRES_URL must point at a PostgreSQL server for these tests");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!(
+            "u{}_{}_{}",
+            std::process::id(),
+            stamp,
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let mut admin = sqlx::PgConnection::connect(&base).await.unwrap();
+        // The name is made of digits and underscores only.
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let (prefix, _) = base.rsplit_once('/').unwrap();
+        format!("{prefix}/{name}")
+    }
+
+    #[test]
+    fn fixed_takes_exactly_n_bytes() {
+        assert_eq!(fixed::<3>(&[7, 8, 9]).unwrap(), [7, 8, 9]);
+        assert!(matches!(fixed::<3>(&[7, 8]), Err(StoreError::Corrupt(_))));
+        assert!(matches!(
+            fixed::<3>(&[7, 8, 9, 10]),
+            Err(StoreError::Corrupt(_))
+        ));
+    }
+
+    /// The schema version a backup records is the number of the newest file in `migrations/`.
+    #[test]
+    fn the_schema_version_is_the_newest_migration() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let newest = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                name.split('_').next().unwrap().parse::<i64>().unwrap()
+            })
+            .max()
+            .unwrap();
+        assert!(newest > 1);
+        assert_eq!(PostgresStore::schema_version(), newest);
+    }
+
+    /// A restore needs an empty database: one without tables says so, and once the schema is
+    /// in, it has tables.
+    #[tokio::test]
+    async fn has_tables_tells_an_empty_database_from_a_used_one() {
+        let url = empty_database().await;
+        assert!(!PostgresStore::has_tables(&url).await.unwrap());
+        drop(PostgresStore::open(&url).await.unwrap());
+        assert!(PostgresStore::has_tables(&url).await.unwrap());
+    }
+
+    /// Only unique and foreign-key violations get a meaning of their own; any other database
+    /// error (here: a missing table) stays a backend error, never a `NotFound`.
+    #[tokio::test]
+    async fn other_database_errors_stay_backend_errors() {
+        let url = empty_database().await;
+        let mut connection = sqlx::PgConnection::connect(&url).await.unwrap();
+        let error = sqlx::query("SELECT * FROM no_such_table")
+            .execute(&mut connection)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, sqlx::Error::Database(_)));
+        assert!(matches!(backend(error), StoreError::Backend(_)));
+    }
+}

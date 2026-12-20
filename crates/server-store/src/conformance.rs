@@ -326,6 +326,19 @@ pub async fn appends_and_heads<S: MetaStore>(store: &S) {
         store.append(&wrong).await.unwrap(),
         AppendOutcome::Conflict(Some(head(1)))
     );
+    // The right expectation still loses when the new head skips a sequence number.
+    let mut skipping = commit(1, 3, 11, Vec::new());
+    skipping.expected = Some(head(1));
+    assert_eq!(
+        store.append(&skipping).await.unwrap(),
+        AppendOutcome::Conflict(Some(head(1)))
+    );
+    let mut not_first = commit(2, 2, 11, Vec::new());
+    not_first.expected = None;
+    assert_eq!(
+        store.append(&not_first).await.unwrap(),
+        AppendOutcome::Conflict(None)
+    );
     // An empty collection has no head to expect.
     let mut early = commit(2, 1, 11, Vec::new());
     early.expected = Some(head(1));
