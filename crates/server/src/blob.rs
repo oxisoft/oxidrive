@@ -139,6 +139,43 @@ fn io_error(error: &io::Error) -> BlobError {
     BlobError::Io(error.to_string())
 }
 
+/// How often a file operation is tried while it fails for a passing reason.
+const TRANSIENT_TRIES: u32 = 20;
+/// The pause between those tries.
+const TRANSIENT_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Runs `op` again, up to [`TRANSIENT_TRIES`] times in all, while it fails with an error
+/// `transient` calls passing.
+fn retry_transient<T>(
+    mut op: impl FnMut() -> io::Result<T>,
+    transient: impl Fn(&io::Error) -> bool,
+) -> io::Result<T> {
+    let mut tries = 1;
+    loop {
+        match op() {
+            Err(error) if tries < TRANSIENT_TRIES && transient(&error) => {
+                tries += 1;
+                std::thread::sleep(TRANSIENT_PAUSE);
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Windows answers for a moment with "access denied" (5), "sharing violation" (32) or
+/// "delete pending" (303) when a file is being deleted by garbage collection, or is held by
+/// a virus scanner or the indexer (DR-85): a file being deleted then reads as gone.
+#[cfg(windows)]
+fn transient(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 303))
+}
+
+/// Elsewhere a failure is what it says.
+#[cfg(not(windows))]
+const fn transient(_error: &io::Error) -> bool {
+    false
+}
+
 /// Objects as files: `<root>/<account>/<collection>/<id[0..2]>/<id[2..4]>/<id>`, all hex.
 #[derive(Debug, Clone)]
 pub struct FsBlobStore {
@@ -267,36 +304,46 @@ async fn blocking<T: Send + 'static>(
 impl BlobStore for FsBlobStore {
     async fn put(&self, key: &BlobKey, object: &[u8]) -> Result<(), BlobError> {
         let (path, object) = (self.path(key), object.to_vec());
-        blocking(move || Self::put_now(&path, &object).map_err(|error| io_error(&error))).await
+        blocking(move || {
+            retry_transient(|| Self::put_now(&path, &object), transient)
+                .map_err(|error| io_error(&error))
+        })
+        .await
     }
 
     async fn get(&self, key: &BlobKey) -> Result<Vec<u8>, BlobError> {
         let path = self.path(key);
-        blocking(move || match std::fs::read(&path) {
-            Ok(object) => Ok(object),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(BlobError::NotFound),
-            Err(error) => Err(io_error(&error)),
-        })
+        blocking(
+            move || match retry_transient(|| std::fs::read(&path), transient) {
+                Ok(object) => Ok(object),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Err(BlobError::NotFound),
+                Err(error) => Err(io_error(&error)),
+            },
+        )
         .await
     }
 
     async fn size(&self, key: &BlobKey) -> Result<u64, BlobError> {
         let path = self.path(key);
-        blocking(move || match std::fs::metadata(&path) {
-            Ok(metadata) => Ok(metadata.len()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(BlobError::NotFound),
-            Err(error) => Err(io_error(&error)),
-        })
+        blocking(
+            move || match retry_transient(|| std::fs::metadata(&path), transient) {
+                Ok(metadata) => Ok(metadata.len()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Err(BlobError::NotFound),
+                Err(error) => Err(io_error(&error)),
+            },
+        )
         .await
     }
 
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
         let path = self.path(key);
-        blocking(move || match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(io_error(&error)),
-        })
+        blocking(
+            move || match retry_transient(|| std::fs::remove_file(&path), transient) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(io_error(&error)),
+            },
+        )
         .await
     }
 
@@ -534,6 +581,52 @@ mod tests {
         assert!(matches!(store.get(&broken).await, Err(BlobError::Io(_))));
         assert!(matches!(store.size(&broken).await, Err(BlobError::Io(_))));
         assert!(matches!(store.delete(&broken).await, Err(BlobError::Io(_))));
+    }
+
+    /// A passing failure is tried again, up to the limit; any other failure only once
+    /// (DR-85: Windows briefly denies access to a file garbage collection is deleting).
+    #[test]
+    fn transient_failures_are_retried() {
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let mut calls = 0;
+        let result: io::Result<()> = retry_transient(
+            || {
+                calls += 1;
+                // Fails at once instead of looping forever when the limit breaks.
+                assert!(calls <= TRANSIENT_TRIES, "tried past the limit");
+                Err(denied())
+            },
+            |_| true,
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, TRANSIENT_TRIES);
+        calls = 0;
+        let result: io::Result<()> = retry_transient(
+            || {
+                calls += 1;
+                assert!(calls <= TRANSIENT_TRIES, "tried past the limit");
+                Err(denied())
+            },
+            |_| false,
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        calls = 0;
+        let result = retry_transient(
+            || {
+                calls += 1;
+                if calls < 3 { Err(denied()) } else { Ok(calls) }
+            },
+            |_| true,
+        );
+        assert_eq!(result.unwrap(), 3);
+        assert!(!transient(&io::Error::from(io::ErrorKind::NotFound)));
+        #[cfg(windows)]
+        for code in [5, 32, 303] {
+            assert!(transient(&io::Error::from_raw_os_error(code)));
+        }
+        #[cfg(not(windows))]
+        assert!(!transient(&denied()));
     }
 
     fn walk(dir: &Path) -> Vec<PathBuf> {
