@@ -891,12 +891,13 @@ fn fixed_seeds() {
 }
 
 /// Seeds that once failed, kept so they stay fixed (scenarios of 3 cycles × 8 edits).
-const REGRESSIONS: [u64; 5] = [
+const REGRESSIONS: [u64; 6] = [
     11_172_440_840_926_552_823,
     6_720_702_890_496_155_765,
     2_189_064_106_473_240_928,
     13_595_444_043_270_902_350,
     5_508_473_773_878_050_850,
+    10_718_044_096_220_389_037,
 ];
 
 #[test]
