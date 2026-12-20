@@ -102,6 +102,10 @@ exclude_re = [
   # changes nothing a test can see without pulling the plug.
   "backup\\.rs:.*replace sync_dir -> Result<\\(\\), BackupError> with Ok\\(\\(\\)\\)",
   "blob\\.rs:.*replace sync_dir -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+  # DR-85: the cfg(windows) transient() (which Windows errors pass) is never compiled on the
+  # Linux Daily; the Windows CI leg checks its codes. Line-anchored: the Unix version carries
+  # the same mutant names and is caught.
+  "blob\\.rs:170:5: replace transient -> bool with ",
   # DR-81: the cfg(not(unix)) wait_for_stop (Ctrl-C on Windows) is never compiled on the
   # Linux Daily. Line-anchored: the Unix version carries the same mutant name.
   "cli\\.rs:384:5: replace wait_for_stop with \\(\\)",
