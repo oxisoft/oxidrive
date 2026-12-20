@@ -34,16 +34,29 @@ fn write_config(dir: &Path, extra: &str) -> std::path::PathBuf {
     path
 }
 
-fn signal(child: &Child, name: &str) {
+fn signal(server: &Server, name: &str) {
     let status = Command::new("kill")
-        .args([format!("-{name}"), child.id().to_string()])
+        .args([format!("-{name}"), server.0.id().to_string()])
         .status()
         .unwrap();
     assert!(status.success());
 }
 
+/// A running `serve` that is killed when dropped: `Child` alone outlives a test that panics
+/// before its SIGTERM (a failed assert, a mutant that ignores the signal), leaving orphans.
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Ok(None) = self.0.try_wait() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 /// Starts `serve`; returns the process, its address, and its log lines as they come.
-fn serve(config: &Path) -> (Child, SocketAddr, mpsc::Receiver<String>) {
+fn serve(config: &Path) -> (Server, SocketAddr, mpsc::Receiver<String>) {
     let mut child = Command::new(BINARY)
         .args(["--config", config.to_str().unwrap(), "serve"])
         .stdout(Stdio::null())
@@ -52,6 +65,7 @@ fn serve(config: &Path) -> (Child, SocketAddr, mpsc::Receiver<String>) {
         .unwrap();
     let (lines, receive) = mpsc::channel();
     let stderr = child.stderr.take().unwrap();
+    let child = Server(child);
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             let _ = lines.send(line);
@@ -79,10 +93,10 @@ fn expect_log(lines: &mpsc::Receiver<String>, needle: &str) {
     }
 }
 
-fn wait(mut child: Child) -> std::process::ExitStatus {
+fn wait(mut server: Server) -> std::process::ExitStatus {
     let started = Instant::now();
     loop {
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = server.0.try_wait().unwrap() {
             return status;
         }
         assert!(
