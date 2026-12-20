@@ -837,21 +837,29 @@ impl<'a> Planner<'a> {
                 .unwrap_or_else(|| self.remote.get(&node).and_then(|n| n.parent))
         };
         // A move is dropped only when walking up from its new parent returns to the node
-        // itself; a cycle among other nodes is broken when their own turn comes.
+        // itself; a cycle among other nodes is broken when their own turn comes. Dropping a
+        // move sends that node back under its remote parent, which can close a new cycle
+        // through a move already checked, so the passes repeat until none is dropped.
         let mut dropped = BTreeSet::new();
-        for &node in moved.clone().keys() {
-            let mut seen = BTreeSet::new();
-            let mut current = parent_of(node, &moved);
-            while let Some(ancestor) = current {
-                if ancestor == node {
-                    dropped.insert(node);
-                    moved.remove(&node);
-                    break;
+        loop {
+            let before = dropped.len();
+            for &node in moved.clone().keys() {
+                let mut seen = BTreeSet::new();
+                let mut current = parent_of(node, &moved);
+                while let Some(ancestor) = current {
+                    if ancestor == node {
+                        dropped.insert(node);
+                        moved.remove(&node);
+                        break;
+                    }
+                    if !seen.insert(ancestor) {
+                        break;
+                    }
+                    current = parent_of(ancestor, &moved);
                 }
-                if !seen.insert(ancestor) {
-                    break;
-                }
-                current = parent_of(ancestor, &moved);
+            }
+            if dropped.len() == before {
+                break;
             }
         }
         if dropped.is_empty() {
@@ -1905,6 +1913,45 @@ mod tests {
         let skipped: Vec<(NodeId, SkipReason)> =
             plan.skipped.iter().map(|s| (s.node, s.reason)).collect();
         assert_eq!(skipped, vec![(id(2), SkipReason::WindowsName)]);
+    }
+
+    /// Remotely `a` (1) moved into `e/b` (4/5); locally `e` and `e/b` both moved into `a`.
+    /// Dropping 5's move (5 → 1 → 5) sends 5 back under 4, which closes a second cycle
+    /// (4 → 1 → 5 → 4) through a move checked before it: both local moves must be dropped.
+    #[test]
+    fn a_cycle_closed_by_a_dropped_move_drops_that_move_too() {
+        let folder = |at: &str, file_id: u64| BaseEntry {
+            path: path(at),
+            kind: BaseKind::Folder { file_id },
+            version: version(1),
+        };
+        let setup = Setup {
+            base: [
+                (id(1), folder("a", 100)),
+                (id(4), folder("e", 400)),
+                (id(5), folder("e/b", 500)),
+            ]
+            .into(),
+            local: [
+                (path("a"), LocalEntry::Folder { file_id: 100 }),
+                (path("a/e"), LocalEntry::Folder { file_id: 400 }),
+                (path("a/b"), LocalEntry::Folder { file_id: 500 }),
+            ]
+            .into(),
+            remote: [
+                (id(1), remote_folder(Some(5), "a", 2)),
+                (id(4), remote_folder(None, "e", 1)),
+                (id(5), remote_folder(Some(4), "b", 1)),
+            ]
+            .into(),
+        };
+        let steps = plan_of(&setup).steps;
+        for node in [1, 4, 5] {
+            assert!(
+                steps.contains(&Step::MoveLocal { node: id(node) }),
+                "node {node} goes to its remote place: {steps:?}"
+            );
+        }
     }
 
     #[test]
