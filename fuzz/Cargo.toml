@@ -12,10 +12,12 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.12"
 minicbor = { version = "2.3.0", features = ["alloc", "derive"] }
+oxisoft-drive-chunking = { path = "../crates/chunking" }
 oxisoft-drive-crypto = { path = "../crates/crypto" }
 oxisoft-drive-proto = { path = "../crates/proto" }
 rand_chacha = "0.10.0"
 rand_core = "0.10.1"
+zstd = { version = "0.14.0", default-features = false }
 
 # Its own workspace: the fuzz crate needs a nightly toolchain and libFuzzer, so it stays out
 # of the main workspace (excluded there) and out of its builds, lints and lockfile.
@@ -58,6 +60,13 @@ bench = false
 [[bin]]
 name = "key_unwrap"
 path = "fuzz_targets/key_unwrap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunk_open"
+path = "fuzz_targets/chunk_open.rs"
 test = false
 doc = false
 bench = false
