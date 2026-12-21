@@ -472,10 +472,12 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "minicbor",
+ "oxisoft-drive-chunking",
  "oxisoft-drive-crypto",
  "oxisoft-drive-proto",
  "rand_chacha",
  "rand_core",
+ "zstd",
 ]
 
 [[package]]

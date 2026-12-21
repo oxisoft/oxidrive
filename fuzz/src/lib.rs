@@ -6,12 +6,15 @@
 
 use std::sync::OnceLock;
 
+use oxisoft_drive_chunking::{ChunkKeys, MAX_CHUNK_LEN, object_epoch, open_chunk, padme};
+use oxisoft_drive_crypto::hash::Digest;
 use oxisoft_drive_crypto::kem::{self, KemPublicKey, KemSecretKey, WrapContext};
 use oxisoft_drive_crypto::keys::{
     AccountKemKey, AccountKey, AccountSigningKey, CollectionKey, DeviceIdentity, RecoveryWrapKey,
 };
 use oxisoft_drive_crypto::recovery::RecoveryKey;
 use oxisoft_drive_crypto::sign::{VERIFYING_KEY_LEN, VerifyingKey};
+use oxisoft_drive_crypto::suite::Suite;
 use oxisoft_drive_crypto::{aead, keys::DEVICE_IDENTITY_LEN};
 use oxisoft_drive_proto::api;
 use oxisoft_drive_proto::{
@@ -161,5 +164,118 @@ pub fn key_unwrap(data: &[u8]) {
             sealed,
         )),
         _ => drop(aead::open(&keys.collection.meta(), AAD, sealed)),
+    }
+}
+
+/// Collection ID the chunk target seals and opens chunk objects under.
+pub const CHUNK_COLLECTION: [u8; 16] = [0x93; 16];
+
+/// The chunk ID mode 0 of [`chunk_open`] opens raw objects under: the ID of this content, so
+/// a validly sealed seed passes every check.
+pub const CHUNK_CONTENT: &[u8] = b"oxidrive fuzz chunk";
+
+/// The chunk keys of the fixed collection key.
+pub fn chunk_keys() -> &'static ChunkKeys {
+    static KEYS: OnceLock<ChunkKeys> = OnceLock::new();
+    KEYS.get_or_init(|| ChunkKeys::new(&keys().collection))
+}
+
+/// Header and AAD of a chunk object, as `crates/chunking/src/object.rs` builds them (chunking
+/// design §4). Kept here instead of a hook in the chunking crate: the format is frozen, and a
+/// drift only makes the authenticated modes fail to open, which the seeds show at once.
+fn chunk_header_and_aad(epoch: u32, id: &Digest) -> ([u8; 6], Vec<u8>) {
+    let mut header = [0; 6];
+    header[0] = oxisoft_drive_chunking::FORMAT_VERSION;
+    header[1] = Suite::CURRENT.id();
+    header[2..].copy_from_slice(&epoch.to_le_bytes());
+    let aad = [
+        b"oxidrive chunk v1".as_slice(),
+        &header,
+        &CHUNK_COLLECTION,
+        id.as_bytes(),
+    ]
+    .concat();
+    (header, aad)
+}
+
+/// The chunk ID that hostile inner content claims, so well-formed content also reaches the
+/// final ID check and the success path: the ID of its stored bytes (decompressed, capped at
+/// the declared length, when flagged).
+fn claimed_id(inner: &[u8]) -> Digest {
+    let keys = chunk_keys();
+    let stored = inner.get(9..).and_then(|rest| {
+        let len = u32::from_le_bytes(inner.get(5..9)?.try_into().ok()?) as usize;
+        rest.get(..len)
+    });
+    let Some(stored) = stored else {
+        return keys.chunk_id(&[]);
+    };
+    if inner[0] & 1 == 0 {
+        return keys.chunk_id(stored);
+    }
+    let original = u32::from_le_bytes([inner[1], inner[2], inner[3], inner[4]]) as usize;
+    match zstd::bulk::decompress(stored, original.min(MAX_CHUNK_LEN)) {
+        Ok(content) => keys.chunk_id(&content),
+        Err(_) => keys.chunk_id(&[]),
+    }
+}
+
+/// Seals `inner` as the decrypted content of a chunk object, the way a collection member
+/// holding the key could: authentication passes, so `open_chunk` reaches its parsing of the
+/// padded content.
+pub fn forge_chunk(inner: &[u8]) -> (Digest, Vec<u8>) {
+    let keys = chunk_keys();
+    let id = claimed_id(inner);
+    let (header, aad) = chunk_header_and_aad(keys.epoch(), &id);
+    let mut rng = ChaCha20Rng::from_seed([0x93; 32]);
+    let sealed = aead::seal(&self::keys().collection.data(), &mut rng, &aad, inner)
+        .expect("fuzz inputs are far below the AEAD limit");
+    (id, [&header[..], &sealed].concat())
+}
+
+/// Frames `data` = flags (1) ‖ original length (u32 LE) ‖ stored bytes as padded inner
+/// content with a correct stored length and Padmé zero padding, so mutations of hostile
+/// stored bytes (zstd frames above all) reach decompression instead of failing the framing.
+pub fn frame_inner(data: &[u8]) -> Option<Vec<u8>> {
+    let (head, stored) = data.split_first_chunk::<5>()?;
+    let stored_len = u32::try_from(stored.len()).ok()?;
+    let padded = usize::try_from(padme(9u32.checked_add(stored_len)?)).ok()?;
+    let mut inner = Vec::with_capacity(padded);
+    inner.extend_from_slice(head);
+    inner.extend_from_slice(&stored_len.to_le_bytes());
+    inner.extend_from_slice(stored);
+    inner.resize(padded, 0);
+    Some(inner)
+}
+
+/// Opens a chunk object from the untrusted server, in the mode selected by `data[0]`:
+/// 0 = `data[1..]` is the whole object (header, epoch, AEAD paths); 1 = `data[1..]` is
+/// authenticated inner content (see [`forge_chunk`]); 2 = the same through [`frame_inner`].
+pub fn chunk_open(data: &[u8]) {
+    let Some((&sel, rest)) = data.split_first() else {
+        return;
+    };
+    let keys = chunk_keys();
+    match sel % 3 {
+        0 => {
+            let _ = object_epoch(rest);
+            let id = keys.chunk_id(CHUNK_CONTENT);
+            drop(open_chunk(keys, &CHUNK_COLLECTION, &id, rest));
+        }
+        mode => {
+            let inner = if mode == 1 {
+                rest.to_vec()
+            } else {
+                let Some(inner) = frame_inner(rest) else {
+                    return;
+                };
+                inner
+            };
+            let (id, object) = forge_chunk(&inner);
+            assert_eq!(object_epoch(&object), Ok(keys.epoch()));
+            if let Ok(plaintext) = open_chunk(keys, &CHUNK_COLLECTION, &id, &object) {
+                assert_eq!(keys.chunk_id(&plaintext), id);
+            }
+        }
     }
 }

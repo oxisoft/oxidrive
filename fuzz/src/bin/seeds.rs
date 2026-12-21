@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
+use oxisoft_drive_chunking::seal_chunk;
 use oxisoft_drive_crypto::hash;
 use oxisoft_drive_crypto::kem::{self, WrapContext};
 use oxisoft_drive_crypto::keys::{
@@ -14,7 +15,7 @@ use oxisoft_drive_crypto::keys::{
 };
 use oxisoft_drive_crypto::pairing::PairingSecret;
 use oxisoft_drive_crypto::recovery::RecoveryKey;
-use oxisoft_drive_fuzz::{AAD, keys};
+use oxisoft_drive_fuzz::{AAD, CHUNK_COLLECTION, CHUNK_CONTENT, chunk_keys, frame_inner, keys};
 use oxisoft_drive_proto::{
     AccountId, ChunkId, ChunkRef, CollectionId, Commit, CommitDraft, ContentHash,
     DeviceCertificate, DeviceId, Envelope, EnvelopeKind, FileInfo, NODE_FORMAT, Name, NodeId,
@@ -217,5 +218,40 @@ fn main() -> Result<(), Error> {
         &fresh,
     )?;
     write(&dir, t, "to-account", Some(6), &sealed)?;
+
+    // Chunk objects (mode 0: whole objects under the ID of CHUNK_CONTENT) and authenticated
+    // inner content (mode 1: padded content, mode 2: flags + original length + stored bytes).
+    let t = "chunk_open";
+    let sealed = seal_chunk(chunk_keys(), &mut rng, &CHUNK_COLLECTION, CHUNK_CONTENT)?;
+    let object = sealed.object;
+    write(&dir, t, "object", Some(0), &object)?;
+    write(&dir, t, "empty", Some(0), &[])?;
+    write(&dir, t, "header-only", Some(0), &object[..6])?;
+    let mut future = object.clone();
+    future[0] = 2;
+    write(&dir, t, "future-version", Some(0), &future)?;
+    let mut suite = object.clone();
+    suite[1] = 9;
+    write(&dir, t, "unknown-suite", Some(0), &suite)?;
+    let mut epoch = object.clone();
+    epoch[2] = 7;
+    write(&dir, t, "other-epoch", Some(0), &epoch)?;
+    let text = "the quick brown fox jumps over the lazy dog ".repeat(200);
+    let compressed = zstd::bulk::compress(text.as_bytes(), 3)?;
+    let len = |n: usize| u32::try_from(n).map(u32::to_le_bytes);
+    let plain = [&[0u8][..], &len(CHUNK_CONTENT.len())?, CHUNK_CONTENT].concat();
+    let packed = [&[1u8][..], &len(text.len())?, &compressed].concat();
+    for (name, framed) in [("plain", &plain), ("compressed", &packed)] {
+        write(&dir, t, &format!("framed-{name}"), Some(2), framed)?;
+        let inner = frame_inner(framed).ok_or("frame")?;
+        write(&dir, t, &format!("inner-{name}"), Some(1), &inner)?;
+    }
+    write(
+        &dir,
+        t,
+        "inner-empty",
+        Some(1),
+        &frame_inner(&[0; 5]).ok_or("frame")?,
+    )?;
     Ok(())
 }
