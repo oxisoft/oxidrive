@@ -70,8 +70,8 @@ skip = [
   { crate = "tokio-tungstenite@0.29.0", reason = "comes with tungstenite 0.29 (axum 0.8.9), see above" },
   { crate = "sha1@0.10.7", reason = "comes with tungstenite 0.29 (axum 0.8.9) while tungstenite 0.30 uses sha1 0.11, see above" },
   { crate = "tower-http@0.6.11", reason = "reqwest 0.13.5 (the client) still uses tower-http 0.6 while the server uses 0.7; remove once reqwest updates" },
-  { crate = "windows-sys@0.61.2", reason = "windows-rs renumbered to 0.101: anstyle-query 1.1.6 and anstyle-wincon 3.0.12 (clap's terminal styling) moved there while tokio, mio, socket2, rustix, errno, tempfile, etcetera and rustls-platform-verifier still use 0.61; remove once they update" },
-  { crate = "windows-link@0.2.1", reason = "comes with windows-sys 0.61 (tokio, mio, socket2, rustix ...), parking_lot_core and windows-targets 0.53, see above; remove once they update" },
+  { crate = "windows-sys@0.61.2", reason = "windows-rs renumbered to 0.101: anstyle-query 1.1.6 and anstyle-wincon 3.0.12 (clap's terminal styling) moved there, tokio 1.55 too (windows-link 0.101), while mio, socket2, rustix, errno, tempfile, etcetera and rustls-platform-verifier still use 0.61; remove once they update" },
+  { crate = "windows-link@0.2.1", reason = "comes with windows-sys 0.61 (mio, socket2, rustix ...), parking_lot_core and windows-targets 0.53, see above; remove once they update" },
   { crate = "windows-link@0.100.0", reason = "jni 0.22.5 (rustls-platform-verifier on Android) pins windows-link 0.100 while windows-sys 0.101 uses 0.101; remove once jni updates" },
 ]
 skip-tree = [
