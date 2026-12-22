@@ -10,10 +10,13 @@ use std::path::{Component, Path};
 /// Minimum line coverage in percent, by directory under `crates/`. `None` means not gated.
 fn minimum(crate_dir: &str) -> Option<u64> {
     match crate_dir {
-        // DR-64 added the server crates: they measured 95.5-99.8 %, so the default 80 % hid
-        // regressions.
-        "crypto" | "chunking" | "proto" | "core" | "client" | "server" | "server-postgres"
-        | "server-sqlite" | "server-store" => Some(90),
+        // DR-96 ratcheted every gated crate to about 2 points under its measured coverage (CI
+        // run 50997448158 on 5457eb3), so a real loss fails while normal churn passes. Raise
+        // these when coverage grows; never lower them.
+        "chunking" | "crypto" | "server-store" | "server-sqlite" | "server-postgres" => Some(97),
+        "server" | "core" => Some(95),
+        "proto" => Some(93),
+        "client" => Some(92),
         "testkit" | "sim" | "it" => None,
         _ => Some(80),
     }
@@ -141,28 +144,45 @@ mod tests {
         );
     }
 
-    #[test]
-    fn core_crates_need_ninety_percent() {
-        assert_eq!(failures(&[cov("core", 90, 100)]), [] as [String; 0]);
-        let failed = failures(&[cov("crypto", 89, 100)]);
-        assert_eq!(failed, vec!["crypto has 89/100 lines covered, needs 90 %"]);
-        // DR-42: the client joined them.
-        assert_eq!(failures(&[cov("client", 90, 100)]), [] as [String; 0]);
-        let failed = failures(&[cov("client", 89, 100)]);
-        assert_eq!(failed, vec!["client has 89/100 lines covered, needs 90 %"]);
+    /// Asserts that `crate_dir` passes at exactly `minimum` % and fails one line below it.
+    fn assert_minimum(crate_dir: &str, minimum: u64) {
+        assert_eq!(failures(&[cov(crate_dir, minimum, 100)]), [] as [String; 0]);
+        let failed = failures(&[cov(crate_dir, minimum - 1, 100)]);
+        assert_eq!(
+            failed,
+            vec![format!(
+                "{crate_dir} has {}/100 lines covered, needs {minimum} %",
+                minimum - 1
+            )]
+        );
     }
 
     #[test]
-    fn server_crates_need_ninety_percent() {
-        // DR-64: the server crates were lifted from the 80 % default.
-        for crate_dir in ["server", "server-postgres", "server-sqlite", "server-store"] {
-            assert_eq!(failures(&[cov(crate_dir, 90, 100)]), [] as [String; 0]);
-            let failed = failures(&[cov(crate_dir, 89, 100)]);
-            assert_eq!(
-                failed,
-                vec![format!("{crate_dir} has 89/100 lines covered, needs 90 %")]
-            );
+    fn best_covered_crates_need_ninety_seven_percent() {
+        // DR-96: measured 98.8-100 %.
+        for crate_dir in [
+            "chunking",
+            "crypto",
+            "server-store",
+            "server-sqlite",
+            "server-postgres",
+        ] {
+            assert_minimum(crate_dir, 97);
         }
+    }
+
+    #[test]
+    fn server_and_core_need_ninety_five_percent() {
+        // DR-96: measured 96.5 % (server) and 96.2 % (core).
+        assert_minimum("server", 95);
+        assert_minimum("core", 95);
+    }
+
+    #[test]
+    fn proto_needs_ninety_three_and_client_ninety_two_percent() {
+        // DR-96: measured 95.0 % (proto) and 94.3 % (client).
+        assert_minimum("proto", 93);
+        assert_minimum("client", 92);
     }
 
     #[test]
@@ -184,7 +204,7 @@ mod tests {
     #[test]
     fn table_lists_every_crate() {
         let text = table(&[cov("core", 9, 10), cov("sim", 0, 0)]);
-        assert!(text.contains("core         9/10           90 %"));
+        assert!(text.contains("core         9/10           95 %"));
         assert!(text.contains("sim          no code yet    -"));
     }
 }
