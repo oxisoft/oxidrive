@@ -4,7 +4,8 @@ use oxisoft_drive_proto::{MAX_NAME_LEN, Name};
 
 /// Whether Windows allows `name` (sync protocol §8): no `< > : " \ | ? *`, no control
 /// characters, no trailing dot or space, and not a reserved device name (`CON`, `PRN`, `AUX`,
-/// `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension, in any case).
+/// `NUL`, `COM1`–`COM9`, `COM¹`–`COM³`, `LPT1`–`LPT9`, `LPT¹`–`LPT³`, with or without an
+/// extension, in any case). `COM0` and `LPT0` are not reserved.
 #[must_use]
 pub fn windows_allows(name: &Name) -> bool {
     let text = name.as_str();
@@ -15,11 +16,18 @@ pub fn windows_allows(name: &Name) -> bool {
         return false;
     }
     let stem = text.split('.').next().unwrap_or(text).to_ascii_uppercase();
+    // The port digit is one character: an ASCII 1–9 or a superscript ¹ ² ³ (two bytes each in
+    // UTF-8, so a byte-length check misses them).
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0');
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|port| {
+                matches!(
+                    port,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            });
     !reserved
 }
 
@@ -102,6 +110,12 @@ mod tests {
             "lpt",
             "a.b.c",
             "日本",
+            "LPT0.txt",
+            "COM¹x",
+            "COM⁴",
+            "lpt¹0",
+            "COM1x.txt",
+            "XCOM1",
         ] {
             assert!(windows_allows(&name(ok)), "{ok}");
         }
@@ -121,6 +135,20 @@ mod tests {
             "COM1",
             "lpt9.log",
             "tab\tname",
+            "COM¹",
+            "COM²",
+            "COM³",
+            "LPT¹",
+            "LPT²",
+            "LPT³",
+            "COM¹.txt",
+            "com².log",
+            "lpt².tar.gz",
+            "Lpt³.x",
+            "COM5",
+            "LPT1",
+            "aux.c",
+            "PRN",
         ] {
             assert!(!windows_allows(&name(bad)), "{bad}");
         }

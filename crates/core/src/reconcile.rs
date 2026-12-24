@@ -1545,6 +1545,8 @@ mod tests {
                 (id(2), remote_file(None, "report.txt", 2, 1)),
                 (id(3), remote_folder(None, "aux", 1)),
                 (id(4), remote_file(Some(3), "inside", 4, 1)),
+                (id(5), remote_file(None, "CON.txt", 5, 1)),
+                (id(6), remote_file(None, "COM¹.txt", 6, 1)),
             ]
             .into(),
         };
@@ -1559,6 +1561,9 @@ mod tests {
         assert!(skipped.contains(&(id(2), SkipReason::CaseClash)));
         assert!(skipped.contains(&(id(3), SkipReason::WindowsName)));
         assert!(skipped.contains(&(id(4), SkipReason::InSkippedFolder)));
+        // A superscript port name is a device name too, skipped exactly like `CON.txt`.
+        assert!(skipped.contains(&(id(5), SkipReason::WindowsName)));
+        assert!(skipped.contains(&(id(6), SkipReason::WindowsName)));
         assert_eq!(plan.steps, vec![Step::Download { node: id(1) }]);
         // A case-sensitive Linux file system takes them all.
         assert_eq!(
