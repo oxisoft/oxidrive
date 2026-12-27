@@ -18,7 +18,8 @@ use oxisoft_drive_crypto::sign::{SigningKey, VerifyingKey};
 use oxisoft_drive_proto::api::{AppendResult, Head};
 use oxisoft_drive_proto::{
     ChunkId, ChunkRef, CollectionId, Commit, CommitDraft, ContentHash, DeviceId, FileInfo,
-    NODE_FORMAT, Name, NodeId, NodeKind, NodePayload, NodeRecord, RecordContext, Version,
+    NODE_FORMAT, Name, NodeId, NodeKind, NodePayload, NodeRecord, RecordContext, RecordKey,
+    Version,
 };
 
 use crate::error::EngineError;
@@ -861,6 +862,7 @@ where
                 None => continue,
             };
             let version = self.next_version();
+            let (key, key_gen) = self.node_key(node, &kind);
             run.locations.insert(node, path.clone());
             pending.push(Pending {
                 node,
@@ -871,6 +873,8 @@ where
                     kind,
                     version,
                     base,
+                    key: Some(key),
+                    key_gen,
                 },
                 base: Some(BaseEntry {
                     path,
@@ -896,9 +900,33 @@ where
         )
     }
 
+    /// The key a record of `node` carries (DR-121): the committed node's own key while it
+    /// stays the same kind (edits, moves and renames keep it), else a fresh one.
+    fn node_key(&mut self, node: NodeId, kind: &NodeKind) -> (RecordKey, u32) {
+        if let Some(entry) = self.remote_entry(node)
+            && let Some(key) = &entry.key
+        {
+            let same_kind = matches!(
+                (&entry.node.kind, kind),
+                (RemoteKind::Folder, NodeKind::Folder)
+                    | (RemoteKind::File { .. }, NodeKind::File(_))
+            );
+            if same_kind {
+                return (key.clone(), entry.key_gen);
+            }
+        }
+        let key = match kind {
+            NodeKind::Folder => RecordKey::new_folder(&mut self.rng),
+            NodeKind::File(_) | NodeKind::Deleted => RecordKey::new_file(&mut self.rng),
+        };
+        (key, 0)
+    }
+
     /// The tombstone record for a node deleted locally.
     fn deletion(&mut self, node: NodeId) -> Option<Pending> {
-        let remote = self.remote_entry(node)?.node.clone();
+        let entry = self.remote_entry(node)?;
+        let key_gen = entry.key_gen;
+        let remote = entry.node.clone();
         let version = self.next_version();
         Some(Pending {
             node,
@@ -909,6 +937,8 @@ where
                 kind: NodeKind::Deleted,
                 version,
                 base: Some(remote.version),
+                key: None,
+                key_gen,
             },
             base: None,
         })
@@ -1015,6 +1045,13 @@ where
         pending: Vec<Pending>,
         report: &mut SyncReport,
     ) -> Result<bool, EngineError> {
+        // Keys of folders this upload creates or changes: their new children are sealed
+        // under them before the folder's own record is committed and replayed.
+        let pending_folders: BTreeMap<NodeId, &RecordKey> = pending
+            .iter()
+            .filter(|item| matches!(item.payload.kind, NodeKind::Folder))
+            .filter_map(|item| Some((item.node, item.payload.key.as_ref()?)))
+            .collect();
         let mut rest = pending.as_slice();
         while !rest.is_empty() {
             let epoch = self.config.keys.current().epoch();
@@ -1030,8 +1067,24 @@ where
             let mut bytes = 0;
             let mut taken = 0;
             for item in rest {
-                let record =
-                    NodeRecord::seal(item.node, &item.payload, &meta, &mut self.rng, &context)?;
+                let parent_key = match item
+                    .payload
+                    .parent
+                    .and_then(|parent| pending_folders.get(&parent))
+                {
+                    Some(key) => key.to_folder_key(),
+                    None => self
+                        .remote
+                        .parent_key(item.payload.parent, self.config.keys.current())?,
+                };
+                let record = NodeRecord::seal(
+                    item.node,
+                    &item.payload,
+                    &meta,
+                    &parent_key,
+                    &mut self.rng,
+                    &context,
+                )?;
                 if !records.is_empty()
                     && (records.len() >= MAX_RECORDS
                         || bytes + record.sealed.len() > MAX_COMMIT_BYTES)
@@ -1252,6 +1305,7 @@ fn consistent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxisoft_drive_crypto::keys::NodeKey;
 
     /// Only a folder whose path changed counts as a move whose descendants are carried
     /// (DR-82: `&&` -> `||` survived the mutation run).
@@ -1296,6 +1350,8 @@ mod tests {
     }
 
     fn payload(parent: Option<u8>, name: &str, kind: NodeKind) -> NodePayload {
+        let key = (!matches!(kind, NodeKind::Deleted))
+            .then(|| RecordKey::folder(&NodeKey::from_record_bytes([parent.unwrap_or(0); 32])));
         NodePayload {
             format: NODE_FORMAT,
             parent: parent.map(id),
@@ -1303,6 +1359,8 @@ mod tests {
             kind,
             version: version(1),
             base: None,
+            key,
+            key_gen: 0,
         }
     }
 

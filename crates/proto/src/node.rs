@@ -82,6 +82,29 @@ impl RecordKey {
     pub fn file(key: &FileKey) -> Self {
         Self(*key.to_record_bytes())
     }
+
+    /// A fresh random folder key, in record form.
+    pub fn new_folder<R: CryptoRng>(rng: &mut R) -> Self {
+        Self::folder(&NodeKey::generate(rng))
+    }
+
+    /// A fresh random file key, in record form.
+    pub fn new_file<R: CryptoRng>(rng: &mut R) -> Self {
+        Self::file(&FileKey::generate(rng))
+    }
+
+    /// These bytes read as a folder key. The caller knows from the record's kind that the
+    /// node is (or was, for a tombstone's kept key) a folder.
+    #[must_use]
+    pub const fn to_folder_key(&self) -> NodeKey {
+        NodeKey::from_record_bytes(self.0)
+    }
+
+    /// These bytes read as a file key.
+    #[must_use]
+    pub const fn to_file_key(&self) -> FileKey {
+        FileKey::from_record_bytes(self.0)
+    }
 }
 
 impl fmt::Debug for RecordKey {

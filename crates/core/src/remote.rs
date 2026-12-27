@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use oxisoft_drive_crypto::keys::CollectionKey;
+use oxisoft_drive_crypto::keys::{CollectionKey, NodeKey};
 use oxisoft_drive_crypto::sign::VerifyingKey;
 use oxisoft_drive_proto::api::Head;
 use oxisoft_drive_proto::{
-    ChunkRef, CollectionId, DeviceId, NodeId, NodeKind, NodePayload, RecordContext, verify_chain,
+    ChunkRef, CollectionId, DeviceId, NodeId, NodeKind, NodePayload, RecordContext, RecordKey,
+    verify_chain,
 };
 
 use crate::error::EngineError;
@@ -36,6 +37,12 @@ pub struct RemoteEntry {
     pub node: RemoteNode,
     /// For files: how to download them.
     pub file: Option<FileMeta>,
+    /// The node's own key (DR-121): a folder's key seals its children's records, a file's
+    /// key derives its content keys. A tombstone keeps the key the node had, so records
+    /// still sealed under a deleted folder open.
+    pub key: Option<RecordKey>,
+    /// Key generation of the record (raised by a future branch rotation).
+    pub key_gen: u32,
 }
 
 impl RemoteEntry {
@@ -66,6 +73,8 @@ impl RemoteEntry {
                 version: payload.version,
             },
             file,
+            key: payload.key.clone(),
+            key_gen: payload.key_gen,
         }
     }
 }
@@ -137,9 +146,45 @@ impl RemoteState {
             .collect()
     }
 
-    /// Records one committed change.
-    pub fn apply(&mut self, node: NodeId, entry: RemoteEntry) {
+    /// Records one committed change. A tombstone carries no key of its own: it keeps the
+    /// key the node had.
+    pub fn apply(&mut self, node: NodeId, mut entry: RemoteEntry) {
+        if entry.key.is_none()
+            && let Some(old) = self.entries.get(&node)
+        {
+            entry.key.clone_from(&old.key);
+        }
         self.entries.insert(node, entry);
+    }
+
+    /// The key that seals the records of `parent`'s children: the collection root key for
+    /// `None`, else the folder's own key.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::MissingNodeKey`] if `parent` isn't a known folder (or deleted folder)
+    /// with a key.
+    pub fn parent_key(
+        &self,
+        parent: Option<NodeId>,
+        collection: &CollectionKey,
+    ) -> Result<NodeKey, EngineError> {
+        let Some(parent) = parent else {
+            return Ok(collection.root());
+        };
+        match self.entries.get(&parent) {
+            Some(entry)
+                if matches!(entry.node.kind, RemoteKind::Folder | RemoteKind::Deleted)
+                    && entry.file.is_none() =>
+            {
+                entry
+                    .key
+                    .as_ref()
+                    .map(RecordKey::to_folder_key)
+                    .ok_or(EngineError::MissingNodeKey { node: parent })
+            }
+            _ => Err(EngineError::MissingNodeKey { node: parent }),
+        }
     }
 
     /// Fetches, verifies and replays every commit after the known head. Returns the index
@@ -168,14 +213,17 @@ impl RemoteState {
                 trusted.get(device).cloned()
             })?;
             for (header, commit) in headers.iter().zip(&page.commits) {
-                let meta = keys.get(header.epoch)?.meta();
+                let collection_key = keys.get(header.epoch)?;
+                let meta = collection_key.meta();
                 let context = RecordContext {
                     collection,
                     seq: header.seq,
                     epoch: header.epoch,
                 };
                 for record in commit.records()? {
-                    let payload = record.open(&meta, &context)?;
+                    let parent = record.locate(&meta, &context)?;
+                    let parent_key = self.parent_key(parent, collection_key)?;
+                    let payload = record.open(&meta, &parent_key, &context)?;
                     let entry = RemoteEntry::from_payload(&payload, header.epoch);
                     txn.remote.push((record.node, entry.clone()));
                     self.apply(record.node, entry);

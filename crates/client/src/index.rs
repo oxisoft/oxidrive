@@ -17,7 +17,7 @@ use oxisoft_drive_core::{
 };
 use oxisoft_drive_crypto::hash::Digest;
 use oxisoft_drive_proto::api::Head;
-use oxisoft_drive_proto::{ChunkRef, CommitHash, ContentHash, Name, NodeId, Version};
+use oxisoft_drive_proto::{ChunkRef, CommitHash, ContentHash, Name, NodeId, RecordKey, Version};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
 };
@@ -338,6 +338,10 @@ struct StoredRemote {
     version: Version,
     #[n(4)]
     file: Option<StoredFileMeta>,
+    #[n(5)]
+    key: Option<RecordKey>,
+    #[n(6)]
+    key_gen: u32,
 }
 
 impl StoredRemote {
@@ -361,6 +365,8 @@ impl StoredRemote {
                 executable: file.executable,
                 epoch: file.epoch,
             }),
+            key: entry.key.clone(),
+            key_gen: entry.key_gen,
         }
     }
 
@@ -382,6 +388,8 @@ impl StoredRemote {
                 executable: file.executable,
                 epoch: file.epoch,
             }),
+            key: self.key,
+            key_gen: self.key_gen,
         }
     }
 }

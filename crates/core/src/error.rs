@@ -28,6 +28,12 @@ pub enum EngineError {
         /// The epoch.
         epoch: u32,
     },
+    /// A record names a parent folder whose key this device doesn't know (DR-121).
+    #[error("no key for parent folder {node:?}")]
+    MissingNodeKey {
+        /// The parent folder.
+        node: oxisoft_drive_proto::NodeId,
+    },
     /// A downloaded file doesn't match its content hash.
     #[error("downloaded content doesn't match its hash")]
     ContentMismatch,

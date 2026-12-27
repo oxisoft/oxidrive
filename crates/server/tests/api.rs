@@ -409,11 +409,14 @@ fn commit(
                     counter: seq,
                 },
                 base: None,
+                key: Some(oxisoft_drive_proto::RecordKey::new_file(rng)),
+                key_gen: 0,
             };
             NodeRecord::seal(
                 NodeId::from_bytes([*node; 16]),
                 &payload,
                 &key.meta(),
+                &key.root(),
                 rng,
                 &context,
             )
