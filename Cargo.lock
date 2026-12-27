@@ -1870,6 +1870,7 @@ dependencies = [
 name = "oxisoft-drive-crypto"
 version = "0.2.3"
 dependencies = [
+ "aws-lc-rs",
  "bip39",
  "blake3",
  "chacha20poly1305",

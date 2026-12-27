@@ -36,7 +36,8 @@ Cannot (by design):
 
 - read contents, names or structure: chunks and records are XChaCha20-Poly1305 under
   collection-derived keys (`crates/crypto/src/aead.rs:56`, `crates/proto/src/node.rs:136`);
-- forge, alter or splice a commit: headers are Ed25519-signed by a trusted device
+- forge, alter or splice a commit: headers carry a hybrid Ed25519 + ML-DSA-65 signature of a
+  trusted device
   (`crates/proto/src/commit.rs:175`) and records are bound by AAD to collection, node, sequence
   number and epoch (`crates/proto/src/node.rs:195`), so a record can't be moved to another node
   or commit;
@@ -110,16 +111,42 @@ post-quantum parts holds:
 - keys wrapped to a public key use HPKE with the X-Wing hybrid KEM, X25519 + ML-KEM-768
   (`crates/crypto/src/kem.rs:1`), so recorded envelopes stay closed unless both break.
 
-**Gap: authenticity is classical.** Every signature is Ed25519 (`crates/crypto/src/sign.rs:62`).
-A quantum attacker can't read old data with that, but once one exists it could forge device
-certificates, device lists and commits, and so make clients accept data or devices of its
-choice. A hybrid Ed25519 + ML-DSA-65 signature is a format change. Ticket DR-120 (proposal for
-Alex).
+Authenticity is hybrid too (DR-120, signature suite 2). Every signature is an Ed25519 signature
+AND an ML-DSA-65 (FIPS 204) signature over the same bytes, and verification needs both
+(`crates/crypto/src/sign.rs:223`): no path accepts one half alone, and suite 1 (Ed25519 only)
+is refused. A forger of device certificates, device lists or commits must break Ed25519 (a
+quantum computer) and ML-DSA-65 (a classical or quantum break of the lattice scheme) at once.
+
+- **Framing**: both halves sign `HYBRID ‖ 0x00 ‖ context ‖ 0x00 ‖ message`
+  (`crates/crypto/src/sign.rs:80`), so a half can't be lifted out and replayed as a plain
+  Ed25519 or plain ML-DSA signature of the same context.
+- **One secret**: a device or account keeps one 32-byte seed; BLAKE3 `derive_key` with two frozen
+  contexts expands it into the Ed25519 seed and the ML-DSA-65 seed (`crates/crypto/src/sign.rs:107`).
+  Keystore and envelope material stays 32 bytes; the two halves are independent keys.
+- **Sizes**: public key 1984 bytes (32 + 1952), signature 3373 bytes (64 + 3309). A device
+  certificate is about 6.6 KB and a commit header grows by 3.3 KB, far under the 1 MiB request
+  cap (`crates/server/src/api.rs:28`) and the commit budget (`crates/core/src/engine.rs:40`).
+  Server columns are unbounded BLOB/BYTEA.
+- **Hedged signing**: ML-DSA-65 signs in the FIPS 204 hedged mode (fresh randomness mixed with the
+  key), which resists fault and side-channel attacks better than the deterministic mode. As a
+  consequence the same message signed twice gives two different signatures, so a commit's hash is
+  fixed when it is signed, not by its contents. The engine signs a commit once and stores it, so
+  this creates no forks; format vectors pin a stored, signed commit byte for byte instead.
+- **Implementation choice: aws-lc-rs**, not RustCrypto `ml-dsa`. aws-lc-rs was already in the tree
+  for TLS (X25519MLKEM768, `docs/tls-provider.md`), so it adds no new dependency. Its ML-DSA comes
+  from mldsa-native (PQ Code Package), whose C code carries CBMC proofs of memory safety and whose
+  assembly is proved in HOL Light and written to be constant time; AWS-LC is maintained by a team
+  with a security response process. We build the regular `aws-lc-sys`, not the FIPS module, so we
+  claim the code quality, not a FIPS certificate. RustCrypto `ml-dsa` is pre-1.0 and unaudited and
+  has already had a published vulnerability (CISA bulletin SB26-033, January 2026); it would also be
+  one more crypto crate to trust. Known-answer check: the IETF LAMPS ML-DSA-65 example key (seed 00..1f)
+  matches byte for byte (`crates/crypto/src/sign.rs:335`); RFC 8032 vectors cover the Ed25519 half.
 
 ### A6. Malicious dependency, CI or build
 
 `cargo deny` checks advisories, licences and sources in CI; versions are locked; CI tool pins
-are exact (DR-110). Cryptographic primitives come only from RustCrypto, dalek and the hpke crate,
+are exact (DR-110). Cryptographic primitives come only from RustCrypto, dalek, the hpke crate and
+aws-lc-rs (ML-DSA-65 and TLS),
 and only `oxisoft-drive-crypto` touches them (`crates/crypto/src/lib.rs:4`). The section
 "Supply chain" below covers the rest of the exposure.
 
@@ -258,9 +285,10 @@ Checked and fine:
 - **Key separation**: one Rust type per key, so a meta key can't encrypt a chunk
   (`crates/crypto/src/keys.rs:13`); sub-keys come from BLAKE3 `derive_key` with frozen, distinct
   contexts (`crates/crypto/src/context.rs:1`).
-- **Signature domain separation**: `context ‖ 0x00 ‖ message`, contexts contain no NUL
-  (`crates/crypto/src/sign.rs:51`, test in `context.rs`). Verification is `verify_strict`
-  (`crates/crypto/src/sign.rs:131`): no malleable signatures, no weak keys.
+- **Signature domain separation**: `HYBRID ‖ 0x00 ‖ context ‖ 0x00 ‖ message`, contexts contain
+  no NUL (`crates/crypto/src/sign.rs:80`, test in `context.rs`). The Ed25519 half verifies with
+  `verify_strict` (`crates/crypto/src/sign.rs:232`): no malleable signatures, no weak keys; the
+  ML-DSA-65 half must verify as well.
 - **Signed bytes, not re-encoded values**: verification runs over the kept bytes and decodes only
   afterwards (`crates/proto/src/signed.rs:1`).
 - **Constant time**: `Digest` equality is constant time (`crates/crypto/src/hash.rs:16`), which
@@ -292,6 +320,6 @@ Already filed, confirmed by this review:
 
 - DR-118: keep secrets out of swap and core dumps.
 - DR-119: supply chain (cargo-vet, pinned actions, signed releases, SBOM).
-- DR-120: hybrid post-quantum signatures, Ed25519 + ML-DSA-65 (format change, proposal).
+- DR-120: hybrid post-quantum signatures, Ed25519 + ML-DSA-65 (done, signature suite 2).
 - DR-121: per-folder and per-file keys (so revocation can rotate only what a device could read).
 - DR-124: remote wipe + revoke protocol, including key rotation on revoke.

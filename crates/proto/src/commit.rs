@@ -258,7 +258,7 @@ mod tests {
     fn keys(fixture: &Fixture) -> impl Fn(&DeviceId) -> Option<VerifyingKey> + '_ {
         |id| {
             let key = fixture.device.verifying_key();
-            (DeviceId::from_key(&key) == *id).then_some(key)
+            (DeviceId::from_key(&key) == *id).then(|| key.clone())
         }
     }
 
@@ -322,7 +322,7 @@ mod tests {
         };
         let mut commit = Commit::create(&device, &draft, &records);
         let key = device.verifying_key();
-        let trusted = |id: &DeviceId| (DeviceId::from_key(&key) == *id).then_some(key);
+        let trusted = |id: &DeviceId| (DeviceId::from_key(&key) == *id).then(|| key.clone());
         assert!(commit.prune(1));
         let kept: Vec<NodeId> = commit.records().unwrap().iter().map(|r| r.node).collect();
         assert_eq!(
@@ -386,7 +386,7 @@ mod tests {
         let stranger = SigningKey::generate(&mut rng(9)).verifying_key();
         assert_eq!(
             verify_chain(fixture.collection, None, &fixture.commits, |_| Some(
-                stranger
+                stranger.clone()
             ))
             .unwrap_err(),
             chain_error(ChainError::UnknownDevice)

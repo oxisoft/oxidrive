@@ -6,7 +6,8 @@
 //!
 //! - [`aead`]: XChaCha20-Poly1305 encryption with random nonces.
 //! - [`hash`]: BLAKE3 hashing, keyed hashing (content IDs) and the chunking gear table.
-//! - [`sign`]: Ed25519 signatures, always bound to a [`sign::SignContext`].
+//! - [`sign`]: hybrid Ed25519 + ML-DSA-65 signatures (both must verify), always bound to a
+//!   [`sign::SignContext`].
 //! - [`kem`]: wrapping keys to a public key with HPKE and the X-Wing hybrid KEM
 //!   (X25519 + ML-KEM-768).
 //! - [`keys`]: the key hierarchy, one type per key, so keys can't be mixed up.

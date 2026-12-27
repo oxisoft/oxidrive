@@ -87,7 +87,7 @@ impl<T> Clone for Signed<T> {
     fn clone(&self) -> Self {
         Self {
             bytes: self.bytes.clone(),
-            signature: self.signature,
+            signature: self.signature.clone(),
             kind: PhantomData,
         }
     }

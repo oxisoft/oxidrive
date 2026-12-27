@@ -72,7 +72,7 @@ pub struct Challenge {
 }
 
 /// `POST /v1/auth/session`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub struct SessionRequest {
     /// The device.

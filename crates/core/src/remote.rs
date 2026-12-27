@@ -165,7 +165,7 @@ impl RemoteState {
             }
             let previous = self.head.map(|head| (head.seq, head.hash));
             let headers = verify_chain(collection, previous, &page.commits, |device| {
-                trusted.get(device).copied()
+                trusted.get(device).cloned()
             })?;
             for (header, commit) in headers.iter().zip(&page.commits) {
                 let meta = keys.get(header.epoch)?.meta();

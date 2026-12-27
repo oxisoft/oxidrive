@@ -22,6 +22,12 @@ pub(crate) const SIGN_COMMIT: &str = "oxidrive 2026-09-28 sign commit";
 pub(crate) const SIGN_HEAD_ATTESTATION: &str = "oxidrive 2026-09-28 sign head attestation";
 pub(crate) const SIGN_ACCOUNT_KEM_KEY: &str = "oxidrive 2026-09-28 sign account kem key";
 
+/// Label in front of every hybrid (Ed25519 + ML-DSA-65) signed message (DR-120).
+pub(crate) const SIGN_HYBRID: &str = "oxidrive 2026-12-27 hybrid signature ed25519 ml-dsa-65";
+/// Derive each half's private key from the one signing seed (DR-120).
+pub(crate) const SIGN_SEED_ED25519: &str = "oxidrive 2026-12-27 signing seed ed25519";
+pub(crate) const SIGN_SEED_ML_DSA_65: &str = "oxidrive 2026-12-27 signing seed ml-dsa-65";
+
 pub(crate) const WRAP_ACCOUNT_KEY_TO_DEVICE: &[u8] =
     b"oxidrive 2026-09-28 wrap account key to device";
 pub(crate) const WRAP_COLLECTION_KEY_TO_ACCOUNT: &[u8] =
@@ -34,7 +40,7 @@ mod tests {
 
     #[test]
     fn contexts_are_distinct_and_contain_no_nul() {
-        let all: [&[u8]; 17] = [
+        let all: [&[u8]; 20] = [
             COLLECTION_META.as_bytes(),
             COLLECTION_DATA.as_bytes(),
             COLLECTION_ID.as_bytes(),
@@ -49,6 +55,9 @@ mod tests {
             SIGN_COMMIT.as_bytes(),
             SIGN_HEAD_ATTESTATION.as_bytes(),
             SIGN_ACCOUNT_KEM_KEY.as_bytes(),
+            SIGN_HYBRID.as_bytes(),
+            SIGN_SEED_ED25519.as_bytes(),
+            SIGN_SEED_ML_DSA_65.as_bytes(),
             WRAP_ACCOUNT_KEY_TO_DEVICE,
             WRAP_COLLECTION_KEY_TO_ACCOUNT,
             b"oxidrive 2026-09-28 ",
