@@ -49,6 +49,9 @@ hyper-util = { version = "0.1.21", default-features = false, features = [
   "service",
   "tokio",
 ] }
+# Folder watching: inotify (Linux), FSEvents (macOS), ReadDirectoryChangesW (Windows) (DR-112).
+# 8.x: 9.x adds xxhash-rust (BSL-1.0), not on the license allow list.
+notify = "8.2.0"
 minicbor = { version = "2.3.0", features = ["alloc", "derive"] }
 proptest = "1.11.0"
 rand_chacha = "0.10.0"

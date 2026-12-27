@@ -12,6 +12,7 @@ categories.workspace = true
 [dependencies]
 futures-util.workspace = true
 minicbor.workspace = true
+notify.workspace = true
 oxisoft-drive-core.workspace = true
 oxisoft-drive-crypto.workspace = true
 oxisoft-drive-proto.workspace = true
