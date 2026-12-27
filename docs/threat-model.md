@@ -1,0 +1,297 @@
+# Threat model
+
+oxidrive is built for extreme cases, not average ones: a seized or malicious server, a stolen
+device, an attacker on the network, a future quantum computer and a compromised dependency or
+CI. This document names what we protect, who we protect it from, what each adversary can and
+cannot do, and where the code stands against that. Every claim about the code carries a
+`file:line` reference; every gap links to its own ticket.
+
+Status: full review as of DR-117 (cryptography, formats, sync protocol, server
+authentication, server-side metadata, client data on disk, error messages, supply chain).
+Re-review on every format, protocol or crypto change.
+
+## Assets
+
+1. **File contents** (chunks) and **thumbnails**.
+2. **Names and structure**: file and folder names, the tree, sizes, timestamps (node records).
+3. **Keys**: recovery key, account key (all epochs), collection keys and the keys derived
+   from them, device identities (signing + KEM), account signing and KEM keys, pairing secret.
+4. **Integrity of the tree**: no one but a trusted device can add, change, remove, reorder or
+   replay changes, and no one can hide changes from a device without it noticing.
+5. **The device set**: who is trusted, who was revoked.
+6. **Metadata the server must see to work**: account, devices, collection count, stored bytes,
+   object count and sizes, commit count, timing and IP addresses of requests.
+
+Asset 6 is the honest limit of the design: the server needs it to store and serve data. The
+goal there is to minimise and blur it, not to hide it.
+
+## Adversaries
+
+### A1. Malicious or seized server (including its operator and its backups)
+
+Can: read everything stored and every request; drop, delay, reorder or replay responses; serve
+old state; serve different state to different devices (fork); refuse service; delete data.
+
+Cannot (by design):
+
+- read contents, names or structure: chunks and records are XChaCha20-Poly1305 under
+  collection-derived keys (`crates/crypto/src/aead.rs:56`, `crates/proto/src/node.rs:136`);
+- forge, alter or splice a commit: headers are Ed25519-signed by a trusted device
+  (`crates/proto/src/commit.rs:175`) and records are bound by AAD to collection, node, sequence
+  number and epoch (`crates/proto/src/node.rs:195`), so a record can't be moved to another node
+  or commit;
+- move a wrapped key to another account, epoch, device or collection: envelope AAD binds all
+  four (`crates/proto/src/envelope.rs:77`), and the plaintext carries the key's type tag
+  (`crates/crypto/src/keys.rs:455`);
+- add a device of its own: device certificates and lists are signed with the account signing
+  key (`crates/proto/src/device.rs:102`), and pairing is authenticated by an out-of-band
+  secret the server never sees (`crates/crypto/src/pairing.rs:1`);
+- un-revoke a device in a list update it accepts (`crates/proto/src/device.rs:175`);
+- roll a device back below the head it already verified: the client replays only commits after
+  its stored head and checks the hash link (`crates/core/src/remote.rs:152`).
+
+Can today (gaps):
+
+- **freeze** a device: answer "no new commits" forever. The client does not compare its head
+  with other devices' signed head attestations (`crates/core/src/remote.rs:160`), so it can't
+  tell "nothing changed" from "the server hides changes". Ticket DR-136.
+- **fork** devices: show device A one chain and device B another after a common prefix. Head
+  attestations exist in the format (`crates/proto/src/device.rs:226`) and the server stores
+  them, but no client checks them yet. Ticket DR-136.
+- **roll back the device list** on the client: the engine takes a static trusted-device map
+  (`crates/core/src/engine.rs:59`); nothing on the client verifies the signed device list or
+  remembers the highest version seen, so a revoked device could be presented as trusted again.
+  The server-side check (`crates/server/src/service.rs:331`) does not help against a malicious
+  server. Ticket DR-137.
+- see sizes (padded with Padmé, so to about 12% at most:
+  `crates/chunking/src/object.rs:109`, records `crates/proto/src/node.rs:145`), object and
+  commit counts, timing and access patterns. Accepted: inherent to a sync server. The section
+  "What the server stores" lists each field.
+
+### A2. Network attacker (MITM, passive or active)
+
+TLS protects transport. Even with TLS broken (a mis-issued certificate, a trusted
+self-signed setup gone wrong), the attacker is at most an A1: everything above holds because
+nothing secret or unsigned crosses the wire. Sign-in is a signed challenge bound to the
+origin (`crates/server/src/service/accounts.rs:241`), challenges are single use (line 249).
+Session tokens are stored only as hashes (`crates/server/src/service/accounts.rs:287`, 307), so a
+leaked database does not yield usable sessions.
+
+### A3. Stolen device
+
+- **Locked, disk encrypted by the OS**: protected by the OS. The device identity is meant for the
+  OS keystore (`crates/crypto/src/keys.rs:425`); keystore design is DR-116.
+- **Unlocked or with the disk readable**: the attacker holds the device's keys and the synced
+  files. Nothing can protect data already on the device. What we must guarantee: once the user
+  revokes the device from another one, it learns nothing **new**. That needs a key rotation on
+  revocation (new account key epoch, new collection key epochs) so future data is under keys the
+  revoked device never had. The protocol has the operation (`PUT /v1/keys`,
+  `crates/proto/src/api.rs:173`) and old epochs stay readable through the chain of envelopes
+  (`crates/proto/src/envelope.rs:23`), but no client performs the rotation on revoke yet.
+  Ticket DR-124 (revoke protocol; per-folder keys DR-121).
+- **Memory**: secret types wipe on drop and never print (`crates/crypto/src/secret.rs:1`,
+  `crates/crypto/src/keys.rs:55`). Nothing yet keeps secrets out of swap or core dumps (no
+  `mlock`, no `PR_SET_DUMPABLE`, no `RLIMIT_CORE`; a search of the workspace finds none). Ticket
+  DR-118.
+
+### A4. Coerced user
+
+A user forced to unlock a device or hand over the recovery phrase loses that data: no design
+change protects against that, and oxidrive does not claim deniability. What we do: the recovery
+key has full 256-bit strength (`crates/crypto/src/recovery.rs:1`), so the server can't brute
+force it offline; it is never derived from a password.
+
+### A5. Quantum attacker, harvest now, decrypt later
+
+Everything stored is safe against a future quantum computer as long as one of its classical or
+post-quantum parts holds:
+
+- symmetric encryption is 256-bit XChaCha20-Poly1305 (Grover leaves ~128-bit security);
+- keys wrapped to a public key use HPKE with the X-Wing hybrid KEM, X25519 + ML-KEM-768
+  (`crates/crypto/src/kem.rs:1`), so recorded envelopes stay closed unless both break.
+
+**Gap: authenticity is classical.** Every signature is Ed25519 (`crates/crypto/src/sign.rs:62`).
+A quantum attacker can't read old data with that, but once one exists it could forge device
+certificates, device lists and commits, and so make clients accept data or devices of its
+choice. A hybrid Ed25519 + ML-DSA-65 signature is a format change. Ticket DR-120 (proposal for
+Alex).
+
+### A6. Malicious dependency, CI or build
+
+`cargo deny` checks advisories, licences and sources in CI; versions are locked; CI tool pins
+are exact (DR-110). Cryptographic primitives come only from RustCrypto, dalek and the hpke crate,
+and only `oxisoft-drive-crypto` touches them (`crates/crypto/src/lib.rs:4`). The section
+"Supply chain" below covers the rest of the exposure.
+
+## Why there is no web app
+
+oxidrive has native, signed apps only. A browser client is ruled out by design, not left for
+later:
+
+- **The server delivers the code on every visit.** A web app's JavaScript comes from the server
+  each time it loads. A malicious or seized server (A1) can serve one chosen user a modified
+  build, once, that sends keys or plaintext away before anything is encrypted. Nobody else sees
+  that build and nothing on the user's side can verify it. End-to-end encryption whose code
+  comes from the party it protects against is not end-to-end. A native app is installed once,
+  signed by us, updated through stores or package managers that pin our signing key, and the
+  same binary goes to everyone.
+- **No hardware key storage in browsers.** Native apps keep the device identity in the OS
+  keystore (Secure Enclave, Android Keystore/StrongBox, TPM, Keychain; DR-116). A browser offers
+  extractable keys in IndexedDB or non-extractable WebCrypto keys whose algorithms don't include
+  ours (XChaCha20, X-Wing, Ed25519 domain framing), so the device key would sit in storage any
+  script on the origin can reach.
+- **The browser is a larger, shared attack surface**: extensions with page access, XSS on the
+  origin, and caching layers between user and server all see what the page sees.
+
+Possible later, only as an option: a view and download only web client, off by default per
+account, that can never sign a device in, never see the recovery phrase and never approve a
+pairing. Anyone who turns it on accepts the first point above for the files they open there.
+
+## What the server stores
+
+Every table in `crates/server-sqlite/migrations/` (PostgreSQL has the same columns) and what it
+tells a server operator:
+
+- **accounts** (`0001_schema.sql:4`, `0002_api.sql:4`, `0003_admin.sql:4`): account ID, public
+  signing and KEM keys, status, quota and used bytes, creation time, an admin label, deletion time.
+  The label is free text the admin types (an e-mail address, for instance): the only place a
+  real-world identity can enter, and only if the operator puts it there.
+- **device_lists, device_certificates** (`0001_schema.sql:13`, `:19`): the signed device set
+  with its version, and one certificate per device. These tell the server how many devices an
+  account has, when one was added or revoked, and each device's public keys and creation time. The device name is
+  encrypted inside the certificate (`sealed_name`, `crates/proto/src/device.rs:44`).
+- **collections** (`0001_schema.sql:26`, `0002_api.sql:5`): ID, owner, encrypted config (opaque),
+  retention days, creation and deletion times.
+- **commits** (`0001_schema.sql:34`): sequence number, hash, signed header, author device and
+  receive time. The header (`crates/proto/src/commit.rs:25`) is signed, not encrypted: it shows
+  which device committed when (`time_ms`), the key epoch and how many records the commit holds.
+- **records** (`0001_schema.sql:44`): per changed node the node ID, record hash, encrypted body and
+  when it was superseded. The node ID and the chunk list are visible on purpose so the server can
+  count references (`crates/proto/src/node.rs:28`, `:32`). Consequences: the server knows how many
+  nodes exist, which node changed in which commit (an edit history per node, without names), how
+  many chunks a node has and so its padded size, and when two nodes share chunks (duplicate or
+  overlapping content inside one collection). It can't tell a file from a folder or a deleted
+  node by name, and the tree structure (`parent`) is inside the encrypted payload
+  (`crates/proto/src/node.rs:58`). Folders and deleted nodes both have an empty chunk list
+  (`crates/proto/src/node.rs:125`), so they look alike.
+- **record_chunks, chunks** (`0001_schema.sql:61`, `:72`): chunk IDs per record and each chunk's
+  padded size and storage time. Chunk IDs are keyed BLAKE3 hashes under the collection's ID key
+  (`crates/chunking/src/object.rs:62`) and chunk boundaries come from a keyed gear table
+  (`crates/chunking/src/lib.rs:3`), so the server can't test whether a user holds a known file
+  (no confirmation-of-file attack) and can't match chunks across collections or accounts.
+- **leases, lease_chunks** (`0001_schema.sql:80`, `:86`): short-lived upload reservations.
+- **invites** (`0002_api.sql:10`): hashes of invite codes only, expiry, use time, admin label.
+- **challenges, sessions** (`0002_api.sql:16`, `:22`): sign-in nonces (public, single use) and
+  session token hashes only (`crates/server/src/service/accounts.rs:287`).
+- **envelopes** (`0002_api.sql:32`): wrapped keys, sealed with HPKE/X-Wing or the account key; the
+  server sees kind, epoch, recipient device and collection, so it knows when keys were rotated.
+- **pairings** (`0002_api.sql:42`): the pairing request and approval in transit, authenticated by
+  the out-of-band secret the server never sees; deleted on expiry
+  (`crates/server-sqlite/src/lib.rs:1616`).
+- **attestations** (`0002_api.sql:49`): signed head attestations per device and collection, which
+  show how far each device has synced.
+- **heartbeats** (`0003_admin.sql:13`): server process liveness only.
+
+The server keeps no request log: the only per-request use of the client address is rate
+limiting (`crates/server/src/api/wire.rs:196`), and the server writes no access log lines
+(`tracing` calls in `crates/server/src` are about startup, TLS reloads and maintenance). A
+reverse proxy in front of it (nginx) logs whatever it is configured to log; operators should
+turn access logs off or shorten them. Superseded records stay on the server, encrypted, until
+the collection's retention period prunes them (`0001_schema.sql:50`): a seized server holds
+history for that long, as ciphertext.
+
+Accepted: everything above is either needed to sync, encrypted, or a public key. The visible
+node IDs and chunk lists are the biggest leak beyond sizes and timing; hiding them would mean
+the server can't garbage collect, which needs a different storage design. Revisit if a
+private-information-retrieval or client-driven garbage collection design becomes worth it.
+
+## Client data on disk
+
+- **Synced files** are plaintext in the user's folder, as the user expects. Temporary files of
+  downloads sit inside the folder's engine directory (`crates/client/src/fs.rs:20`) and are
+  removed at the next start (`crates/client/src/fs.rs:160`).
+- **The index** (`crates/client/src/index.rs:1`) is a SQLite file holding the decrypted metadata
+  of the folder (names, sizes, chunk lists) and no keys. Two gaps: it is created with the
+  process umask (`crates/client/src/index.rs:50`), often world-readable, while the synced folder
+  may be private; and SQLite keeps deleted rows in free pages and the WAL, so the names of files
+  the user deleted can survive on disk until the pages are reused. A stolen device would show
+  names of files that are no longer there. Ticket DR-138 (create 0600, `secure_delete`, WAL
+  checkpoint on delete-heavy transactions).
+- **Keys** are not stored on disk yet: the device keystore (OS keystore, generated 256-bit key,
+  BIP-39 words) is DR-116, and must be reviewed against this document before it merges.
+
+## Error messages
+
+- The sign-in challenge answers unknown devices too, so it does not reveal which devices exist
+  (`crates/server/src/service/accounts.rs:215`). A timing difference remains (a known device's
+  challenge is written to the database, line 228): it can confirm a device ID the attacker
+  already knows, which is a public key. Accepted.
+- Everything wrong with a sign-in answer is the same `Unauthorized`
+  (`crates/server/src/service/accounts.rs:252`, `:266`); a disabled account is reported only
+  after a valid signature.
+- Store and blob failures reach the client as a bare "internal error"; only client errors carry
+  their message (`crates/server/src/api/wire.rs:80`, test `only_internal_errors_hide_their_message`).
+- Client-error messages ("KEM key of another account", "envelopes of another epoch") describe the
+  caller's own request and are returned only to a signed-in device of that account.
+
+## Supply chain
+
+- `cargo deny` refuses unknown registries and git sources and yanked crates (`deny.toml:22`,
+  `:81`); `Cargo.lock` pins 411 packages.
+- Our crates have no build scripts, but dependencies bring 59 build scripts and 22 proc macros,
+  each running with the build user's rights on developer machines and CI. A malicious release of
+  any of them could steal CI secrets or alter the binary. Mitigations: the lockfile, `cargo deny`
+  advisories, CI jobs with `permissions: {}` by default and `contents: read` where needed
+  (`.github/workflows/ci.yml:8`), third-party actions pinned by commit hash
+  (`.github/workflows/ci.yml:43`). Missing: reviewing new dependency versions (cargo-vet) and
+  signed, reproducible releases with an SBOM. Ticket DR-119.
+- There is no release workflow yet; release signing is part of DR-119 and must land before the
+  first public build.
+
+## Cryptography review
+
+Checked and fine:
+
+- **Nonces**: 192-bit random XChaCha20 nonces from the caller's CSPRNG for every seal
+  (`crates/crypto/src/aead.rs:64`); no counters, no reuse risk across devices. HPKE nonces are
+  derived per encapsulation.
+- **Key separation**: one Rust type per key, so a meta key can't encrypt a chunk
+  (`crates/crypto/src/keys.rs:13`); sub-keys come from BLAKE3 `derive_key` with frozen, distinct
+  contexts (`crates/crypto/src/context.rs:1`).
+- **Signature domain separation**: `context ‖ 0x00 ‖ message`, contexts contain no NUL
+  (`crates/crypto/src/sign.rs:51`, test in `context.rs`). Verification is `verify_strict`
+  (`crates/crypto/src/sign.rs:131`): no malleable signatures, no weak keys.
+- **Signed bytes, not re-encoded values**: verification runs over the kept bytes and decodes only
+  afterwards (`crates/proto/src/signed.rs:1`).
+- **Constant time**: `Digest` equality is constant time (`crates/crypto/src/hash.rs:16`), which
+  covers the pairing MAC check (`crates/crypto/src/pairing.rs:51`). The sign-in nonce comparison
+  (`crates/server/src/service/accounts.rs:251`) is not constant time, which is fine: the nonce is
+  public and single use.
+- **Recovery**: 256 random bits as 24 BIP-39 words, no password KDF needed.
+
+Accepted risks:
+
+- **Compression before encryption** (`crates/chunking/src/object.rs:102`): the padded size can show
+  how well a chunk compresses. Padmé limits this to a few bits per chunk, and compression is used
+  only when it makes the padded object smaller. An attacker who can also inject content into the
+  same file could learn more (CRIME-style); this matters only for files that mix secret and
+  attacker-chosen content. Revisit if a real case shows up.
+- **Stack copies of key bytes**: a few conversions copy 32-byte arrays through the stack
+  (`crates/crypto/src/keys.rs:123`), which `zeroize` can't reach. Low value to an attacker who
+  can read process memory anyway.
+
+## Gaps (tickets)
+
+New from this review:
+
+- DR-136: client freshness and fork detection with head attestations.
+- DR-137: client verifies the signed device list and refuses version rollback.
+- DR-138: index file private (0600) and deleted names wiped from disk (`secure_delete`).
+
+Already filed, confirmed by this review:
+
+- DR-118: keep secrets out of swap and core dumps.
+- DR-119: supply chain (cargo-vet, pinned actions, signed releases, SBOM).
+- DR-120: hybrid post-quantum signatures, Ed25519 + ML-DSA-65 (format change, proposal).
+- DR-121: per-folder and per-file keys (so revocation can rotate only what a device could read).
+- DR-124: remote wipe + revoke protocol, including key rotation on revoke.
