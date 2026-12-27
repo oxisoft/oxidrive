@@ -196,15 +196,16 @@ tells a server operator:
   when it was superseded. The node ID and the chunk list are visible on purpose so the server can
   count references (`crates/proto/src/node.rs:28`, `:32`). Consequences: the server knows how many
   nodes exist, which node changed in which commit (an edit history per node, without names), how
-  many chunks a node has and so its padded size, and when two nodes share chunks (duplicate or
-  overlapping content inside one collection). It can't tell a file from a folder or a deleted
+  many chunks a node has and so its padded size, and when two versions of ONE file share chunks
+  (an edit that kept most of the content). Since chunk format 2 (DR-121) chunk IDs are per file,
+  so two different nodes with the same content no longer share chunks. It can't tell a file from a folder or a deleted
   node by name, and the tree structure (`parent`) is inside the encrypted payload
   (`crates/proto/src/node.rs:58`). Folders and deleted nodes both have an empty chunk list
   (`crates/proto/src/node.rs:125`), so they look alike.
 - **record_chunks, chunks** (`0001_schema.sql:61`, `:72`): chunk IDs per record and each chunk's
-  padded size and storage time. Chunk IDs are keyed BLAKE3 hashes under the collection's ID key
-  (`crates/chunking/src/object.rs:62`) and chunk boundaries come from a keyed gear table
-  (`crates/chunking/src/lib.rs:3`), so the server can't test whether a user holds a known file
+  padded size and storage time. Chunk IDs are keyed BLAKE3 hashes under the FILE's own ID key
+  and chunk boundaries come from a gear table keyed by the file's chunking key
+  (`crates/chunking/src/object.rs`, `ChunkKeys::new`; DR-121), so the server can't test whether a user holds a known file
   (no confirmation-of-file attack) and can't match chunks across collections or accounts.
 - **leases, lease_chunks** (`0001_schema.sql:80`, `:86`): short-lived upload reservations.
 - **invites** (`0002_api.sql:10`): hashes of invite codes only, expiry, use time, admin label.

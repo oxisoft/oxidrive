@@ -1161,8 +1161,9 @@ async fn collections_commits_and_chunks<M: MetaStore + 'static>(mut f: Fixture<M
     );
 
     // Chunks: which are missing, then uploads under the lease.
+    let file = oxisoft_drive_crypto::keys::FileKey::generate(&mut f.rng);
     let sealed = seal_chunk(
-        &ChunkKeys::new(&key),
+        &ChunkKeys::new(&file, key.epoch()),
         &mut f.rng,
         collection.as_bytes(),
         b"hello",

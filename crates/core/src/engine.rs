@@ -14,6 +14,7 @@ use oxisoft_drive_chunking::{
 };
 use oxisoft_drive_crypto::CryptoRng;
 use oxisoft_drive_crypto::hash::KeyedHasher;
+use oxisoft_drive_crypto::keys::FileKey;
 use oxisoft_drive_crypto::sign::{SigningKey, VerifyingKey};
 use oxisoft_drive_proto::api::{AppendResult, Head};
 use oxisoft_drive_proto::{
@@ -730,7 +731,12 @@ where
         };
 
         let key = self.config.keys.get(meta.epoch)?;
-        let chunk_keys = ChunkKeys::new(key);
+        let file_key = remote
+            .key
+            .as_ref()
+            .map(RecordKey::to_file_key)
+            .ok_or(EngineError::MissingNodeKey { node })?;
+        let chunk_keys = ChunkKeys::new(&file_key, meta.epoch);
         let mut hasher = KeyedHasher::new(&key.id());
         let temp = self.fs.create_temp().await?;
         for chunk in &meta.chunks {
@@ -848,21 +854,30 @@ where
             let Some(name) = path.name().cloned() else {
                 continue;
             };
-            let (kind, base_kind) = match self.fs.stat(&path).await? {
-                Some(FsEntry::Folder { file_id }) => {
-                    (NodeKind::Folder, BaseKind::Folder { file_id })
+            let (kind, base_kind, (key, key_gen)) = match self.fs.stat(&path).await? {
+                Some(FsEntry::Folder { file_id }) => (
+                    NodeKind::Folder,
+                    BaseKind::Folder { file_id },
+                    self.node_key(node, true),
+                ),
+                Some(FsEntry::File(stat)) => {
+                    // The file's key comes first: its chunks are sealed under it (DR-121).
+                    let (key, key_gen) = self.node_key(node, false);
+                    let Some((info, stat)) =
+                        self.upload_content(&path, stat, &key.to_file_key()).await?
+                    else {
+                        continue;
+                    };
+                    let content = info.content_hash;
+                    (
+                        NodeKind::File(info),
+                        BaseKind::File { stat, content },
+                        (key, key_gen),
+                    )
                 }
-                Some(FsEntry::File(stat)) => match self.upload_content(&path, stat).await? {
-                    Some((info, stat)) => {
-                        let content = info.content_hash;
-                        (NodeKind::File(info), BaseKind::File { stat, content })
-                    }
-                    None => continue,
-                },
                 None => continue,
             };
             let version = self.next_version();
-            let (key, key_gen) = self.node_key(node, &kind);
             run.locations.insert(node, path.clone());
             pending.push(Pending {
                 node,
@@ -902,22 +917,23 @@ where
 
     /// The key a record of `node` carries (DR-121): the committed node's own key while it
     /// stays the same kind (edits, moves and renames keep it), else a fresh one.
-    fn node_key(&mut self, node: NodeId, kind: &NodeKind) -> (RecordKey, u32) {
+    fn node_key(&mut self, node: NodeId, folder: bool) -> (RecordKey, u32) {
         if let Some(entry) = self.remote_entry(node)
             && let Some(key) = &entry.key
         {
-            let same_kind = matches!(
-                (&entry.node.kind, kind),
-                (RemoteKind::Folder, NodeKind::Folder)
-                    | (RemoteKind::File { .. }, NodeKind::File(_))
-            );
+            let same_kind = match entry.node.kind {
+                RemoteKind::Folder => folder,
+                RemoteKind::File { .. } => !folder,
+                RemoteKind::Deleted => false,
+            };
             if same_kind {
                 return (key.clone(), entry.key_gen);
             }
         }
-        let key = match kind {
-            NodeKind::Folder => RecordKey::new_folder(&mut self.rng),
-            NodeKind::File(_) | NodeKind::Deleted => RecordKey::new_file(&mut self.rng),
+        let key = if folder {
+            RecordKey::new_folder(&mut self.rng)
+        } else {
+            RecordKey::new_file(&mut self.rng)
         };
         (key, 0)
     }
@@ -950,10 +966,11 @@ where
         &mut self,
         path: &RelPath,
         stat: Stat,
+        file_key: &FileKey,
     ) -> Result<Option<(FileInfo, Stat)>, EngineError> {
         let key = self.config.keys.current();
-        let chunker = Chunker::new(&key.chunking(), self.config.chunk_params);
-        let chunk_keys = ChunkKeys::new(key);
+        let chunker = Chunker::new(&file_key.chunking(), self.config.chunk_params);
+        let chunk_keys = ChunkKeys::new(file_key, key.epoch());
         let mut hasher = KeyedHasher::new(&key.id());
         let mut chunks = Vec::new();
         let mut batch: Vec<(ChunkId, Vec<u8>)> = Vec::new();

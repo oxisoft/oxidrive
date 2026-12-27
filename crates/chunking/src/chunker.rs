@@ -1,7 +1,7 @@
 //! Keyed content-defined chunking.
 //!
 //! The cut-point search is the `fastcdc` crate's `FastCDC` 2020 (`v2020::cut_gear`, normalisation
-//! level 1), called with a gear table derived from the collection's chunking key instead of
+//! level 1), called with a gear table derived from the file's chunking key instead of
 //! the public one. Boundaries therefore follow the content (an insertion moves only nearby
 //! boundaries) but can't be predicted without the key (chunking design §3).
 
@@ -180,7 +180,7 @@ impl<'a> Iterator for Chunks<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxisoft_drive_crypto::keys::CollectionKey;
+    use oxisoft_drive_crypto::keys::FileKey;
     use proptest::prelude::*;
     use rand_chacha::ChaCha20Rng;
     use rand_core::{Rng, SeedableRng};
@@ -203,7 +203,7 @@ mod tests {
     }
 
     fn keyed(seed: u8, params: ChunkParams) -> Chunker {
-        let key = CollectionKey::generate(&mut ChaCha20Rng::from_seed([seed; 32]), 0);
+        let key = FileKey::generate(&mut ChaCha20Rng::from_seed([seed; 32]));
         Chunker::new(&key.chunking(), params)
     }
 

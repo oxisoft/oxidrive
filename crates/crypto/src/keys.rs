@@ -198,38 +198,13 @@ impl CollectionKey {
         ))
     }
 
-    /// The key for this collection's chunk contents.
-    #[must_use]
-    pub fn data(&self) -> DataKey {
-        DataKey(hash::derive_key(
-            context::COLLECTION_DATA,
-            self.secret.expose(),
-        ))
-    }
-
-    /// The key for this collection's chunk and photo IDs.
+    /// The key for this collection's whole-file content hashes: comparable across the tree,
+    /// so the reconciler can match a local file with any remote one. The hashes only live
+    /// inside sealed records and the local index; chunk IDs use each file's own key (DR-121).
     #[must_use]
     pub fn id(&self) -> IdKey {
         IdKey(hash::derive_key(
             context::COLLECTION_ID,
-            self.secret.expose(),
-        ))
-    }
-
-    /// The key for this collection's chunk boundaries.
-    #[must_use]
-    pub fn chunking(&self) -> ChunkingKey {
-        ChunkingKey(hash::derive_key(
-            context::COLLECTION_CHUNKING,
-            self.secret.expose(),
-        ))
-    }
-
-    /// The key for this collection's thumbnails.
-    #[must_use]
-    pub fn thumb(&self) -> ThumbKey {
-        ThumbKey(hash::derive_key(
-            context::COLLECTION_THUMB,
             self.secret.expose(),
         ))
     }
@@ -613,7 +588,6 @@ mod tests {
             *root.0.expose(),
             *collection.secret.expose(),
             *sealed::SymmetricKey::secret(&collection.meta()).expose(),
-            *sealed::SymmetricKey::secret(&collection.data()).expose(),
             *sealed::SymmetricKey::secret(&collection.id()).expose(),
             *folder.0.expose(),
             *folder.hint().0.expose(),
@@ -671,10 +645,7 @@ mod tests {
         let collection = CollectionKey::generate(&mut rng(1), 0);
         let secrets = [
             *sealed::SymmetricKey::secret(&collection.meta()).expose(),
-            *sealed::SymmetricKey::secret(&collection.data()).expose(),
             *sealed::SymmetricKey::secret(&collection.id()).expose(),
-            *sealed::SymmetricKey::secret(&collection.chunking()).expose(),
-            *sealed::SymmetricKey::secret(&collection.thumb()).expose(),
             *collection.secret.expose(),
         ];
         for (i, a) in secrets.iter().enumerate() {
@@ -710,10 +681,11 @@ mod tests {
         let collection = CollectionKey::generate(&mut rng, 7);
         assert_eq!(format!("{collection:?}"), "CollectionKey(epoch 7, ..)");
         assert_eq!(format!("{:?}", collection.meta()), "MetaKey(..)");
-        assert_eq!(format!("{:?}", collection.data()), "DataKey(..)");
         assert_eq!(format!("{:?}", collection.id()), "IdKey(..)");
-        assert_eq!(format!("{:?}", collection.chunking()), "ChunkingKey(..)");
-        assert_eq!(format!("{:?}", collection.thumb()), "ThumbKey(..)");
+        let file = FileKey::generate(&mut rng);
+        assert_eq!(format!("{:?}", file.data()), "DataKey(..)");
+        assert_eq!(format!("{:?}", file.chunking()), "ChunkingKey(..)");
+        assert_eq!(format!("{:?}", file.thumb()), "ThumbKey(..)");
         let account = AccountKey::generate(&mut rng, 3);
         assert_eq!(format!("{account:?}"), "AccountKey(epoch 3, ..)");
         let identity = DeviceIdentity::generate(&mut rng);

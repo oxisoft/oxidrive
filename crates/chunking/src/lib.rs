@@ -1,7 +1,7 @@
 //! oxidrive chunking: keyed content-defined chunking, padding and encrypted chunk objects.
 //!
 //! - [`Chunker`] splits data into chunks at content-defined boundaries (`FastCDC` 2020), with a
-//!   gear table derived from the collection's chunking key, so boundaries can't be predicted
+//!   gear table derived from the file's own chunking key (DR-121), so boundaries can't be predicted
 //!   without the key.
 //! - [`padme`] rounds lengths up so exact sizes don't leak.
 //! - [`seal_chunk`] and [`open_chunk`] turn a chunk into an encrypted, padded, optionally

@@ -81,6 +81,20 @@ no re-upload" promise: content is never touched, keys never regenerated.
 - Server reference counting is unchanged: the visible `chunks` list per record still lets the
   server count references and collect garbage.
 
+## Whole-file content hashes (implemented 2026-12-27, s6)
+
+The record's `content_hash` (keyed BLAKE3 over the whole file) stays under the COLLECTION's
+`IdKey`, not the file's. Why: the reconciler compares a local file with remote ones before it
+knows which node (and so which `FileKey`) it belongs to: a new local file matching a remote file
+at the same path is bound without a transfer, and scan hashes every changed file once. A per-file
+hash key would need one hash per candidate node.
+
+Why this does not widen a share: the hash only exists inside sealed record payloads and the local
+index, never on the server in the clear. A recipient sees hashes only in records it can open, so
+holding the collection `IdKey` (needed later only for WRITE shares) lets it compare files it
+already reads, nothing outside its branch. Read-only shares never get it. The collection-wide
+`DataKey`, `ChunkingKey` and `ThumbKey` are gone from the code; chunks use the file keys only.
+
 ## Thumbnails
 
 Per file: `ThumbKey = derive(FileKey, "oxidrive thumb key v1")`. A shared photo's thumbnail is

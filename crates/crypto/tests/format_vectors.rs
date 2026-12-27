@@ -19,7 +19,7 @@ use oxisoft_drive_crypto::{CryptoError, aead};
 use std::fmt::Write as _;
 
 use rand_chacha::ChaCha20Rng;
-use rand_core::SeedableRng;
+use rand_core::{Rng, SeedableRng};
 
 fn rng(seed: u8) -> ChaCha20Rng {
     ChaCha20Rng::from_seed([seed; 32])
@@ -44,15 +44,14 @@ fn outputs() -> Result<Vec<(&'static str, String)>, CryptoError> {
     let recovery = RecoveryKey::generate(&mut rng);
 
     let sealed_meta = aead::seal(&collection.meta(), &mut rng, b"aad", b"node record")?;
-    let sealed_data = aead::seal(&collection.data(), &mut rng, b"aad", b"chunk")?;
-    let sealed_thumb = aead::seal(&collection.thumb(), &mut rng, b"aad", b"thumb")?;
+    // DR-121 retired the collection-wide data and thumbnail keys (now per file, see
+    // `node_key_outputs`). Their two nonces are still drawn so every later fingerprint stays
+    // exactly as frozen on 2026-12-27.
+    rng.fill_bytes(&mut [0; 24]);
+    rng.fill_bytes(&mut [0; 24]);
     let chunk_id = hash::keyed_hash(&collection.id(), b"chunk");
     let mut streaming = KeyedHasher::new(&collection.id());
     streaming.update(b"whole ").update(b"file");
-    let gear: Vec<u8> = hash::gear_table(&collection.chunking())
-        .iter()
-        .flat_map(|entry| entry.to_le_bytes())
-        .collect();
     let wrapped_collection = account.wrap(&mut rng, b"ck", &collection)?;
     let wrapped_to_device = kem::wrap_to(
         &mut rng,
@@ -71,11 +70,8 @@ fn outputs() -> Result<Vec<(&'static str, String)>, CryptoError> {
 
     Ok(vec![
         ("sealed meta", fingerprint(&sealed_meta)),
-        ("sealed data", fingerprint(&sealed_data)),
-        ("sealed thumb", fingerprint(&sealed_thumb)),
         ("chunk id", fingerprint(chunk_id.as_bytes())),
         ("streaming id", fingerprint(streaming.finalize().as_bytes())),
-        ("gear table", fingerprint(&gear)),
         ("wrapped collection key", fingerprint(&wrapped_collection)),
         ("wrapped to device", fingerprint(&wrapped_to_device)),
         ("wrapped for recovery", fingerprint(&wrapped_recovery)),
@@ -101,18 +97,10 @@ fn outputs() -> Result<Vec<(&'static str, String)>, CryptoError> {
     ])
 }
 
-const FROZEN: [(&str, &str); 16] = [
+const FROZEN: [(&str, &str); 13] = [
     (
         "sealed meta",
         "10cce71dfec84bad9fab870fd82a67f925abbbc101fd8937c83739f8a9a2915a",
-    ),
-    (
-        "sealed data",
-        "5907e0121ba08349ab87f3b6d7eec6f72301cfc72574ede0f55f7f3e1925c863",
-    ),
-    (
-        "sealed thumb",
-        "0523807bae3fccd34634573d9520bf54a2cee67ee1edf0c65df4ec6483747f10",
     ),
     (
         "chunk id",
@@ -121,10 +109,6 @@ const FROZEN: [(&str, &str); 16] = [
     (
         "streaming id",
         "6d9b82e921151d050a96efa404c68abc3bb32f080728b3b78fd7471cd44393b0",
-    ),
-    (
-        "gear table",
-        "9cde8f4b3ede52f4c552278a7f661fc19eb023c3d0e69509094449265e8b298e",
     ),
     (
         "wrapped collection key",

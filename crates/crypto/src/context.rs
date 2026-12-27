@@ -5,10 +5,7 @@
 //! tests fail if one is edited.
 
 pub(crate) const COLLECTION_META: &str = "oxidrive 2026-09-28 collection meta key";
-pub(crate) const COLLECTION_DATA: &str = "oxidrive 2026-09-28 collection data key";
 pub(crate) const COLLECTION_ID: &str = "oxidrive 2026-09-28 collection id key";
-pub(crate) const COLLECTION_CHUNKING: &str = "oxidrive 2026-09-28 collection chunking key";
-pub(crate) const COLLECTION_THUMB: &str = "oxidrive 2026-09-28 collection thumbnail key";
 pub(crate) const RECOVERY_WRAP: &str = "oxidrive 2026-09-28 recovery wrap key";
 pub(crate) const ACCOUNT_META: &str = "oxidrive 2026-09-28 account meta key";
 
@@ -48,7 +45,7 @@ mod tests {
 
     #[test]
     fn contexts_are_distinct_and_contain_no_nul() {
-        let all: [&[u8]; 26] = [
+        let all: [&[u8]; 23] = [
             COLLECTION_META.as_bytes(),
             COLLECTION_ROOT_NODE.as_bytes(),
             NODE_HINT.as_bytes(),
@@ -56,10 +53,7 @@ mod tests {
             FILE_ID.as_bytes(),
             FILE_CHUNKING.as_bytes(),
             FILE_THUMB.as_bytes(),
-            COLLECTION_DATA.as_bytes(),
             COLLECTION_ID.as_bytes(),
-            COLLECTION_CHUNKING.as_bytes(),
-            COLLECTION_THUMB.as_bytes(),
             RECOVERY_WRAP.as_bytes(),
             ACCOUNT_META.as_bytes(),
             GEAR_TABLE,

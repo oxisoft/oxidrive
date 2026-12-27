@@ -1,7 +1,8 @@
 //! Frozen format vectors (engineering standards §2, requirement N4).
 //!
 //! Chunk boundaries, IDs and uncompressed objects from a seeded RNG are fully deterministic;
-//! their BLAKE3 fingerprints are frozen here. A failure means the stored format or the
+//! their BLAKE3 fingerprints are frozen here (refrozen 2026-12-27 for chunk format 2, per-file
+//! keys, DR-121). A failure means the stored format or the
 //! chunking changed: that breaks existing data and deduplication, and needs a new format
 //! version, not an updated constant.
 //!
@@ -12,7 +13,7 @@
 use std::fmt::Write as _;
 
 use oxisoft_drive_chunking::{ChunkError, ChunkKeys, ChunkParams, Chunker, open_chunk, seal_chunk};
-use oxisoft_drive_crypto::keys::CollectionKey;
+use oxisoft_drive_crypto::keys::FileKey;
 use oxisoft_drive_crypto::{CryptoError, hash};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{Rng, SeedableRng};
@@ -35,17 +36,17 @@ fn text() -> String {
 
 fn outputs() -> Result<Vec<(&'static str, String)>, ChunkError> {
     let mut rng = ChaCha20Rng::from_seed([0x0c; 32]);
-    let collection = CollectionKey::generate(&mut rng, 1);
+    let file = FileKey::generate(&mut rng);
     let mut data = vec![0; 6 * 1024 * 1024];
     rng.fill_bytes(&mut data);
 
-    let chunker = Chunker::new(&collection.chunking(), ChunkParams::DEFAULT);
+    let chunker = Chunker::new(&file.chunking(), ChunkParams::DEFAULT);
     let lengths: Vec<u8> = chunker
         .chunks(&data)
         .flat_map(|chunk| u32::try_from(chunk.len()).unwrap_or(u32::MAX).to_le_bytes())
         .collect();
 
-    let keys = ChunkKeys::new(&collection);
+    let keys = ChunkKeys::new(&file, 1);
     let compressed = seal_chunk(&keys, &mut rng, &COLLECTION_ID, text().as_bytes())?;
     let raw = seal_chunk(&keys, &mut rng, &COLLECTION_ID, &data[..100_000])?;
     open_chunk(&keys, &COLLECTION_ID, &raw.id, &raw.object)?;
@@ -61,36 +62,36 @@ fn outputs() -> Result<Vec<(&'static str, String)>, ChunkError> {
 const FROZEN: [(&str, &str); 4] = [
     (
         "chunk lengths",
-        "51a623e9a89fb244cac72b4123500fd1652faa01b3e5a51c20e611de049e79d1",
+        "964d4b6abf2fbc8bdfd081ee119ec7484576b126ed22e991491e512f46773989",
     ),
     (
         "compressed id",
-        "bd946ff0fd602d3c49f2ef6424c24902cb9ad4830856fb6b752f2e4d54a4773b",
+        "d8bb0ab0789d33592d1aa77a8f39efb43ba7fc2ebed0d44e684b074d08a8f3d1",
     ),
     (
         "raw id",
-        "3cc5d9708039a59f86fba24f45274245d91a862e111250facce3e64fb86958c8",
+        "30baa4b34f058f8d87e677e0c6a62c9b5dadbf7dc5fa02ad0954b21d1ef94fb9",
     ),
     (
         "raw object",
-        "8aad2a24739db0103fb95f289afda6627bbbb2d32b1632ecaf6377759a47de52",
+        "d34d2d81ea01001065e151512f366e24f6e8d8250c6c1476b6c5540aaee2cfc1",
     ),
 ];
 
-/// A compressed chunk object as written on 2026-12-27 under suite 2 (collection key from seed
-/// `0x0c`).
+/// A compressed chunk object of format 2 (per-file keys, DR-121) as written on 2026-12-27
+/// under suite 2 (file key from seed `0x0c`, epoch 1).
 const STORED_COMPRESSED_OBJECT: [&str; 3] = [
+    "02020100000095eef9959d0a8789d984ea1c7786b0bf720af26fc7e528d6b30a",
+    "a80e86b37651d0e802a09ea7f5da114e6661ffc77928d3ec862fcd8e9b226d06",
+    "b7ec793d065d3a95c4b9ca3eb7045978dc550470841d5fe11a556625c539",
+];
+
+/// A format 1 object (collection-wide chunk keys, before DR-121), written on 2026-12-27: it
+/// must be refused by version, never opened.
+const FORMAT_1_OBJECT: [&str; 3] = [
     "01020100000095eef9959d0a8789d984ea1c7786b0bf720af26fc7e528d68cca",
     "ee8ac69f654e346b46e759600bb0dfddb18659e9ac23f9fc7180b497af9579cd",
     "a4786c50ddb31309c33d06d46c7474ad368f0e7410b0bcbf02c214d384ba",
-];
-
-/// The same object under the retired suite 1 (Ed25519-only signatures), written on 2026-09-28:
-/// it must be refused, never opened (DR-120).
-const RETIRED_SUITE_OBJECT: [&str; 3] = [
-    "010101000000b4ee695ee9fbf310e5478d94ce54a4a86d897eadeb08d5a60577",
-    "d3162d7cdb6ab07f04dbf0eaafdc439f641814cc403f1b71eefde4f737aa059c",
-    "1698ad70237ed6c94d4729bff3c12bc231e121b575847020dea14a8cff02",
 ];
 
 #[test]
@@ -106,7 +107,7 @@ fn formats_are_frozen() {
 fn a_stored_compressed_object_still_opens() {
     let object = from_hex(&STORED_COMPRESSED_OBJECT);
     let mut rng = ChaCha20Rng::from_seed([0x0c; 32]);
-    let keys = ChunkKeys::new(&CollectionKey::generate(&mut rng, 1));
+    let keys = ChunkKeys::new(&FileKey::generate(&mut rng), 1);
     let text = text();
     let id = keys.chunk_id(text.as_bytes());
     let opened = open_chunk(&keys, &COLLECTION_ID, &id, &object).unwrap();
@@ -114,16 +115,45 @@ fn a_stored_compressed_object_still_opens() {
     assert!(object.len() < 200, "stored compressed");
 }
 
+/// The retired suite 1 (Ed25519-only signatures) is refused from the header, before any key
+/// is tried (DR-120).
 #[test]
 fn an_object_of_the_retired_suite_is_refused() {
-    let object = from_hex(&RETIRED_SUITE_OBJECT);
+    let mut object = from_hex(&STORED_COMPRESSED_OBJECT);
+    object[1] = 1;
     let mut rng = ChaCha20Rng::from_seed([0x0c; 32]);
-    let keys = ChunkKeys::new(&CollectionKey::generate(&mut rng, 1));
+    let keys = ChunkKeys::new(&FileKey::generate(&mut rng), 1);
     let id = keys.chunk_id(text().as_bytes());
     assert!(matches!(
         open_chunk(&keys, &COLLECTION_ID, &id, &object),
         Err(ChunkError::Crypto(CryptoError::UnsupportedSuite(1)))
     ));
+}
+
+#[test]
+fn a_format_1_object_is_refused() {
+    let object = from_hex(&FORMAT_1_OBJECT);
+    let mut rng = ChaCha20Rng::from_seed([0x0c; 32]);
+    let keys = ChunkKeys::new(&FileKey::generate(&mut rng), 1);
+    let id = keys.chunk_id(text().as_bytes());
+    assert_eq!(
+        open_chunk(&keys, &COLLECTION_ID, &id, &object),
+        Err(ChunkError::UnsupportedVersion(1))
+    );
+}
+
+/// Prints a fresh compressed object; used once to write [`STORED_COMPRESSED_OBJECT`].
+#[test]
+#[ignore = "generator, run by hand"]
+fn print_stored_compressed_object() {
+    let mut rng = ChaCha20Rng::from_seed([0x0c; 32]);
+    let keys = ChunkKeys::new(&FileKey::generate(&mut rng), 1);
+    let sealed = seal_chunk(&keys, &mut rng, &COLLECTION_ID, text().as_bytes()).unwrap();
+    let hex = sealed.object.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    });
+    println!("STORED {hex}");
 }
 
 #[expect(

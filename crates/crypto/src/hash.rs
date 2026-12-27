@@ -128,7 +128,7 @@ pub(crate) fn derive_key(context: &'static str, material: &[u8]) -> Secret32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::CollectionKey;
+    use crate::keys::{CollectionKey, FileKey};
     use crate::test_util::{rng, to_hex};
     use proptest::prelude::*;
 
@@ -221,8 +221,8 @@ mod tests {
 
     #[test]
     fn gear_tables_are_keyed() {
-        let a = CollectionKey::generate(&mut rng(40), 0).chunking();
-        let b = CollectionKey::generate(&mut rng(41), 0).chunking();
+        let a = FileKey::generate(&mut rng(40)).chunking();
+        let b = FileKey::generate(&mut rng(41)).chunking();
         let table = gear_table(&a);
         assert_eq!(table, gear_table(&a));
         assert_ne!(table, gear_table(&b));
