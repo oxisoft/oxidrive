@@ -11,7 +11,7 @@
 
 use oxisoft_drive_crypto::hash::{self, KeyedHasher};
 use oxisoft_drive_crypto::kem::{self, WrapContext};
-use oxisoft_drive_crypto::keys::{AccountKey, CollectionKey, DeviceIdentity};
+use oxisoft_drive_crypto::keys::{AccountKey, CollectionKey, DeviceIdentity, FileKey, NodeKey};
 use oxisoft_drive_crypto::pairing::PairingSecret;
 use oxisoft_drive_crypto::recovery::RecoveryKey;
 use oxisoft_drive_crypto::sign::{ED25519_SIGNATURE_LEN, SignContext};
@@ -206,4 +206,84 @@ fn frozen_outputs_are_valid() {
             .verify(SignContext::Commit, b"commit", &signature)
             .is_ok()
     );
+}
+
+/// Node keys (DR-121, docs/node-keys.md): a three-level tree (root, folder, file) from a fixed
+/// seed. Kept apart from [`outputs`] so the older vectors' RNG stream stays unchanged.
+fn node_key_outputs() -> Result<Vec<(&'static str, String)>, CryptoError> {
+    let mut rng = rng(0x21);
+    let collection = CollectionKey::generate(&mut rng, 0);
+    let folder = NodeKey::generate(&mut rng);
+    let file = FileKey::generate(&mut rng);
+    let root = collection.root();
+    let sealed_under_root = aead::seal(&root, &mut rng, b"aad", b"folder record")?;
+    let sealed_under_folder = aead::seal(&folder, &mut rng, b"aad", b"file record")?;
+    let sealed_chunk = aead::seal(&file.data(), &mut rng, b"aad", b"chunk")?;
+    let sealed_thumb = aead::seal(&file.thumb(), &mut rng, b"aad", b"thumb")?;
+    let sealed_hint = aead::seal(&folder.hint(), &mut rng, b"aad", b"locator")?;
+    let chunk_id = hash::keyed_hash(&file.id(), b"chunk");
+    let gear: Vec<u8> = hash::gear_table(&file.chunking())
+        .iter()
+        .flat_map(|entry| entry.to_le_bytes())
+        .collect();
+    Ok(vec![
+        ("folder key bytes", fingerprint(&*folder.to_record_bytes())),
+        ("file key bytes", fingerprint(&*file.to_record_bytes())),
+        ("sealed under root key", fingerprint(&sealed_under_root)),
+        ("sealed under folder key", fingerprint(&sealed_under_folder)),
+        ("file sealed chunk", fingerprint(&sealed_chunk)),
+        ("file sealed thumb", fingerprint(&sealed_thumb)),
+        ("sealed under hint key", fingerprint(&sealed_hint)),
+        ("file chunk id", fingerprint(chunk_id.as_bytes())),
+        ("file gear table", fingerprint(&gear)),
+    ])
+}
+
+const FROZEN_NODE_KEYS: [(&str, &str); 9] = [
+    (
+        "folder key bytes",
+        "c2383123802a168312c5f37220bc8db778a2234f44e1c558729424f95678af2b",
+    ),
+    (
+        "file key bytes",
+        "12158241f7c4c855754deb836cd6c51b86867aececa114a0fb8740557b706534",
+    ),
+    (
+        "sealed under root key",
+        "fee15dff3c79d1f06256bffd63e8d92f6cd0dd2c95949b4342da627319e12711",
+    ),
+    (
+        "sealed under folder key",
+        "acd7b50a2406ff9b4972ae5e9ce877a9945fcd966ce34cc0c9516c7f9e31ca5d",
+    ),
+    (
+        "file sealed chunk",
+        "38f5cfd99e285c916886d945710b5d8196af3de37eaa5a294240f848a9983f9f",
+    ),
+    (
+        "file sealed thumb",
+        "64e0d6241810519af20a6a71cd1461a130a6e01dc5902e0e05d9782666e443f5",
+    ),
+    (
+        "sealed under hint key",
+        "144e9e6d0677cf4df69c5c33757bbc72bb835f0863561a4835cb346044c72a80",
+    ),
+    (
+        "file chunk id",
+        "f988f8605f68307c9ddb7e1c94533a0233fbc3d6c982110c1d6273438d26b014",
+    ),
+    (
+        "file gear table",
+        "f7e7ab50859be5d22395f3fa90bdfd37e841d33338a4ef5ee45dc0844de307e6",
+    ),
+];
+
+#[test]
+fn node_key_formats_are_frozen() {
+    let actual = node_key_outputs().unwrap();
+    let expected: Vec<(&str, String)> = FROZEN_NODE_KEYS
+        .iter()
+        .map(|(name, digest)| (*name, (*digest).to_owned()))
+        .collect();
+    assert_eq!(actual, expected);
 }

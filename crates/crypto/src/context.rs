@@ -12,6 +12,14 @@ pub(crate) const COLLECTION_THUMB: &str = "oxidrive 2026-09-28 collection thumbn
 pub(crate) const RECOVERY_WRAP: &str = "oxidrive 2026-09-28 recovery wrap key";
 pub(crate) const ACCOUNT_META: &str = "oxidrive 2026-09-28 account meta key";
 
+/// Node keys (DR-121, docs/node-keys.md).
+pub(crate) const COLLECTION_ROOT_NODE: &str = "oxidrive 2026-12-27 collection root node key";
+pub(crate) const NODE_HINT: &str = "oxidrive 2026-12-27 node hint key";
+pub(crate) const FILE_DATA: &str = "oxidrive 2026-12-27 file data key";
+pub(crate) const FILE_ID: &str = "oxidrive 2026-12-27 file id key";
+pub(crate) const FILE_CHUNKING: &str = "oxidrive 2026-12-27 file chunking key";
+pub(crate) const FILE_THUMB: &str = "oxidrive 2026-12-27 file thumbnail key";
+
 /// Input to the keyed XOF that expands a chunking key into the gear table.
 pub(crate) const GEAR_TABLE: &[u8] = b"oxidrive 2026-09-28 gear table";
 
@@ -40,8 +48,14 @@ mod tests {
 
     #[test]
     fn contexts_are_distinct_and_contain_no_nul() {
-        let all: [&[u8]; 20] = [
+        let all: [&[u8]; 26] = [
             COLLECTION_META.as_bytes(),
+            COLLECTION_ROOT_NODE.as_bytes(),
+            NODE_HINT.as_bytes(),
+            FILE_DATA.as_bytes(),
+            FILE_ID.as_bytes(),
+            FILE_CHUNKING.as_bytes(),
+            FILE_THUMB.as_bytes(),
             COLLECTION_DATA.as_bytes(),
             COLLECTION_ID.as_bytes(),
             COLLECTION_CHUNKING.as_bytes(),
