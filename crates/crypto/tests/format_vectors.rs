@@ -3,13 +3,18 @@
 //! Every output below comes from a seeded RNG, so it is fully deterministic. Its BLAKE3 hash is
 //! frozen here. If a test fails, a stored format or a derivation changed: that breaks existing
 //! data and needs a new suite, not an updated constant.
+//!
+//! The ML-DSA-65 half of a hybrid signature is hedged (FIPS 204, fresh randomness per
+//! signature), so only the deterministic Ed25519 half is fingerprinted; the whole signature
+//! must still verify (`frozen_outputs_are_valid`), and the ML-DSA-65 key derivation is pinned
+//! by the frozen verifying key and the IETF example key test in `sign.rs` (DR-120).
 
 use oxisoft_drive_crypto::hash::{self, KeyedHasher};
 use oxisoft_drive_crypto::kem::{self, WrapContext};
 use oxisoft_drive_crypto::keys::{AccountKey, CollectionKey, DeviceIdentity};
 use oxisoft_drive_crypto::pairing::PairingSecret;
 use oxisoft_drive_crypto::recovery::RecoveryKey;
-use oxisoft_drive_crypto::sign::SignContext;
+use oxisoft_drive_crypto::sign::{ED25519_SIGNATURE_LEN, SignContext};
 use oxisoft_drive_crypto::{CryptoError, aead};
 use std::fmt::Write as _;
 
@@ -83,7 +88,10 @@ fn outputs() -> Result<Vec<(&'static str, String)>, CryptoError> {
             "device kem public key",
             fingerprint(&device.kem_public_key().to_bytes()),
         ),
-        ("signature", fingerprint(&signature.to_bytes())),
+        (
+            "signature, ed25519 half",
+            fingerprint(&signature.to_bytes()[..ED25519_SIGNATURE_LEN]),
+        ),
         ("sealed account meta", fingerprint(&sealed_account_meta)),
         ("pairing mac", fingerprint(pairing_mac.as_bytes())),
         (
@@ -136,15 +144,15 @@ const FROZEN: [(&str, &str); 16] = [
     ),
     (
         "device verifying key",
-        "952226081c7c3864ca5dfb6187b8ab3a3f05fd346ae67becc05399847e97bc30",
+        "71ed789715aaf2fb8a6e70261ffd6eba6a8282a631a0c93cf40ff0205c752f8e",
     ),
     (
         "device kem public key",
         "6f72eed0e7543ae5ae16de71f3c10d02d7685f17d0a309e1ba916490f2870423",
     ),
     (
-        "signature",
-        "b0ef127dfc79175837a327dc042297b52b8294d7792eb18b8bd086ab14ba4574",
+        "signature, ed25519 half",
+        "19706f00165c742ace0da8716cbf4da9d16460cdd1bb5e81b41fd9da79858351",
     ),
     (
         "sealed account meta",
