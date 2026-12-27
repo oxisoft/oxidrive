@@ -137,7 +137,9 @@ impl Drop for Postgres {
         if let (Some(name), Some(podman)) = (&self.container, find_tool("podman")) {
             // --volumes: the postgres image declares an anonymous data volume; a forced rm
             // without it leaks ~1 GB per run (OP-2108).
-            let _ = Command::new(podman).args(["rm", "--force", "--volumes", name]).output();
+            let _ = Command::new(podman)
+                .args(["rm", "--force", "--volumes", name])
+                .output();
         }
     }
 }
