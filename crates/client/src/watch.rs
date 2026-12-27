@@ -99,22 +99,32 @@ impl FolderWatcher {
 
     /// Waits for the next non-empty batch of changes. `None` once the watch has ended.
     pub async fn next(&mut self) -> Option<Changes> {
+        collect(&mut self.events, &self.translator, self.debounce).await
+    }
+}
+
+/// The batching behind [`FolderWatcher::next`], on the raw event channel (unit-tested with
+/// paused time).
+async fn collect(
+    events: &mut UnboundedReceiver<notify::Result<Event>>,
+    translator: &Translator,
+    debounce: Duration,
+) -> Option<Changes> {
+    loop {
+        let first = events.recv().await?;
+        let mut batch = Batch::default();
+        translator.absorb(first, &mut batch);
+        let limit = Instant::now() + debounce * MAX_BATCH_FACTOR;
         loop {
-            let first = self.events.recv().await?;
-            let mut batch = Batch::default();
-            self.translator.absorb(first, &mut batch);
-            let limit = Instant::now() + self.debounce * MAX_BATCH_FACTOR;
-            loop {
-                let quiet = (Instant::now() + self.debounce).min(limit);
-                match tokio::time::timeout_at(quiet, self.events.recv()).await {
-                    Ok(Some(event)) => self.translator.absorb(event, &mut batch),
-                    Ok(None) | Err(_) => break,
-                }
+            let quiet = (Instant::now() + debounce).min(limit);
+            match tokio::time::timeout_at(quiet, events.recv()).await {
+                Ok(Some(event)) => translator.absorb(event, &mut batch),
+                Ok(None) | Err(_) => break,
             }
-            let changes = batch.finish();
-            if !changes.is_empty() {
-                return Some(changes);
-            }
+        }
+        let changes = batch.finish();
+        if !changes.is_empty() {
+            return Some(changes);
         }
     }
 }
@@ -506,5 +516,85 @@ mod tests {
             ..Changes::default()
         };
         assert!(!renamed.is_empty());
+    }
+
+    /// Sends a created-file event for each `(after, name)`, `after` counted from the previous
+    /// send, then keeps the channel open for `linger` before closing it.
+    fn feed(
+        steps: Vec<(u64, String)>,
+        linger: Duration,
+    ) -> UnboundedReceiver<notify::Result<Event>> {
+        let (sender, events) = unbounded_channel();
+        tokio::spawn(async move {
+            for (after, name) in steps {
+                tokio::time::sleep(Duration::from_millis(after)).await;
+                let event = event(EventKind::Create(CreateKind::File), &[name.as_str()]);
+                sender.send(Ok(event)).unwrap();
+            }
+            tokio::time::sleep(linger).await;
+        });
+        events
+    }
+
+    fn names(names: &[&str]) -> BTreeSet<RelPath> {
+        names.iter().map(|name| rel(name)).collect()
+    }
+
+    const DEBOUNCE: Duration = Duration::from_millis(100);
+
+    #[tokio::test(start_paused = true)]
+    async fn events_closer_than_the_debounce_share_a_batch() {
+        let steps = [(0, "a"), (90, "b"), (90, "c"), (1_000, "d")];
+        let steps = steps.map(|(after, name)| (after, name.to_owned())).to_vec();
+        let mut events = feed(steps, Duration::from_secs(1));
+        let translator = translator();
+        let start = Instant::now();
+
+        let first = collect(&mut events, &translator, DEBOUNCE).await.unwrap();
+        assert_eq!(first.paths, names(&["a", "b", "c"]));
+        // c came at 180 ms, then the folder was quiet for one debounce.
+        assert_eq!(start.elapsed(), Duration::from_millis(280));
+
+        let second = collect(&mut events, &translator, DEBOUNCE).await.unwrap();
+        assert_eq!(second.paths, names(&["d"]));
+        assert_eq!(start.elapsed(), Duration::from_millis(1_280));
+
+        assert_eq!(collect(&mut events, &translator, DEBOUNCE).await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_folder_still_gets_a_batch_at_the_cap() {
+        // An event every 60 ms never leaves the folder quiet for 100 ms.
+        let steps = (0..40).map(|i| (if i == 0 { 0 } else { 60 }, format!("f{i}")));
+        let mut events = feed(steps.collect(), Duration::ZERO);
+        let translator = translator();
+        let start = Instant::now();
+
+        let first = collect(&mut events, &translator, DEBOUNCE).await.unwrap();
+        // The batch closes at 10 x 100 ms: events at 0, 60, ..., 960 ms.
+        assert_eq!(start.elapsed(), DEBOUNCE * MAX_BATCH_FACTOR);
+        let expected: Vec<String> = (0..17).map(|i| format!("f{i}")).collect();
+        let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+        assert_eq!(first.paths, names(&expected));
+
+        // The next batch is capped the same way; the last one ends when the events stop.
+        let second = collect(&mut events, &translator, DEBOUNCE).await.unwrap();
+        assert_eq!(second.paths.len(), 17);
+        let last = collect(&mut events, &translator, DEBOUNCE).await.unwrap();
+        assert_eq!(last.paths.len(), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batches_with_nothing_to_report_are_skipped() {
+        let (sender, mut events) = unbounded_channel();
+        let quiet = event(EventKind::Access(AccessKind::Any), &["read.txt"]);
+        sender.send(Ok(quiet)).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let real = event(EventKind::Create(CreateKind::File), &["new.txt"]);
+            sender.send(Ok(real)).unwrap();
+        });
+        let changes = collect(&mut events, &translator(), DEBOUNCE).await.unwrap();
+        assert_eq!(changes.paths, names(&["new.txt"]));
     }
 }
