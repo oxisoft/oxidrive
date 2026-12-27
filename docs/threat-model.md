@@ -321,5 +321,6 @@ Already filed, confirmed by this review:
 - DR-118: keep secrets out of swap and core dumps.
 - DR-119: supply chain (cargo-vet, pinned actions, signed releases, SBOM).
 - DR-120: hybrid post-quantum signatures, Ed25519 + ML-DSA-65 (done, signature suite 2).
-- DR-121: per-folder and per-file keys (so revocation can rotate only what a device could read).
+- DR-121: per-folder and per-file keys (so revocation can rotate only what a device could read);
+  design in `docs/node-keys.md`.
 - DR-124: remote wipe + revoke protocol, including key rotation on revoke.
