@@ -15,7 +15,10 @@ categories = ["cryptography", "filesystem"]
 
 [workspace.dependencies]
 # ML-DSA-65 for hybrid signatures (DR-120): FIPS 140-3 validated, constant time (mldsa-native); already the TLS backend.
-aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+aws-lc-rs = { version = "1.20.0", default-features = false, features = [
+  "aws-lc-sys",
+  "prebuilt-nasm",
+] }
 axum = { version = "0.8.9", default-features = false, features = [
   "http1",
   "http2",

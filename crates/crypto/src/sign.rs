@@ -140,13 +140,13 @@ impl SigningKey {
             written, ML_DSA_65_SIGNATURE_LEN,
             "ML-DSA-65 signature length"
         );
-        Signature(bytes)
+        Signature(Box::new(bytes))
     }
 
     /// The public half.
     #[must_use]
     pub fn verifying_key(&self) -> VerifyingKey {
-        let mut ml_dsa = [0; ML_DSA_65_KEY_LEN];
+        let mut ml_dsa = Box::new([0; ML_DSA_65_KEY_LEN]);
         ml_dsa.copy_from_slice(self.ml_dsa.public_key().as_ref());
         VerifyingKey {
             ed25519: self.ed25519.verifying_key(),
@@ -179,10 +179,13 @@ impl fmt::Debug for SigningKey {
 }
 
 /// A hybrid public key: Ed25519 and ML-DSA-65.
-#[derive(Clone, Copy, PartialEq, Eq)]
+///
+/// The ML-DSA half is boxed so keys stay small on the stack and inside async state machines
+/// (an inline 1952-byte array made the engine's futures trip `clippy::large_futures`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct VerifyingKey {
     ed25519: ed25519_dalek::VerifyingKey,
-    ml_dsa: [u8; ML_DSA_65_KEY_LEN],
+    ml_dsa: Box<[u8; ML_DSA_65_KEY_LEN]>,
 }
 
 impl VerifyingKey {
@@ -201,7 +204,7 @@ impl VerifyingKey {
         ParsedPublicKey::new(&ML_DSA_65, ml_dsa).map_err(|_| CryptoError::InvalidKey)?;
         Ok(Self {
             ed25519,
-            ml_dsa: ml_dsa.try_into().map_err(|_| CryptoError::InvalidKey)?,
+            ml_dsa: Box::new(ml_dsa.try_into().map_err(|_| CryptoError::InvalidKey)?),
         })
     }
 
@@ -210,7 +213,7 @@ impl VerifyingKey {
     pub fn to_bytes(&self) -> [u8; VERIFYING_KEY_LEN] {
         let mut bytes = [0; VERIFYING_KEY_LEN];
         bytes[..ED25519_KEY_LEN].copy_from_slice(self.ed25519.as_bytes());
-        bytes[ED25519_KEY_LEN..].copy_from_slice(&self.ml_dsa);
+        bytes[ED25519_KEY_LEN..].copy_from_slice(&self.ml_dsa[..]);
         bytes
     }
 
@@ -231,7 +234,7 @@ impl VerifyingKey {
         let ed25519 = ed25519_dalek::Signature::from_slice(ed25519)
             .and_then(|signature| self.ed25519.verify_strict(&framed, &signature))
             .map_err(|_: DalekError| ());
-        let ml_dsa = UnparsedPublicKey::new(&ML_DSA_65, &self.ml_dsa)
+        let ml_dsa = UnparsedPublicKey::new(&ML_DSA_65, &self.ml_dsa[..])
             .verify(&framed, ml_dsa)
             .map_err(|_| ());
         match (ed25519, ml_dsa) {
@@ -256,20 +259,28 @@ impl fmt::Debug for VerifyingKey {
 }
 
 /// A hybrid signature: Ed25519 signature ‖ ML-DSA-65 signature.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Signature([u8; SIGNATURE_LEN]);
+///
+/// Boxed for the same reason as [`VerifyingKey`]: 3373 bytes inline bloat every future holding one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Signature(Box<[u8; SIGNATURE_LEN]>);
 
 impl Signature {
     /// Wraps stored bytes. Validity is only known after [`VerifyingKey::verify`].
     #[must_use]
-    pub const fn from_bytes(bytes: [u8; SIGNATURE_LEN]) -> Self {
-        Self(bytes)
+    pub fn from_bytes(bytes: [u8; SIGNATURE_LEN]) -> Self {
+        Self(Box::new(bytes))
     }
 
     /// The stored form.
     #[must_use]
-    pub const fn to_bytes(&self) -> [u8; SIGNATURE_LEN] {
-        self.0
+    pub fn as_bytes(&self) -> &[u8; SIGNATURE_LEN] {
+        &self.0
+    }
+
+    /// The stored form, copied.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; SIGNATURE_LEN] {
+        *self.0
     }
 }
 
@@ -378,7 +389,7 @@ mod tests {
         let bytes = signature.to_bytes();
         let ed25519 =
             ed25519_dalek::Signature::from_slice(&bytes[..ED25519_SIGNATURE_LEN]).unwrap();
-        let ml_dsa = UnparsedPublicKey::new(&ML_DSA_65, &public.ml_dsa);
+        let ml_dsa = UnparsedPublicKey::new(&ML_DSA_65, &public.ml_dsa[..]);
         assert!(public.ed25519.verify_strict(&framed, &ed25519).is_ok());
         assert!(
             ml_dsa

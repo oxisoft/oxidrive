@@ -541,7 +541,7 @@ where
             collection,
             previous,
             std::slice::from_ref(commit),
-            |device| (*device == certificate.device).then_some(certificate.verifying_key),
+            |device| (*device == certificate.device).then(|| certificate.verifying_key.clone()),
         )
         .map_err(invalid)?;
         let header = headers.first().ok_or_else(|| invalid("no header"))?;

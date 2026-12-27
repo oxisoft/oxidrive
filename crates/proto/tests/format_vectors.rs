@@ -246,7 +246,7 @@ fn a_stored_commit_still_verifies() {
     let collection = commit.header.decode_unverified().unwrap().collection;
     let headers =
         oxisoft_drive_proto::verify_chain(collection, None, std::slice::from_ref(&commit), |id| {
-            (*id == DeviceId::from_key(&key)).then_some(key)
+            (*id == DeviceId::from_key(&key)).then(|| key.clone())
         })
         .unwrap();
     assert_eq!(headers.len(), 1);
