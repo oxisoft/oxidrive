@@ -273,4 +273,87 @@ mod tests {
             Err(EngineError::MissingKey { epoch: 2 })
         ));
     }
+
+    fn entry(kind: RemoteKind, file: Option<FileMeta>, key: Option<RecordKey>) -> RemoteEntry {
+        RemoteEntry {
+            node: RemoteNode {
+                parent: None,
+                name: oxisoft_drive_proto::Name::new("n").unwrap(),
+                kind,
+                version: oxisoft_drive_proto::Version {
+                    device: DeviceId::from_bytes([1; 16]),
+                    counter: 1,
+                },
+            },
+            file,
+            key,
+            key_gen: 0,
+        }
+    }
+
+    // DR-121: only a folder (or a deleted folder) seals children. A record naming a file, or
+    // a folder without a key, as its parent gets no key at all, never the file's key read as
+    // a folder key.
+    #[test]
+    fn only_folders_give_a_parent_key() {
+        let collection = key(1);
+        let mut rng = ChaCha20Rng::from_seed([9; 32]);
+        let folder_key = RecordKey::new_folder(&mut rng);
+        let file_key = RecordKey::new_file(&mut rng);
+        let id = |n: u8| NodeId::from_bytes([n; 16]);
+        let file_meta = FileMeta {
+            chunks: Vec::new(),
+            mtime_ms: 0,
+            executable: false,
+            epoch: 1,
+        };
+        let mut state = RemoteState::default();
+        state.apply(
+            id(1),
+            entry(RemoteKind::Folder, None, Some(folder_key.clone())),
+        );
+        state.apply(
+            id(2),
+            entry(
+                RemoteKind::File {
+                    content: oxisoft_drive_proto::ContentHash(oxisoft_drive_crypto::hash::hash(
+                        b"f",
+                    )),
+                    size: 0,
+                },
+                Some(file_meta.clone()),
+                Some(file_key.clone()),
+            ),
+        );
+        state.apply(id(3), entry(RemoteKind::Folder, None, None));
+        state.apply(
+            id(4),
+            entry(RemoteKind::Deleted, Some(file_meta), Some(file_key)),
+        );
+        state.apply(
+            id(5),
+            entry(RemoteKind::Folder, None, Some(folder_key.clone())),
+        );
+        state.apply(id(5), entry(RemoteKind::Deleted, None, None));
+
+        let root = state.parent_key(None, &collection).unwrap();
+        assert_eq!(root.to_record_bytes(), collection.root().to_record_bytes());
+        let folder = state.parent_key(Some(id(1)), &collection).unwrap();
+        assert_eq!(
+            folder.to_record_bytes(),
+            folder_key.to_folder_key().to_record_bytes()
+        );
+        // A deleted folder keeps its key, so records still sealed under it open.
+        let deleted = state.parent_key(Some(id(5)), &collection).unwrap();
+        assert_eq!(deleted.to_record_bytes(), folder.to_record_bytes());
+        for n in [2, 3, 4, 6] {
+            assert!(
+                matches!(
+                    state.parent_key(Some(id(n)), &collection),
+                    Err(EngineError::MissingNodeKey { node }) if node == id(n)
+                ),
+                "node {n}"
+            );
+        }
+    }
 }
