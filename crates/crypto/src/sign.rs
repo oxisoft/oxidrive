@@ -63,6 +63,12 @@ pub enum SignContext {
     HeadAttestation,
     /// The account publishing its KEM public key.
     AccountKemKey,
+    /// A device allowing its inbox key to write to the account's photo inbox (DR-123).
+    InboxGrant,
+    /// An inbox key answering the server's authentication challenge (inbox-scoped session).
+    InboxAuth,
+    /// An inbox key signing one uploaded inbox item.
+    InboxItem,
 }
 
 impl SignContext {
@@ -74,6 +80,9 @@ impl SignContext {
             Self::Commit => context::SIGN_COMMIT,
             Self::HeadAttestation => context::SIGN_HEAD_ATTESTATION,
             Self::AccountKemKey => context::SIGN_ACCOUNT_KEM_KEY,
+            Self::InboxGrant => context::SIGN_INBOX_GRANT,
+            Self::InboxAuth => context::SIGN_INBOX_AUTH,
+            Self::InboxItem => context::SIGN_INBOX_ITEM,
         }
     }
 
@@ -470,22 +479,31 @@ mod tests {
     fn contexts_separate_signatures() {
         let key = SigningKey::generate(&mut rng(50));
         let public = key.verifying_key();
-        let signature = key.sign(SignContext::Commit, b"message");
-        assert_eq!(
-            public.verify(SignContext::Commit, b"message", &signature),
-            Ok(())
-        );
-        for other in [
+        let all = [
             SignContext::AuthChallenge,
             SignContext::DeviceCertificate,
             SignContext::DeviceList,
+            SignContext::Commit,
             SignContext::HeadAttestation,
             SignContext::AccountKemKey,
-        ] {
-            assert_eq!(
-                public.verify(other, b"message", &signature),
-                Err(CryptoError::InvalidSignature)
-            );
+            SignContext::InboxGrant,
+            SignContext::InboxAuth,
+            SignContext::InboxItem,
+        ];
+        for signed in all {
+            let signature = key.sign(signed, b"message");
+            for checked in all {
+                let expected = if checked == signed {
+                    Ok(())
+                } else {
+                    Err(CryptoError::InvalidSignature)
+                };
+                assert_eq!(
+                    public.verify(checked, b"message", &signature),
+                    expected,
+                    "{signed:?} checked as {checked:?}"
+                );
+            }
         }
     }
 

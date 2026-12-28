@@ -27,6 +27,11 @@ pub(crate) const SIGN_COMMIT: &str = "oxidrive 2026-09-28 sign commit";
 pub(crate) const SIGN_HEAD_ATTESTATION: &str = "oxidrive 2026-09-28 sign head attestation";
 pub(crate) const SIGN_ACCOUNT_KEM_KEY: &str = "oxidrive 2026-09-28 sign account kem key";
 
+/// Photo inbox (DR-123, docs/photo-inbox.md).
+pub(crate) const SIGN_INBOX_GRANT: &str = "oxidrive 2026-12-28 sign inbox grant";
+pub(crate) const SIGN_INBOX_AUTH: &str = "oxidrive 2026-12-28 sign inbox auth challenge";
+pub(crate) const SIGN_INBOX_ITEM: &str = "oxidrive 2026-12-28 sign inbox item";
+
 /// Label in front of every hybrid (Ed25519 + ML-DSA-65) signed message (DR-120).
 pub(crate) const SIGN_HYBRID: &str = "oxidrive 2026-12-27 hybrid signature ed25519 ml-dsa-65";
 /// Derive each half's private key from the one signing seed (DR-120).
@@ -37,6 +42,8 @@ pub(crate) const WRAP_ACCOUNT_KEY_TO_DEVICE: &[u8] =
     b"oxidrive 2026-09-28 wrap account key to device";
 pub(crate) const WRAP_COLLECTION_KEY_TO_ACCOUNT: &[u8] =
     b"oxidrive 2026-09-28 wrap collection key to account";
+/// HPKE `info` for an inbox item's payload, sealed to the account KEM key (DR-123).
+pub(crate) const SEAL_INBOX_ITEM: &[u8] = b"oxidrive 2026-12-28 seal inbox item to account";
 
 #[cfg(test)]
 mod tests {
@@ -45,7 +52,7 @@ mod tests {
 
     #[test]
     fn contexts_are_distinct_and_contain_no_nul() {
-        let all: [&[u8]; 23] = [
+        let all: [&[u8]; 27] = [
             COLLECTION_META.as_bytes(),
             COLLECTION_ROOT_NODE.as_bytes(),
             NODE_HINT.as_bytes(),
@@ -63,11 +70,15 @@ mod tests {
             SIGN_COMMIT.as_bytes(),
             SIGN_HEAD_ATTESTATION.as_bytes(),
             SIGN_ACCOUNT_KEM_KEY.as_bytes(),
+            SIGN_INBOX_GRANT.as_bytes(),
+            SIGN_INBOX_AUTH.as_bytes(),
+            SIGN_INBOX_ITEM.as_bytes(),
             SIGN_HYBRID.as_bytes(),
             SIGN_SEED_ED25519.as_bytes(),
             SIGN_SEED_ML_DSA_65.as_bytes(),
             WRAP_ACCOUNT_KEY_TO_DEVICE,
             WRAP_COLLECTION_KEY_TO_ACCOUNT,
+            SEAL_INBOX_ITEM,
             b"oxidrive 2026-09-28 ",
         ];
         let unique: HashSet<&[u8]> = all.iter().copied().collect();

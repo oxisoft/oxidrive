@@ -79,7 +79,7 @@ InboxItem (signed by the inbox key, SignContext::InboxItem)
   kem_epoch (epoch of the account KEM key sealed to), chunk_epoch (collection key epoch the
   chunks were sealed under), chunks [ChunkId], sealed (bytes), created_ms
 
-sealed = HPKE/X-Wing seal to the account KEM key, WrapContext::InboxItem,
+sealed = HPKE/X-Wing seal to the account KEM key, SealContext::InboxItem (kem::seal_to),
          aad = "oxidrive inbox item v1" ‖ account ‖ collection ‖ device ‖ item ‖ kem_epoch ‖ chunk_epoch
 plaintext = padded CBOR InboxPayload { file_key (32), name, size, mtime_ms, content_hash,
             kind (photo | video | live photo part), taken_ms?, thumb chunk IDs, extra metadata }
@@ -159,7 +159,8 @@ break).
 
 ## Format and tests
 
-- New sign contexts `InboxGrant`, `InboxAuth`, `InboxItem`; new wrap context `InboxItem`;
+- New sign contexts `InboxGrant`, `InboxAuth`, `InboxItem`; new `kem::SealContext::InboxItem`
+  (a message context, kept apart from the key `WrapContext`s; done in session 2);
   `INBOX_FORMAT = 1`; frozen vectors: grant, item with two chunks and a thumbnail, sealed payload,
   derived node ID.
 - Negative tests: item from another account/collection/device, grant of an untrusted or revoked
