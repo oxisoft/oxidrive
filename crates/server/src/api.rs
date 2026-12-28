@@ -180,6 +180,22 @@ impl<D: Deps> Api<D> {
                 "/v1/collections/{collection}/heads",
                 get(handlers::attestations::<D>).post(handlers::attest::<D>),
             )
+            .route("/v1/inbox/grant", put(handlers::put_inbox_grant::<D>))
+            .route("/v1/inbox/session", post(handlers::inbox_session::<D>))
+            .route("/v1/inbox/items", post(handlers::create_inbox_item::<D>))
+            .route(
+                "/v1/inbox/items/{item}/chunks/{chunk}",
+                put(handlers::put_inbox_chunk::<D>).layer(DefaultBodyLimit::max(object_body)),
+            )
+            .route("/v1/inbox/quota", get(handlers::inbox_quota::<D>))
+            .route(
+                "/v1/collections/{collection}/inbox",
+                get(handlers::inbox_items::<D>),
+            )
+            .route(
+                "/v1/collections/{collection}/inbox/{item}",
+                axum::routing::delete(handlers::delete_inbox_item::<D>),
+            )
             .route("/v1/events", get(handlers::events::<D>))
             .layer(DefaultBodyLimit::max(SMALL_BODY))
             .layer(TimeoutLayer::with_status_code(

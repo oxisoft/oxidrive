@@ -200,5 +200,23 @@ break).
    collection drops expired open items. Routes take the item in the path:
    `PUT /v1/inbox/items/{item}/chunks/{chunk}` (session 6, with `GET/DELETE
    /v1/collections/{c}/inbox[/{item}]` and the `inbox` event).
+   HTTP part done in session 6 (`crates/server/src/api/handlers.rs`, wire types in
+   `oxisoft_drive_proto::api`). As built, the inbox sign-in is its own route instead of a
+   `scope` field, so the full sign-in path stays untouched:
+   - `PUT /v1/inbox/grant` (full session, body `Signed<InboxGrant>`, 204);
+   - `POST /v1/inbox/session` (open, `SessionRequest` signed with the inbox key under
+     `InboxAuth` over a `POST /v1/auth/challenge` nonce; returns an inbox `Session`);
+   - inbox session only: `POST /v1/inbox/items` (body `Signed<InboxItem>`, 201, 409 for an ID in
+     use), `PUT /v1/inbox/items/{item}/chunks/{chunk}` (raw chunk object; 400 for a chunk the
+     item doesn't declare, 404 once the item is complete or expired; returns
+     `InboxChunkStored { complete }`), `GET /v1/inbox/quota` (`InboxQuota { bytes_left }`);
+   - full session only: `GET /v1/collections/{c}/inbox?after_ms=&after_item=&limit=`
+     (`InboxItems`, each `InboxListing { created_ms, item, grant }`, oldest first) and
+     `DELETE /v1/collections/{c}/inbox/{item}` (204, 404 if gone);
+   - `Event::Inbox { collection }` (CBOR tag 5) to the account's WebSockets when an item
+     completes.
+   An inbox token gets 401 on every full route and a full token 401 on every inbox write route
+   (`InboxAuthed` vs `Authed` extractors); API test `photo_inbox` covers it on SQLite and
+   PostgreSQL.
 5. client + core: uploader (locked side) and claimer, deterministic node IDs.
 6. sim, threat-model update, mutants, PR green on 3 OSes, merge.
