@@ -5,14 +5,17 @@
 //! device downloads the photo; a replay of the deleted item imports nothing.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
-use oxisoft_drive_chunking::{ChunkKeys, seal_chunk};
-use oxisoft_drive_core::{FsRules, InboxAuthority, RelPath};
-use oxisoft_drive_crypto::keys::{AccountKemKey, FileKey};
-use oxisoft_drive_crypto::sign::{SignContext, SigningKey};
+use oxisoft_drive_chunking::ChunkParams;
+use oxisoft_drive_core::{
+    FsRules, InboxAuthority, InboxUploadApi, InboxUploader, Photo, RelPath, ServerError,
+};
+use oxisoft_drive_crypto::keys::AccountKemKey;
+use oxisoft_drive_crypto::sign::SigningKey;
 use oxisoft_drive_proto::{
-    ChunkId, ChunkRef, DeviceId, INBOX_FORMAT, InboxGrant, InboxItem, InboxKind, InboxPayload,
-    InboxTarget, Name, Signed, auth_message,
+    ChunkId, DeviceId, INBOX_FORMAT, InboxGrant, InboxItem, InboxItemId, InboxKind, InboxTarget,
+    Name, Signed,
 };
 use oxisoft_drive_server::Caller;
 use oxisoft_drive_server_sqlite::SqliteStore;
@@ -31,7 +34,55 @@ fn now_ms() -> u64 {
         })
 }
 
-/// Uploads `content` as photo `name` the way a locked phone does: inbox session only.
+/// The phone's inbox key (signing keys don't clone; the uploader takes its own copy).
+fn phone_inbox_key() -> SigningKey {
+    SigningKey::generate(&mut ChaCha20Rng::from_seed([0x1b; 32]))
+}
+
+/// What the phone sent, kept so the test can replay it.
+#[derive(Default)]
+struct Sent {
+    items: Vec<Signed<InboxItem>>,
+    chunks: Vec<(ChunkId, Vec<u8>)>,
+}
+
+/// The phone's inbox session, recording what goes through it.
+struct Recording<'a, A> {
+    inner: &'a A,
+    sent: Mutex<Sent>,
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "test fake: a poisoned lock is a failed test"
+)]
+impl<A: InboxUploadApi> InboxUploadApi for Recording<'_, A> {
+    async fn create_inbox_item(&self, item: &Signed<InboxItem>) -> Result<(), ServerError> {
+        self.sent.lock().unwrap().items.push(item.clone());
+        self.inner.create_inbox_item(item).await
+    }
+
+    async fn put_inbox_chunk(
+        &self,
+        item: InboxItemId,
+        chunk: ChunkId,
+        object: Vec<u8>,
+    ) -> Result<bool, ServerError> {
+        self.sent
+            .lock()
+            .unwrap()
+            .chunks
+            .push((chunk, object.clone()));
+        self.inner.put_inbox_chunk(item, chunk, object).await
+    }
+
+    async fn inbox_quota(&self) -> Result<u64, ServerError> {
+        self.inner.inbox_quota().await
+    }
+}
+
+/// Uploads `content` as photo `name` the way a locked phone does: core's [`InboxUploader`]
+/// over an inbox session only. Returns the signed item and the sealed chunks it sent.
 #[expect(clippy::unwrap_used, reason = "test helper: fixed valid inputs")]
 fn phone_upload(
     server: &ServiceServer<SqliteStore>,
@@ -41,42 +92,15 @@ fn phone_upload(
     name: &str,
     content: &[u8],
 ) -> (Signed<InboxItem>, Vec<(ChunkId, Vec<u8>)>) {
-    let service = server.service();
     let phone = DeviceId::from_key(
         &World::<oxisoft_drive_testkit::MemServer>::signing_key(PHONE).verifying_key(),
     );
-    let origin = "https://drive.example.com";
-    let challenge = server.run(service.challenge(phone)).unwrap();
-    let answer = inbox_key.sign(
-        SignContext::InboxAuth,
-        &auth_message(origin, &challenge.nonce, phone),
-    );
-    let session = server
-        .run(service.inbox_sign_in(phone, &challenge.nonce, &answer, origin))
-        .unwrap();
-    let caller = server
-        .run(service.authenticate_inbox(&session.token))
-        .unwrap();
-
-    let file_key = FileKey::generate(rng);
-    let chunk_keys = ChunkKeys::new(&file_key, 0);
-    let mut payload = InboxPayload::new(
-        &file_key,
-        Name::new(name).unwrap(),
-        InboxKind::Photo,
-        content.len() as u64,
-        1_790_000_000_000,
-    );
-    let mut chunks = Vec::new();
-    for part in content.chunks(100) {
-        let sealed = seal_chunk(&chunk_keys, rng, COLLECTION.as_bytes(), part).unwrap();
-        let id = ChunkId(sealed.id);
-        payload.chunks.push(ChunkRef {
-            id,
-            len: u32::try_from(part.len()).unwrap(),
-        });
-        chunks.push((id, sealed.object));
-    }
+    let inbox = server.inbox_session(phone, inbox_key).unwrap();
+    assert!(block_on(inbox.inbox_quota()).unwrap() > 0);
+    let recording = Recording {
+        inner: &inbox,
+        sent: Mutex::default(),
+    };
     let target = InboxTarget {
         account: ACCOUNT,
         collection: COLLECTION,
@@ -84,23 +108,27 @@ fn phone_upload(
         kem_epoch: 0,
         chunk_epoch: 0,
     };
-    let item = InboxItem::seal(&target, &kem.public_key(), &payload, rng, now_ms()).unwrap();
-    let signed = Signed::sign(inbox_key, &item);
-    let id = server
-        .run(service.create_inbox_item(caller, &signed))
-        .unwrap();
-    let last = chunks.len() - 1;
-    for (number, (chunk, object)) in chunks.iter().enumerate() {
-        let complete = server
-            .run(service.put_inbox_chunk(caller, id, *chunk, object))
-            .unwrap();
-        assert_eq!(
-            complete,
-            number == last,
-            "complete only after the last chunk"
-        );
-    }
-    (signed, chunks)
+    let uploader = InboxUploader::new(
+        target,
+        kem.public_key(),
+        phone_inbox_key(),
+        ChunkParams::new(64, 256, 1024).unwrap(),
+    );
+    let name = Name::new(name).unwrap();
+    let photo = Photo {
+        name: &name,
+        kind: InboxKind::Photo,
+        mtime_ms: 1_790_000_000_000,
+        taken_ms: None,
+        content,
+    };
+    let result = block_on(uploader.upload(&recording, rng, photo, now_ms())).unwrap();
+    let sent = recording.sent.into_inner().unwrap();
+    assert_eq!(sent.items.len(), 1);
+    assert_eq!(result.chunks_sent, sent.chunks.len());
+    let item = sent.items.into_iter().next().unwrap();
+    assert_eq!(item.decode_unverified().unwrap().item, result.item);
+    (item, sent.chunks)
 }
 
 #[expect(clippy::unwrap_used, reason = "test: fixed valid inputs")]
@@ -123,7 +151,7 @@ fn a_locked_phones_photo_reaches_every_device_through_the_real_service() {
     // The phone, unlocked once, hands in its inbox grant with a full session.
     let phone_key = World::<oxisoft_drive_testkit::MemServer>::signing_key(PHONE);
     let phone = DeviceId::from_key(&phone_key.verifying_key());
-    let inbox_key = SigningKey::generate(&mut rng);
+    let inbox_key = phone_inbox_key();
     let grant = InboxGrant {
         format: INBOX_FORMAT,
         account: ACCOUNT,
@@ -143,8 +171,11 @@ fn a_locked_phones_photo_reaches_every_device_through_the_real_service() {
         .unwrap();
 
     // Locked: two photos, one name.
-    let photo: Vec<u8> = (0..=255).cycle().take(450).collect();
+    let photo: Vec<u8> = (0..4000_u32)
+        .map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes()[2])
+        .collect();
     let first = phone_upload(server, &mut rng, &inbox_key, &kem, "IMG_7.jpg", &photo);
+    assert!(first.1.len() > 1, "the photo is sent in several chunks");
     phone_upload(
         server,
         &mut rng,
@@ -201,22 +232,7 @@ fn a_locked_phones_photo_reaches_every_device_through_the_real_service() {
     // The first item comes back complete after its delete (a replaying server, or the phone
     // re-sending it): the next pass recognises it by its node, imports nothing and deletes it.
     let service = server.service();
-    let challenge = server.run(service.challenge(phone)).unwrap();
-    let answer = inbox_key.sign(
-        SignContext::InboxAuth,
-        &auth_message("https://drive.example.com", &challenge.nonce, phone),
-    );
-    let session = server
-        .run(service.inbox_sign_in(
-            phone,
-            &challenge.nonce,
-            &answer,
-            "https://drive.example.com",
-        ))
-        .unwrap();
-    let caller = server
-        .run(service.authenticate_inbox(&session.token))
-        .unwrap();
+    let caller = server.inbox_session(phone, &inbox_key).unwrap().caller();
     let (first, first_chunks) = first;
     let replayed = server
         .run(service.create_inbox_item(caller, &first))

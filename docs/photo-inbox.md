@@ -272,7 +272,14 @@ break).
    exists, and the claim doesn't reference them). Tests: payload opens only with the account
    key and the chunks reassemble the content, a repeated chunk is sent once, two uploads of
    the same photo share no chunk ID, a refused create sends nothing.
-   Still open: client and testkit `InboxUploadApi` adapters (the end-to-end test then uses
-   the uploader), large videos past the server's batch limit, re-chunking of epoch-moved
-   items, the unlock check of uploaded item IDs.
+   Session 12: the adapters. Client `InboxHttp` (`crates/client/src/http/server.rs`):
+   `InboxUploadApi` over an inbox `Session`; `InboxHttp::new` returns `None` for a full
+   session, so the locked side can't be wired to the identity key by mistake. Testkit
+   `ServiceServer::inbox_session(device, inbox key) -> ServiceInbox` signs in with the inbox
+   scope on the real service. The end-to-end test (`engine_inbox_service.rs`) now uploads
+   through `InboxUploader` (multi-chunk photo, recorded for the replay step); client test
+   `the_uploader_sends_a_photo_over_an_inbox_session` runs the uploader over HTTPS and fetches
+   every declared chunk with the full session.
+   Still open: large videos past the server's batch limit, re-chunking of epoch-moved items,
+   the unlock check of uploaded item IDs.
 6. sim, threat-model update, mutants, PR green on 3 OSes, merge.

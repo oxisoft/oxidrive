@@ -714,3 +714,88 @@ fn inbox_calls_reach_the_server() {
         stop(server).await;
     });
 }
+
+/// The locked side over HTTP (DR-123): [`InboxHttp`] refuses a full session, and core's
+/// uploader sends a photo through an inbox session; the full session lists it and fetches
+/// every declared chunk.
+#[test]
+fn the_uploader_sends_a_photo_over_an_inbox_session() {
+    use oxisoft_drive_chunking::ChunkParams;
+    use oxisoft_drive_client::http::InboxHttp;
+    use oxisoft_drive_core::{InboxUploadApi, InboxUploader, Photo};
+    use oxisoft_drive_crypto::keys::AccountKemKey;
+    use oxisoft_drive_crypto::sign::SigningKey;
+    use oxisoft_drive_proto::{INBOX_FORMAT, InboxGrant, InboxKind, InboxTarget, Name};
+    let prepared = prepare(1, None, "");
+    runtime().block_on(async {
+        let server = start(&prepared).await;
+        let full = session(&prepared, 0);
+        assert!(
+            InboxHttp::new(Arc::clone(&full)).is_none(),
+            "full session refused"
+        );
+        let api = full.api().clone();
+        let token = full.token().await.unwrap();
+        let key_seed = [0x2c; 32];
+        let inbox_key = SigningKey::generate(&mut ChaCha20Rng::from_seed(key_seed));
+        let grant = Signed::sign(
+            &device_key(0),
+            &InboxGrant {
+                format: INBOX_FORMAT,
+                account: ACCOUNT,
+                device: full.device(),
+                inbox_key: inbox_key.verifying_key(),
+                collection: COLLECTION,
+                issued_ms: 1,
+            },
+        );
+        api.put_inbox_grant(&token, &grant).await.unwrap();
+
+        let inbox = InboxHttp::new(Session::inbox(api.clone(), full.device(), inbox_key)).unwrap();
+        assert!(inbox.inbox_quota().await.unwrap() > 0);
+        let mut rng = ChaCha20Rng::seed_from_u64(12);
+        let kem = AccountKemKey::generate(&mut rng);
+        let uploader = InboxUploader::new(
+            InboxTarget {
+                account: ACCOUNT,
+                collection: COLLECTION,
+                device: full.device(),
+                kem_epoch: 0,
+                chunk_epoch: 0,
+            },
+            kem.public_key(),
+            SigningKey::generate(&mut ChaCha20Rng::from_seed(key_seed)),
+            ChunkParams::new(64, 256, 1024).unwrap(),
+        );
+        let content: Vec<u8> = (0..3000_u32)
+            .map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes()[1])
+            .collect();
+        let name = Name::new("IMG_0003.JPG").unwrap();
+        let sent = uploader
+            .upload(
+                &inbox,
+                &mut rng,
+                Photo {
+                    name: &name,
+                    kind: InboxKind::Photo,
+                    mtime_ms: 1,
+                    taken_ms: None,
+                    content: &content,
+                },
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(sent.chunks_sent > 1, "{sent:?}");
+
+        let listed = api.inbox_items(&token, COLLECTION, None, 10).await.unwrap();
+        assert_eq!(listed.items.len(), 1, "complete, so listed");
+        let item = listed.items[0].item.decode_unverified().unwrap();
+        assert_eq!(item.item, sent.item);
+        assert_eq!(item.chunks.len(), sent.chunks_sent);
+        for chunk in &item.chunks {
+            assert!(api.get_chunk(&token, COLLECTION, *chunk).await.is_ok());
+        }
+        stop(server).await;
+    });
+}

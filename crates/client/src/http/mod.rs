@@ -25,7 +25,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
 
 pub use events::{Events, Notice};
-pub use server::HttpServer;
+pub use server::{HttpServer, InboxHttp};
 pub use session::{Scope, Session};
 pub use tls::{Trust, client_config, key_pin};
 

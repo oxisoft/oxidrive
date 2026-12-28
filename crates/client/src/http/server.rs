@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
-use oxisoft_drive_core::{InboxClaimApi, ServerApi, ServerError};
+use oxisoft_drive_core::{InboxClaimApi, InboxUploadApi, ServerApi, ServerError};
 use oxisoft_drive_proto::api::{AppendResult, Commits, ErrorCode, Head, InboxItems, Missing};
-use oxisoft_drive_proto::{ChunkId, CollectionId, Commit, InboxItemId, LeaseId, Seq};
+use oxisoft_drive_proto::{
+    ChunkId, CollectionId, Commit, InboxItem, InboxItemId, LeaseId, Seq, Signed,
+};
 
-use super::{ApiError, Session};
+use super::{ApiError, Scope, Session};
 
 /// The engine's server, reached over HTTPS with a device's session.
 #[derive(Debug, Clone)]
@@ -190,6 +192,73 @@ impl InboxClaimApi for HttpServer {
                         .delete_inbox_item(&token, collection, item)
                         .await
                 }
+            })
+            .await
+            .map_err(server_error)
+    }
+}
+
+/// The locked device's side of the photo inbox (docs/photo-inbox.md): core's
+/// [`InboxUploadApi`] over an inbox-scoped [`Session`] ([`Session::inbox`]). It reaches the
+/// inbox write routes only, so a locked device holding it can add photos and read nothing.
+#[derive(Debug, Clone)]
+pub struct InboxHttp {
+    session: Arc<Session>,
+}
+
+impl InboxHttp {
+    /// The inbox behind `session`, or `None` if `session` is not inbox-scoped: a full
+    /// session would sign the locked device in with its identity key, which it must not hold.
+    #[must_use]
+    pub fn new(session: Arc<Session>) -> Option<Self> {
+        (session.scope() == Scope::Inbox).then_some(Self { session })
+    }
+
+    /// The session.
+    #[must_use]
+    pub const fn session(&self) -> &Arc<Session> {
+        &self.session
+    }
+}
+
+impl InboxUploadApi for InboxHttp {
+    async fn create_inbox_item(&self, item: &Signed<InboxItem>) -> Result<(), ServerError> {
+        self.session
+            .with_token(|token| {
+                let session = Arc::clone(&self.session);
+                let item = item.clone();
+                async move { session.api().create_inbox_item(&token, &item).await }
+            })
+            .await
+            .map_err(server_error)
+    }
+
+    async fn put_inbox_chunk(
+        &self,
+        item: InboxItemId,
+        chunk: ChunkId,
+        object: Vec<u8>,
+    ) -> Result<bool, ServerError> {
+        self.session
+            .with_token(|token| {
+                let session = Arc::clone(&self.session);
+                let object = object.clone();
+                async move {
+                    session
+                        .api()
+                        .put_inbox_chunk(&token, item, chunk, object)
+                        .await
+                }
+            })
+            .await
+            .map_err(server_error)
+    }
+
+    async fn inbox_quota(&self) -> Result<u64, ServerError> {
+        self.session
+            .with_token(|token| {
+                let session = Arc::clone(&self.session);
+                async move { session.api().inbox_quota(&token).await }
             })
             .await
             .map_err(server_error)
