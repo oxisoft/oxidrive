@@ -249,6 +249,13 @@ break).
    reported and kept (re-chunking still open). Tests `crates/testkit/tests/engine_inbox.rs`:
    photos reach every device, replay of a claimed or deleted photo imports nothing, an
    untrusted phone's item stays, a failed delete is finished by the next pass.
-   Still open: re-chunking of epoch-moved items, the uploader side, an end-to-end test on
-   `ServiceServer` (real append with inbox-held chunks), sim backend coverage.
+   Still open: re-chunking of epoch-moved items, the uploader side, sim backend coverage.
+   Session 10: end-to-end test on `ServiceServer` (SQLite),
+   `crates/testkit/tests/engine_inbox_service.rs`: the phone (a trusted device) hands in its
+   grant, signs in with the inbox key and uploads two sealed photos through the inbox calls
+   only; the claimer's `InboxAuthority` is built from the server's `devices` answer; one claim
+   pass imports both with a real append that references the inbox-held chunks, deletes them, and another device downloads them. As found: a re-created item
+   whose chunks the collection already holds completes on its first chunk put (later puts get
+   404); a replay of a claimed and deleted item is recognised by its node (`already_claimed`,
+   no commit) and deleted again.
 6. sim, threat-model update, mutants, PR green on 3 OSes, merge.
