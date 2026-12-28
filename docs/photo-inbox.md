@@ -303,5 +303,14 @@ break).
    bad item. `ClaimReport::epoch_moved` became `rechunked` (imported items that needed it).
    The library folder check now runs before the epoch decision. Testkit `World::with_epochs(n)`
    (devices hold epochs `0..n`); test `an_item_of_an_older_epoch_is_rechunked_under_the_current_one`.
-   Still open: the unlock check of uploaded item IDs.
+   Session 15: negative test for epoch-moved items (a payload whose size or declared chunk
+   lengths disagree with its chunks is refused and kept, the good item beside it is still
+   re-chunked and imported; the next pass refuses them again). The unlock check:
+   `Uploaded` carries the item's `chunk_epoch`, the app keeps those records, and on unlock
+   (after its own claim pass) `Engine::check_uploads(&[Uploaded]) -> UploadCheck { claimed,
+   waiting, missing }`: claimed = the item's node is in the collection (live or deleted by the
+   user), waiting = still listed complete in the inbox, missing = neither (dropped by the
+   server, or an open item that expired). A server can keep listing an item forever; that
+   shows as waiting, never as claimed. Test
+   `the_unlock_check_tells_claimed_waiting_and_dropped_uploads_apart`.
 6. sim, threat-model update, mutants, PR green on 3 OSes, merge.

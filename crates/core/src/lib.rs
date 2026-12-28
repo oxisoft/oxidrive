@@ -20,6 +20,7 @@ mod traits;
 
 pub use engine::{
     ClaimReport, ConflictTag, Engine, EngineConfig, IgnoreRule, InboxAuthority, SyncReport,
+    UploadCheck,
 };
 pub use error::EngineError;
 pub use inbox::{Claim, InboxUploader, Photo, Uploaded, check_item, claim_item, item_node};

@@ -45,6 +45,9 @@ pub struct Uploaded {
     /// The item; the app keeps a local list of these and checks on unlock that their nodes
     /// appeared (a server that drops items is noticed there).
     pub item: InboxItemId,
+    /// The chunk epoch it was sealed under; with the item ID it gives the item's node
+    /// ([`crate::item_node`]), so the unlock check can find it in the collection.
+    pub chunk_epoch: u32,
     /// Chunks sent (distinct; a repeated chunk is sent once).
     pub chunks_sent: usize,
 }
@@ -171,6 +174,7 @@ impl InboxUploader {
         }
         Ok(Uploaded {
             item: item.item,
+            chunk_epoch: self.target.chunk_epoch,
             chunks_sent: sent.len(),
         })
     }

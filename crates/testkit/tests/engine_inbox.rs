@@ -3,12 +3,13 @@
 //! replayed item is never imported twice; an untrusted device's item stays put; a taken name
 //! gets a `(photo)` suffix; a lost delete answer is harmless; an item of an older collection
 //! epoch is re-chunked under the current one, and one whose content disagrees with its payload
-//! is refused and kept.
+//! is refused and kept; on unlock the phone's own check tells claimed, waiting and dropped
+//! uploads apart.
 
 use std::collections::BTreeMap;
 
 use oxisoft_drive_chunking::{ChunkKeys, seal_chunk};
-use oxisoft_drive_core::{FsRules, InboxAuthority, RelPath};
+use oxisoft_drive_core::{FsRules, InboxAuthority, InboxClaimApi, RelPath, UploadCheck, Uploaded};
 use oxisoft_drive_crypto::hash;
 use oxisoft_drive_crypto::keys::{AccountKemKey, AccountKey, DeviceIdentity, FileKey};
 use oxisoft_drive_crypto::sign::SigningKey;
@@ -380,4 +381,64 @@ fn an_older_epoch_item_whose_content_disagrees_is_refused_and_kept() {
     assert_eq!(report.refused.len(), 2);
     assert_eq!(report.imported, vec![]);
     assert_eq!(report.commits, 0);
+}
+
+/// The phone's local record of an upload (what `InboxUploader::upload` returns).
+#[expect(clippy::unwrap_used, reason = "test helper: a listing the test made")]
+fn uploaded(listing: &InboxListing) -> Uploaded {
+    let item = listing.item.decode_unverified().unwrap();
+    Uploaded {
+        item: item.item,
+        chunk_epoch: item.chunk_epoch,
+        chunks_sent: item.chunks.len(),
+    }
+}
+
+#[test]
+fn the_unlock_check_tells_claimed_waiting_and_dropped_uploads_apart() {
+    let world = World::new(FsRules::default(), 1);
+    let mut laptop = world.device(0).unwrap();
+    let mut phone_engine = world.device(1).unwrap();
+    let mut phone = Phone::new(9);
+    let authority = phone.authority(true);
+    let kept = uploaded(&phone.upload(&world, "IMG_10.jpg", b"kept", 10));
+    let deleted = uploaded(&phone.upload(&world, "IMG_11.jpg", b"deleted later", 20));
+    block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+    laptop.sync().unwrap();
+    laptop.fs.remove(&path("IMG_11.jpg"));
+    laptop.sync().unwrap();
+
+    // Uploaded after that claim: one waits, the server silently drops the other.
+    let waiting = uploaded(&phone.upload(&world, "IMG_12.jpg", b"waiting", 30));
+    let dropped = uploaded(&phone.upload(&world, "IMG_13.jpg", b"dropped", 40));
+    block_on(
+        world
+            .server
+            .inner()
+            .delete_inbox_item(world.collection, dropped.item),
+    )
+    .unwrap();
+
+    let uploads = [
+        kept.clone(),
+        deleted.clone(),
+        waiting.clone(),
+        dropped.clone(),
+    ];
+    let check = block_on(phone_engine.engine.check_uploads(&uploads)).unwrap();
+    assert_eq!(
+        check,
+        UploadCheck {
+            claimed: vec![kept.item, deleted.item],
+            waiting: vec![waiting.item],
+            missing: vec![dropped.item],
+        }
+    );
+
+    // Once the waiting one is claimed, only the dropped one is left missing.
+    block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+    let check = block_on(phone_engine.engine.check_uploads(&uploads)).unwrap();
+    assert_eq!(check.claimed, vec![kept.item, deleted.item, waiting.item]);
+    assert_eq!(check.waiting, vec![]);
+    assert_eq!(check.missing, vec![dropped.item]);
 }

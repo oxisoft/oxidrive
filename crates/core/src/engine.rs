@@ -36,7 +36,7 @@ use crate::traits::{
 
 mod claim;
 
-pub use claim::{ClaimReport, InboxAuthority};
+pub use claim::{ClaimReport, InboxAuthority, UploadCheck};
 
 /// How often a sync attempt fetches and plans again after losing a commit race.
 const MAX_ATTEMPTS: usize = 8;

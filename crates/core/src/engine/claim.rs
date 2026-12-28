@@ -20,7 +20,7 @@ use oxisoft_drive_crypto::keys::AccountKemKey;
 use oxisoft_drive_proto::{
     AccountId, ChunkId, ChunkRef, ContentHash, DeviceCertificate, DeviceId, DeviceList, FileInfo,
     InboxItem, InboxItemId, InboxPayload, NODE_FORMAT, Name, NodeId, NodeKind, NodePayload,
-    RecordKey, Version,
+    RecordKey, Version, inbox_node_id,
 };
 
 use super::{Engine, MAX_ATTEMPTS, Pending, SyncReport, UPLOAD_BATCH_BYTES};
@@ -65,6 +65,19 @@ pub struct ClaimReport {
     pub commits: usize,
     /// Races lost to other devices before succeeding.
     pub retries: usize,
+}
+
+/// Where the photos this device uploaded while locked ended up (docs/photo-inbox.md, "What the
+/// server learns, and what it can do"): the unlock check that notices a server dropping items.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UploadCheck {
+    /// Their node is in the collection (live, or deleted by the user): done, forget them.
+    pub claimed: Vec<InboxItemId>,
+    /// Still complete in the inbox, not claimed yet: keep them on the list.
+    pub waiting: Vec<InboxItemId>,
+    /// Neither: the server dropped them (or an open item expired before its last chunk).
+    /// The app tells the user and uploads those photos again through the normal sync.
+    pub missing: Vec<InboxItemId>,
 }
 
 impl<F, S, I, C, R> Engine<F, S, I, C, R>
@@ -306,6 +319,63 @@ where
                 chunks,
             },
         })
+    }
+
+    /// Checks the items this device uploaded while locked (the app's local list of
+    /// [`crate::Uploaded`]) against the collection and the inbox. Run it on unlock, after
+    /// [`Engine::claim_inbox`], so this device's own claims count as claimed.
+    ///
+    /// # Errors
+    ///
+    /// Server, index and proto errors, and [`EngineError::MissingKey`] for an item's chunk
+    /// epoch this device lacks.
+    pub async fn check_uploads(
+        &mut self,
+        uploads: &[crate::Uploaded],
+    ) -> Result<UploadCheck, EngineError> {
+        let collection = self.config.collection;
+        let txn = self
+            .remote
+            .refresh(
+                &self.server,
+                collection,
+                &self.config.keys,
+                &self.config.trusted,
+            )
+            .await?;
+        self.commit_index(txn).await?;
+        let mut listed = BTreeSet::new();
+        let mut after = None;
+        loop {
+            let page = self
+                .server
+                .inbox_items(collection, after, LIST_LIMIT)
+                .await?;
+            let full = page.items.len() >= LIST_LIMIT as usize;
+            for listing in page.items {
+                // Unverified is enough: the server holds the real signed item anyway, so it can
+                // always keep listing an item nobody may claim. That shows as waiting (and ages
+                // on the app's list), never as claimed.
+                let item = listing.item.decode_unverified()?.item;
+                after = Some((listing.created_ms, item));
+                listed.insert(item);
+            }
+            if !full {
+                break;
+            }
+        }
+        let mut check = UploadCheck::default();
+        for upload in uploads {
+            let node = inbox_node_id(&self.config.keys.get(upload.chunk_epoch)?.id(), upload.item);
+            if self.remote.entries.contains_key(&node) {
+                check.claimed.push(upload.item);
+            } else if listed.contains(&upload.item) {
+                check.waiting.push(upload.item);
+            } else {
+                check.missing.push(upload.item);
+            }
+        }
+        Ok(check)
     }
 
     /// Every complete inbox item, verified; refused ones go to `report.refused`.
