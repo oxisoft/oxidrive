@@ -250,6 +250,10 @@ tells a server operator:
   the sealed payload and whether it is complete. The server learns that a device uploads in the
   background, when, how much, and when an item is claimed (deleted); names, dates, places and
   images are inside the sealed payload and the chunks.
+- **device_wipes** (`0005_wipes.sql:7`; DR-124): per wiped device the signed wipe command
+  (account, target and issuing device, the revoking list version, whether files are erased too,
+  issue time). The server learns which device the user reported lost, from which device and
+  when; it can deliver or withhold the command but not forge, widen or redirect it.
 
 The server keeps no request log: the only per-request use of the client address is rate
 limiting (`crates/server/src/api/wire.rs:196`), and the server writes no access log lines

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT list_version, signed FROM device_wipes WHERE account = ? AND target = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "list_version",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "device_wipes",
+            "name": "list_version"
+          }
+        }
+      },
+      {
+        "name": "signed",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "device_wipes",
+            "name": "signed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "07fbc7ec1134447a979f845c47ba216767412da42c0f46c44c59dca96128ae10"
+}

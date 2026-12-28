@@ -23,7 +23,7 @@ use crate::{
     AccountStatus, AppendOutcome, InboxGrantRow, InboxItemRow, MetaStore, NewAccount, NewChunk,
     NewCollection, NewInboxGrant, NewInboxItem, NewLease, PairingRow, PreparedAppend,
     PreparedRecord, RecordRef, SessionRow, SessionScope, StoreError, StoredAttestation,
-    StoredCertificate, StoredDeviceList, StoredEnvelope, StoredSlot,
+    StoredCertificate, StoredDeviceList, StoredEnvelope, StoredSlot, StoredWipe,
 };
 
 /// Generates one `#[tokio::test]` per conformance case, each on a fresh store made by
@@ -39,7 +39,7 @@ macro_rules! conformance_tests {
             pairings, attestations, account_admin, heartbeats,
             superseding_and_pruning, chunks_and_usage, leases, garbage, garbage_marks,
             all_chunks_in_order, inbox_grants, inbox_items, inbox_paging, inbox_garbage,
-            inbox_purge);
+            inbox_purge, device_wipes);
         #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn racing_appends() {
             let (store, _guard) = $fresh.await;
@@ -265,6 +265,96 @@ pub async fn device_lists<S: MetaStore>(store: &S) {
             .unwrap(),
         None
     );
+}
+
+/// Wipe commands: only for a device the account has a certificate for, the certificate stays
+/// after the revoke, a newer list replaces, an older one never does, accounts stay apart.
+pub async fn device_wipes<S: MetaStore>(store: &S) {
+    with_collection(store, 1, 1).await;
+    with_collection(store, 2, 2).await;
+    let account = account_id(1);
+    let (kept, lost) = (DeviceId::from_bytes([3; 16]), DeviceId::from_bytes([4; 16]));
+    let certificate = |device| StoredCertificate {
+        device,
+        signed: vec![device.as_bytes()[0]; 3],
+    };
+    let device_list = |version: u64| StoredDeviceList {
+        version,
+        signed: vec![u8::try_from(version).unwrap(); 2],
+    };
+    store
+        .put_device_list(
+            account,
+            None,
+            &device_list(1),
+            &[certificate(kept), certificate(lost)],
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+    let wipe = |list_version: u64, byte: u8| StoredWipe {
+        target: lost,
+        list_version,
+        signed: vec![byte; 5],
+    };
+    // Nothing stored yet.
+    assert_eq!(store.device_wipe(account, lost).await.unwrap(), None);
+    // A device the account never had: refused, nothing stored.
+    let stranger = StoredWipe {
+        target: DeviceId::from_bytes([9; 16]),
+        ..wipe(2, 1)
+    };
+    assert_eq!(
+        store.put_device_wipe(account, &stranger).await,
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        store.device_wipe(account, stranger.target).await.unwrap(),
+        None
+    );
+    // Another account's device: refused there too.
+    assert_eq!(
+        store.put_device_wipe(account_id(2), &wipe(2, 1)).await,
+        Err(StoreError::NotFound)
+    );
+    // Revoke the lost device: its certificate stays, so a wipe can name it.
+    store
+        .put_device_list(account, Some(1), &device_list(2), &[], &[], &[lost])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.certificate(account, lost).await.unwrap(),
+        Some(certificate(lost))
+    );
+    store.put_device_wipe(account, &wipe(2, 1)).await.unwrap();
+    assert_eq!(
+        store.device_wipe(account, lost).await.unwrap(),
+        Some(wipe(2, 1))
+    );
+    // The same list again replaces (a re-issued wipe), a newer list replaces.
+    store.put_device_wipe(account, &wipe(2, 2)).await.unwrap();
+    assert_eq!(
+        store.device_wipe(account, lost).await.unwrap(),
+        Some(wipe(2, 2))
+    );
+    store.put_device_wipe(account, &wipe(3, 3)).await.unwrap();
+    assert_eq!(
+        store.device_wipe(account, lost).await.unwrap(),
+        Some(wipe(3, 3))
+    );
+    // An older one (a replay) never replaces it.
+    assert_eq!(
+        store.put_device_wipe(account, &wipe(2, 4)).await,
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store.device_wipe(account, lost).await.unwrap(),
+        Some(wipe(3, 3))
+    );
+    // Other devices and accounts see nothing.
+    assert_eq!(store.device_wipe(account, kept).await.unwrap(), None);
+    assert_eq!(store.device_wipe(account_id(2), lost).await.unwrap(), None);
 }
 
 /// Collections: create, read, duplicates, unknown accounts.

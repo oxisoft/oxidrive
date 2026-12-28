@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO device_wipes (account, target, list_version, signed)\n             VALUES (?, ?, ?, ?)\n             ON CONFLICT (account, target)\n             DO UPDATE SET list_version = excluded.list_version, signed = excluded.signed\n             WHERE device_wipes.list_version <= excluded.list_version",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "6a32b027611008f96433fbfc256ba0bfd749b1c989e8bae15d4b798cce0eea81"
+}

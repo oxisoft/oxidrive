@@ -93,10 +93,13 @@ Why challenge-signed and not a plain GET: a GET would let anyone who learns a de
 "was this device wiped?". With the challenge, only the device itself learns it, and an
 unknown or trusted device gets the same `401` as a failed sign-in (no oracle).
 
-Server-store needs: keep the certificate of a revoked device (so its challenge answer can be
-checked; today the certificate set follows the list) and one `device_wipes` row per target
-(account, target, signed bytes). SQLite and PostgreSQL, conformance cases in
-`crates/server-store`.
+Server-store (`crates/server-store`, migration `0005_wipes.sql`): certificates were already
+kept when a device leaves the trusted set (`put_device_list` only adds), so a revoked device's
+challenge answer can still be checked. One `device_wipes` row per target (account, target,
+list_version, signed bytes), foreign key to the target's certificate, so a wipe can only name a
+device the account once had. `put_device_wipe` replaces an older row in one statement and
+refuses one bound to an older list (`Conflict`, a replay cannot undo a newer wipe); an unknown
+target is `NotFound`. Conformance case `device_wipes` runs on SQLite and PostgreSQL.
 
 Client flow: `sign_in` gets `401` -> the client asks for its wipe with the same identity. On a
 valid wipe it erases (3). On `404` with a verified list that revokes it, it stops syncing and
