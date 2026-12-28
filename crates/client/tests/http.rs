@@ -752,7 +752,8 @@ fn the_uploader_sends_a_photo_over_an_inbox_session() {
         api.put_inbox_grant(&token, &grant).await.unwrap();
 
         let inbox = InboxHttp::new(Session::inbox(api.clone(), full.device(), inbox_key)).unwrap();
-        assert!(inbox.inbox_quota().await.unwrap() > 0);
+        let quota_before = inbox.inbox_quota().await.unwrap();
+        assert!(quota_before > 0);
         let mut rng = ChaCha20Rng::seed_from_u64(12);
         let kem = AccountKemKey::generate(&mut rng);
         let uploader = InboxUploader::new(
@@ -796,6 +797,25 @@ fn the_uploader_sends_a_photo_over_an_inbox_session() {
         for chunk in &item.chunks {
             assert!(api.get_chunk(&token, COLLECTION, *chunk).await.is_ok());
         }
+        // The uploaded chunks count: the quota the inbox sees went down.
+        assert!(inbox.inbox_quota().await.unwrap() < quota_before);
+        // The claiming side deletes the item through its engine view: gone from the list.
+        {
+            use oxisoft_drive_core::InboxClaimApi;
+            let claim = HttpServer::new(Arc::clone(&full));
+            claim
+                .delete_inbox_item(COLLECTION, sent.item)
+                .await
+                .unwrap();
+            assert!(
+                claim
+                    .delete_inbox_item(COLLECTION, sent.item)
+                    .await
+                    .is_err()
+            );
+        }
+        let listed = api.inbox_items(&token, COLLECTION, None, 10).await.unwrap();
+        assert_eq!(listed.items.len(), 0, "deleted, so not listed");
         stop(server).await;
     });
 }

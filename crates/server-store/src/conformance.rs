@@ -1530,6 +1530,33 @@ pub async fn inbox_items<S: MetaStore>(store: &S) {
             .await,
         Err(StoreError::NotFound)
     );
+    // An item made at time 0 is listed too ("after nothing" sorts before every real time),
+    // and first.
+    store
+        .create_inbox_item(&NewInboxItem {
+            created_ms: 0,
+            ..inbox_item(1, 2, grant, 3, &[1])
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .complete_inbox_item(collection, inbox_item_id(2))
+            .await
+            .unwrap(),
+        [] as [ChunkId; 0]
+    );
+    let listed = store.inbox_items(collection, None, 10).await.unwrap();
+    assert_eq!(
+        listed.iter().map(|l| l.item.item).collect::<Vec<_>>(),
+        [inbox_item_id(2), item]
+    );
+    assert!(
+        store
+            .delete_inbox_item(collection, inbox_item_id(2))
+            .await
+            .unwrap()
+    );
     // Replacing the grant keeps the item listed with the grant it was made under.
     store
         .put_inbox_grant(&inbox_grant(1, 3, 1, 8))
