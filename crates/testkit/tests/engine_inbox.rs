@@ -31,6 +31,8 @@ struct Phone {
     certificate: DeviceCertificate,
     inbox_key: SigningKey,
     grant: Signed<InboxGrant>,
+    /// Bytes per uploaded chunk (100 by default; big photos use bigger parts).
+    part: usize,
 }
 
 impl Phone {
@@ -68,6 +70,7 @@ impl Phone {
             certificate,
             inbox_key,
             grant,
+            part: 100,
         }
     }
 
@@ -132,7 +135,7 @@ impl Phone {
             1_790_000_000_000,
         );
         let mut chunks = Vec::new();
-        for part in content.chunks(100) {
+        for part in content.chunks(self.part) {
             let sealed = seal_chunk(
                 &chunk_keys,
                 &mut self.rng,
@@ -536,4 +539,49 @@ fn a_lost_commit_race_reuses_the_rechunked_content() {
         counts.push(world.server.inner().chunk_count(world.collection));
     }
     assert_eq!(counts[0], counts[1]);
+}
+
+#[test]
+fn a_big_older_epoch_item_is_rechunked_in_two_upload_batches() {
+    // 33 MiB of zeros under epoch 0: the re-chunk asks the server which chunks it lacks once
+    // per 32 MiB (`UPLOAD_BATCH_BYTES`), so twice, and uploads the one repeated chunk once.
+    let world = World::new(FsRules::default(), 1).with_epochs(2);
+    let mut laptop = world.device(0).unwrap();
+    let mut phone = Phone::new(14);
+    phone.part = 1024 * 1024;
+    let authority = phone.authority(true);
+    phone.upload(&world, "IMG_24.jpg", &vec![0; 33 * 1024 * 1024], 10);
+    let missing = world.server.calls(ServerOp::Missing);
+    let puts = world.server.calls(ServerOp::PutChunk);
+    let report = block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+    assert_eq!(report.rechunked.len(), 1);
+    assert_eq!(world.server.calls(ServerOp::Missing) - missing, 2);
+    assert_eq!(world.server.calls(ServerOp::PutChunk) - puts, 1);
+}
+
+#[test]
+fn commits_before_a_lost_race_are_counted() {
+    // 1001 photos need two commits (1000 records each at most). The second one loses a
+    // race after the first landed: the retry commits the last photo, so the pass made two
+    // commits, one of them in the lost attempt.
+    let world = World::new(FsRules::default(), 1);
+    let mut laptop = world.device(0).unwrap();
+    let mut phone = Phone::new(15);
+    let authority = phone.authority(true);
+    for n in 0..1001_u64 {
+        phone.upload(
+            &world,
+            &format!("IMG_{n}.jpg"),
+            format!("photo {n}").as_bytes(),
+            10 + n,
+        );
+    }
+    world
+        .server
+        .fail_nth(ServerOp::Append, 1, ServerFailure::Conflict);
+    let report = block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+    assert_eq!(report.retries, 1);
+    assert_eq!(report.commits, 2, "{report:?}");
+    assert_eq!(report.imported.len() + report.already_claimed.len(), 1001);
+    assert_eq!(world.server.inner().inbox_count(world.collection), 0);
 }

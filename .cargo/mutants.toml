@@ -33,6 +33,14 @@
 # Every exclusion is an equivalent or unobservable mutant, with the reason next to it.
 # Anything new that cargo-mutants reports as MISSED needs a test, not an entry here.
 exclude_re = [
+  # DR-123 (core): claim_inbox never changes the device's keys (refresh takes them by
+  # reference), so a cached re-chunk always carries the current epoch within one pass; the
+  # `cached.epoch == epoch` guard in import_moved is defence in depth that can't fail there.
+  "claim\\.rs:.*replace match guard cached\\.epoch == epoch with true in Engine<F, S, I, C, R>::import_moved",
+  # DR-123 (core): rechunk's buffer bound, the same as upload_content's below: `<` -> `<=`
+  # reads one more stored chunk when the buffer holds exactly one maximum chunk; the same
+  # cuts, chunks and hash, only the read happens earlier.
+  "claim\\.rs:.*replace < with <= in Engine<F, S, I, C, R>::rechunk",
   # DR-123 (server): MetaStore::inbox_grant returns only the active grant (both stores filter
   # `active` in SQL and set it true), so the `row.active` guard in active_grant is defence in
   # depth that no store can reach.

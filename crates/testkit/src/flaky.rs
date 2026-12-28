@@ -63,6 +63,7 @@ struct State {
     operations: usize,
     calls: [usize; 8],
     fail_at: Option<(usize, ServerFailure)>,
+    fail_call: Option<(ServerOp, usize, ServerFailure)>,
     hook_at: Option<(usize, PendingHook)>,
 }
 
@@ -107,6 +108,14 @@ impl<S> Flaky<S> {
         state.fail_at = Some((at, failure));
     }
 
+    /// Makes the call of `op` that comes `skip` calls of `op` from now fail (0 = the next one,
+    /// as [`Flaky::fail_next`]): e.g. the second commit of a sync.
+    pub fn fail_nth(&self, op: ServerOp, skip: usize, failure: ServerFailure) {
+        let mut state = self.lock();
+        let at = state.calls[op as usize] + skip + 1;
+        state.fail_call = Some((op, at, failure));
+    }
+
     /// Runs `hook` right before the operation `count` operations from now: another device
     /// syncing, or a user editing, at an exact point of this device's sync. The hook may use
     /// the server itself.
@@ -120,6 +129,7 @@ impl<S> Flaky<S> {
     pub fn cancel_failures(&self) {
         let mut state = self.lock();
         state.fail_at = None;
+        state.fail_call = None;
         state.hook_at = None;
         state.failures.clear();
     }
@@ -157,6 +167,13 @@ impl<S> Flaky<S> {
             .fail_at
             .is_some_and(|(at, _)| at + 1 == state.operations)
             && let Some((_, failure)) = state.fail_at.take()
+        {
+            return Some(failure);
+        }
+        if state
+            .fail_call
+            .is_some_and(|(failing, at, _)| failing == op && at == state.calls[op as usize])
+            && let Some((_, _, failure)) = state.fail_call.take()
         {
             return Some(failure);
         }
