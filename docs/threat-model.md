@@ -282,10 +282,15 @@ private-information-retrieval or client-driven garbage collection design becomes
   ISRG, Zcash or Embark (pinned in `supply-chain/imports.lock`). The versions locked when
   cargo-vet was adopted are exempted in `supply-chain/config.toml`; a new crate or a bumped
   version fails CI until it is reviewed. The exemptions are the remaining debt: shrink them,
-  never grow them without a review. Missing: signed, reproducible releases with an SBOM
-  (DR-119).
-- There is no release workflow yet; release signing is part of DR-119 and must land before the
-  first public build.
+  never grow them without a review.
+- Releases (`.github/workflows/release.yml`) build on GitHub-hosted runners from the tag alone,
+  with no build cache (a pull request cannot poison what a release compiles) and a lockfile
+  check (`--locked`). Every archive, its CycloneDX SBOM and `SHA256SUMS` get a Sigstore-signed
+  GitHub build provenance attestation; every archive also an SBOM attestation. Users verify with
+  `gh attestation verify --signer-workflow ...` (README, "Verifying a release"), which ties a
+  file to this repository, this workflow and the tag. A stolen maintainer laptop alone cannot
+  produce a valid attestation. Missing: a reproducible-build check of `oxidrive-server`
+  (DR-119), so the attestation does not have to be trusted blindly.
 
 ## Cryptography review
 

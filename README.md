@@ -30,6 +30,27 @@ formats, the sync engine, the server and a headless daemon with a CLI. Nothing i
 See [docs/server.md](docs/server.md): configuration, TLS, PostgreSQL, accounts, backup and
 restore.
 
+## Verifying a release
+
+Every tag `vX.Y.Z` is built by GitHub Actions ([release.yml](.github/workflows/release.yml))
+from that tag alone, with no build cache. Each release carries, per platform, an archive, its
+CycloneDX SBOM (`.cdx.json`, every crate compiled into the binaries) and a `SHA256SUMS` file.
+Every file has a GitHub build provenance attestation and every archive an SBOM attestation,
+both signed with Sigstore and logged in its public transparency log. Before you run a
+download, check that it was built by this repository's release workflow from the tag:
+
+```sh
+gh attestation verify oxidrive-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
+  --repo oxisoft/oxidrive \
+  --signer-workflow oxisoft/oxidrive/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z
+gh attestation verify oxidrive-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
+  --repo oxisoft/oxidrive --predicate-type https://cyclonedx.org/bom
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+A file that fails either check did not come from this repository: do not run it.
+
 ## Development
 
 Requires the Rust toolchain pinned in `rust-toolchain.toml` (installed automatically by
