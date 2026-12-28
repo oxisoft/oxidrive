@@ -158,8 +158,9 @@ impl Fixture {
     }
 
     fn chunk(&mut self, plaintext: &[u8]) -> (ChunkId, Vec<u8>) {
+        let file = oxisoft_drive_crypto::keys::FileKey::generate(&mut self.rng);
         let sealed = seal_chunk(
-            &ChunkKeys::new(&self.key),
+            &ChunkKeys::new(&file, self.key.epoch()),
             &mut self.rng,
             self.collection.as_bytes(),
             plaintext,
@@ -204,11 +205,14 @@ impl Fixture {
                         counter: seq,
                     },
                     base: None,
+                    key: Some(oxisoft_drive_proto::RecordKey::new_file(&mut self.rng)),
+                    key_gen: 0,
                 };
                 NodeRecord::seal(
                     NodeId::from_bytes([*node; 16]),
                     &payload,
                     &self.key.meta(),
+                    &self.key.root(),
                     &mut self.rng,
                     &context,
                 )

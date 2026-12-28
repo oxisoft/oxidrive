@@ -83,6 +83,66 @@ fn deletions_and_moves_propagate() {
     assert_eq!(a.fs.content(&path("moved.txt")).unwrap(), b"moves");
 }
 
+/// The key of every live node a device knows (DR-121).
+fn live_keys(
+    device: &oxisoft_drive_testkit::Device,
+) -> std::collections::BTreeMap<oxisoft_drive_proto::NodeId, oxisoft_drive_proto::RecordKey> {
+    device
+        .engine
+        .state()
+        .remote
+        .iter()
+        .filter(|(_, entry)| !matches!(entry.node.kind, oxisoft_drive_core::RemoteKind::Deleted))
+        .map(|(node, entry)| (*node, entry.key.clone().expect("a live node has a key")))
+        .collect()
+}
+
+/// A node keeps its own key across content edits, renames and moves, so nothing under a
+/// moved folder is re-sealed and a moved file keeps its chunks (DR-121, docs/node-keys.md).
+/// A node deleted and created anew gets a fresh key.
+#[test]
+fn a_node_keeps_its_key_across_edits_renames_and_moves() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("docs/2026/report.txt"), b"first draft");
+    a.fs.write(&path("notes.txt"), b"notes");
+    a.sync().unwrap();
+    let before = live_keys(&a);
+    assert_eq!(before.len(), 4, "docs, 2026, report.txt, notes.txt");
+    b.sync().unwrap();
+    assert_eq!(live_keys(&b), before);
+
+    b.fs.write(&path("docs/2026/report.txt"), b"second draft, longer");
+    b.fs.move_entry(&path("docs/2026"), &path("archive"));
+    b.fs.move_entry(&path("notes.txt"), &path("docs/notes.txt"));
+    b.sync().unwrap();
+    a.sync().unwrap();
+    assert_eq!(a.tree(), b.tree());
+    assert_eq!(
+        a.fs.content(&path("archive/report.txt")).unwrap(),
+        b"second draft, longer"
+    );
+    assert_eq!(live_keys(&a), before);
+    assert_eq!(live_keys(&b), before);
+
+    a.fs.remove(&path("docs/notes.txt"));
+    a.sync().unwrap();
+    a.fs.write(&path("docs/notes.txt"), b"notes");
+    a.sync().unwrap();
+    let after = live_keys(&a);
+    assert_eq!(after.len(), 4);
+    let fresh: Vec<_> = after
+        .iter()
+        .filter(|(node, _)| !before.contains_key(node))
+        .collect();
+    assert_eq!(fresh.len(), 1, "the recreated file is a new node");
+    assert!(
+        before.values().all(|key| key != fresh[0].1),
+        "with a new key"
+    );
+}
+
 /// A pure remote move (content unchanged) records the remote version with the new place, so
 /// the next sync has nothing to do and a later local edit uploads against the current version
 /// without a conflict. DR-67: kills `record_move`'s guard mutant (keeping the old version).

@@ -8,7 +8,14 @@
 //!          AccountSigningKey            AccountKemKey          CollectionKey
 //!                                                                     │ derives
 //!                                   MetaKey, DataKey, IdKey, ChunkingKey, ThumbKey
+//!                                   RootKey = NodeKey of the root folder
+//!
+//! NodeKey(folder) ──seals──▶ child records, each carrying the child's NodeKey or FileKey
+//! FileKey(file)   ──derives─▶ that file's DataKey, IdKey, ChunkingKey, ThumbKey
 //! ```
+//!
+//! Per-folder and per-file keys (DR-121, `docs/node-keys.md`) let any branch of the tree be
+//! shared later without re-encrypting content.
 //!
 //! Distinct types mean the compiler rejects, for example, encrypting a chunk with a meta key
 //! or hashing with a data key. Wrapped keys also carry their type inside the encryption, so an
@@ -191,16 +198,9 @@ impl CollectionKey {
         ))
     }
 
-    /// The key for this collection's chunk contents.
-    #[must_use]
-    pub fn data(&self) -> DataKey {
-        DataKey(hash::derive_key(
-            context::COLLECTION_DATA,
-            self.secret.expose(),
-        ))
-    }
-
-    /// The key for this collection's chunk and photo IDs.
+    /// The key for this collection's whole-file content hashes: comparable across the tree,
+    /// so the reconciler can match a local file with any remote one. The hashes only live
+    /// inside sealed records and the local index; chunk IDs use each file's own key (DR-121).
     #[must_use]
     pub fn id(&self) -> IdKey {
         IdKey(hash::derive_key(
@@ -208,23 +208,104 @@ impl CollectionKey {
             self.secret.expose(),
         ))
     }
+}
 
-    /// The key for this collection's chunk boundaries.
+impl CollectionKey {
+    /// The key of the collection's root folder (DR-121): the [`NodeKey`] that seals the
+    /// records of the root's children. Derived, not stored: sharing the root is sharing the
+    /// collection, which the collection key already allows.
     #[must_use]
-    pub fn chunking(&self) -> ChunkingKey {
-        ChunkingKey(hash::derive_key(
-            context::COLLECTION_CHUNKING,
+    pub fn root(&self) -> NodeKey {
+        NodeKey(hash::derive_key(
+            context::COLLECTION_ROOT_NODE,
             self.secret.expose(),
         ))
     }
+}
 
-    /// The key for this collection's thumbnails.
+/// Length of a [`NodeKey`] or [`FileKey`] inside a node record.
+pub const NODE_KEY_LEN: usize = 32;
+
+macro_rules! node_key_type {
+    ($(#[$attr:meta])* $name:ident) => {
+        secret_type!($(#[$attr])* $name);
+
+        impl $name {
+            /// A new random key.
+            pub fn generate<R: CryptoRng>(rng: &mut R) -> Self {
+                Self(Secret32::random(rng))
+            }
+
+            /// The key bytes, to be stored ONLY inside a node record payload sealed under the
+            /// parent folder's [`NodeKey`] (that AEAD is the wrap, docs/node-keys.md).
+            #[must_use]
+            pub fn to_record_bytes(&self) -> Zeroizing<[u8; NODE_KEY_LEN]> {
+                Zeroizing::new(*self.0.expose())
+            }
+
+            /// Restores a key read from an opened node record payload.
+            #[must_use]
+            pub const fn from_record_bytes(bytes: [u8; NODE_KEY_LEN]) -> Self {
+                Self(Secret32::from_bytes(bytes))
+            }
+        }
+    };
+}
+
+node_key_type!(
+    /// The key of one folder (DR-121). Seals the records of the folder's children, each of
+    /// which carries the child's own key. Holding it reads the folder's subtree and nothing
+    /// above it, so any folder can be shared later by wrapping this one key.
+    NodeKey
+);
+
+node_key_type!(
+    /// The key of one file (DR-121), kept for every version of the file. Derives the file's
+    /// own data, ID, chunking and thumbnail keys, so chunks of one file can't be read or
+    /// confirmed with another file's keys.
+    FileKey
+);
+
+secret_type!(
+    /// Reserved for share streams (DR-121): keys the locators a sharer publishes for one shared
+    /// folder. Unused until sharing ships.
+    HintKey
+);
+
+impl aead::AeadKey for NodeKey {}
+impl aead::AeadKey for HintKey {}
+
+impl NodeKey {
+    /// The locator key of a future share stream rooted at this folder.
+    #[must_use]
+    pub fn hint(&self) -> HintKey {
+        HintKey(hash::derive_key(context::NODE_HINT, self.0.expose()))
+    }
+}
+
+impl FileKey {
+    /// The key for this file's chunk contents.
+    #[must_use]
+    pub fn data(&self) -> DataKey {
+        DataKey(hash::derive_key(context::FILE_DATA, self.0.expose()))
+    }
+
+    /// The key for this file's chunk IDs.
+    #[must_use]
+    pub fn id(&self) -> IdKey {
+        IdKey(hash::derive_key(context::FILE_ID, self.0.expose()))
+    }
+
+    /// The key for this file's chunk boundaries.
+    #[must_use]
+    pub fn chunking(&self) -> ChunkingKey {
+        ChunkingKey(hash::derive_key(context::FILE_CHUNKING, self.0.expose()))
+    }
+
+    /// The key for this file's thumbnail.
     #[must_use]
     pub fn thumb(&self) -> ThumbKey {
-        ThumbKey(hash::derive_key(
-            context::COLLECTION_THUMB,
-            self.secret.expose(),
-        ))
+        ThumbKey(hash::derive_key(context::FILE_THUMB, self.0.expose()))
     }
 }
 
@@ -496,14 +577,75 @@ mod tests {
     use crate::test_util::rng;
 
     #[test]
+    fn node_and_file_keys_derive_distinct_deterministic_subkeys() {
+        let mut rng = rng(11);
+        let collection = CollectionKey::generate(&mut rng, 0);
+        let root = collection.root();
+        assert_eq!(root.0.expose(), collection.root().0.expose());
+        let file = FileKey::generate(&mut rng);
+        let folder = NodeKey::generate(&mut rng);
+        let secrets = [
+            *root.0.expose(),
+            *collection.secret.expose(),
+            *sealed::SymmetricKey::secret(&collection.meta()).expose(),
+            *sealed::SymmetricKey::secret(&collection.id()).expose(),
+            *folder.0.expose(),
+            *folder.hint().0.expose(),
+            *file.0.expose(),
+            *sealed::SymmetricKey::secret(&file.data()).expose(),
+            *sealed::SymmetricKey::secret(&file.id()).expose(),
+            *sealed::SymmetricKey::secret(&file.chunking()).expose(),
+            *sealed::SymmetricKey::secret(&file.thumb()).expose(),
+        ];
+        for (i, a) in secrets.iter().enumerate() {
+            for b in &secrets[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(
+            sealed::SymmetricKey::secret(&file.data()).expose(),
+            sealed::SymmetricKey::secret(&file.data()).expose()
+        );
+        // Two files never share a subkey: chunks of one can't be read or confirmed with the
+        // other's keys.
+        let other = FileKey::generate(&mut rng);
+        assert_ne!(
+            sealed::SymmetricKey::secret(&file.id()).expose(),
+            sealed::SymmetricKey::secret(&other.id()).expose()
+        );
+        assert_ne!(
+            sealed::SymmetricKey::secret(&file.data()).expose(),
+            sealed::SymmetricKey::secret(&other.data()).expose()
+        );
+    }
+
+    #[test]
+    fn node_keys_survive_the_record_and_seal_only_for_themselves() {
+        let mut rng = rng(12);
+        let folder = NodeKey::generate(&mut rng);
+        let back = NodeKey::from_record_bytes(*folder.to_record_bytes());
+        assert_eq!(back.0.expose(), folder.0.expose());
+        let file = FileKey::generate(&mut rng);
+        let back = FileKey::from_record_bytes(*file.to_record_bytes());
+        assert_eq!(back.0.expose(), file.0.expose());
+
+        let sealed = aead::seal(&folder, &mut rng, b"record", b"child").unwrap();
+        assert_eq!(&*aead::open(&folder, b"record", &sealed).unwrap(), b"child");
+        let sibling = NodeKey::generate(&mut rng);
+        assert!(aead::open(&sibling, b"record", &sealed).is_err());
+        assert!(aead::open(&folder, b"other", &sealed).is_err());
+        assert!(aead::open(&folder.hint(), b"record", &sealed).is_err());
+        assert_eq!(format!("{folder:?}"), "NodeKey(..)");
+        assert_eq!(format!("{file:?}"), "FileKey(..)");
+        assert_eq!(format!("{:?}", folder.hint()), "HintKey(..)");
+    }
+
+    #[test]
     fn derived_keys_are_distinct_and_deterministic() {
         let collection = CollectionKey::generate(&mut rng(1), 0);
         let secrets = [
             *sealed::SymmetricKey::secret(&collection.meta()).expose(),
-            *sealed::SymmetricKey::secret(&collection.data()).expose(),
             *sealed::SymmetricKey::secret(&collection.id()).expose(),
-            *sealed::SymmetricKey::secret(&collection.chunking()).expose(),
-            *sealed::SymmetricKey::secret(&collection.thumb()).expose(),
             *collection.secret.expose(),
         ];
         for (i, a) in secrets.iter().enumerate() {
@@ -539,10 +681,11 @@ mod tests {
         let collection = CollectionKey::generate(&mut rng, 7);
         assert_eq!(format!("{collection:?}"), "CollectionKey(epoch 7, ..)");
         assert_eq!(format!("{:?}", collection.meta()), "MetaKey(..)");
-        assert_eq!(format!("{:?}", collection.data()), "DataKey(..)");
         assert_eq!(format!("{:?}", collection.id()), "IdKey(..)");
-        assert_eq!(format!("{:?}", collection.chunking()), "ChunkingKey(..)");
-        assert_eq!(format!("{:?}", collection.thumb()), "ThumbKey(..)");
+        let file = FileKey::generate(&mut rng);
+        assert_eq!(format!("{:?}", file.data()), "DataKey(..)");
+        assert_eq!(format!("{:?}", file.chunking()), "ChunkingKey(..)");
+        assert_eq!(format!("{:?}", file.thumb()), "ThumbKey(..)");
         let account = AccountKey::generate(&mut rng, 3);
         assert_eq!(format!("{account:?}"), "AccountKey(epoch 3, ..)");
         let identity = DeviceIdentity::generate(&mut rng);

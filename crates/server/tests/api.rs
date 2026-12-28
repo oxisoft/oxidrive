@@ -409,11 +409,14 @@ fn commit(
                     counter: seq,
                 },
                 base: None,
+                key: Some(oxisoft_drive_proto::RecordKey::new_file(rng)),
+                key_gen: 0,
             };
             NodeRecord::seal(
                 NodeId::from_bytes([*node; 16]),
                 &payload,
                 &key.meta(),
+                &key.root(),
                 rng,
                 &context,
             )
@@ -1158,8 +1161,9 @@ async fn collections_commits_and_chunks<M: MetaStore + 'static>(mut f: Fixture<M
     );
 
     // Chunks: which are missing, then uploads under the lease.
+    let file = oxisoft_drive_crypto::keys::FileKey::generate(&mut f.rng);
     let sealed = seal_chunk(
-        &ChunkKeys::new(&key),
+        &ChunkKeys::new(&file, key.epoch()),
         &mut f.rng,
         collection.as_bytes(),
         b"hello",

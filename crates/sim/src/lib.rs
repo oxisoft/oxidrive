@@ -15,7 +15,13 @@
 //!    staging names are left behind.
 //!
 //! After every sync, the device's view of the remote tree must also never hold two live
-//! entries at the same place: honest devices don't commit such a tree.
+//! entries at the same place: honest devices don't commit such a tree. Its node keys
+//! (DR-121) are checked too: every live node has its own key, no two nodes share one (so no
+//! two files share a chunk key space), and once devices are quiet every device, the fresh
+//! one included, holds the same key for every node. That every record opens with its
+//! parent's key is checked by every replay, the fresh device's above all. (A node keeping
+//! its key across edits and moves is tested in testkit `engine.rs`: here a deleted node a
+//! device brings back rightly gets a fresh key, which a timeline check can't tell apart.)
 
 mod http;
 
@@ -28,7 +34,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use oxisoft_drive_core::ServerApi;
 use oxisoft_drive_core::{FileSystem, FsError, FsRules, RelPath, RemoteKind, SyncReport};
-use oxisoft_drive_proto::{Name, NodeId};
+use oxisoft_drive_proto::{Name, NodeId, RecordKey};
 use oxisoft_drive_testkit::{
     Device, MemFs, MemServer, ServerFailure, ServiceServer, Tree, World, contents,
 };
@@ -426,26 +432,46 @@ impl<S: ServerApi + 'static> Sim<S> {
         Ok(report)
     }
 
-    /// No two live remote entries share a place (by folded name where case is ignored).
+    /// No two live remote entries share a place (by folded name where case is ignored), and
+    /// the node keys hold up (see the crate docs).
     fn check_remote(&self, d: usize) -> Result<(), Failure> {
-        let device = lock(&self.devices[d]);
-        let mut places: BTreeMap<(Option<NodeId>, String), NodeId> = BTreeMap::new();
-        for (node, entry) in &device.engine.state().remote {
-            if matches!(entry.node.kind, RemoteKind::Deleted) {
-                continue;
+        let mut live: Vec<(NodeId, Option<RecordKey>)> = Vec::new();
+        {
+            let device = lock(&self.devices[d]);
+            let mut places: BTreeMap<(Option<NodeId>, String), NodeId> = BTreeMap::new();
+            for (node, entry) in &device.engine.state().remote {
+                if matches!(entry.node.kind, RemoteKind::Deleted) {
+                    continue;
+                }
+                live.push((*node, entry.key.clone()));
+                let name = RelPath::root().join(entry.node.name.clone());
+                let key = if self.summary.case_insensitive {
+                    name.fold_case()
+                } else {
+                    name.to_string()
+                };
+                if let Some(other) = places.insert((entry.node.parent, key), *node) {
+                    return Err(self.fail(format!(
+                        "d{d} sees {other:?} and {node:?} both named {name} in {:?}",
+                        entry.node.parent
+                    )));
+                }
             }
-            let name = RelPath::root().join(entry.node.name.clone());
-            let key = if self.summary.case_insensitive {
-                name.fold_case()
-            } else {
-                name.to_string()
+        }
+        self.check_keys(d, live)
+    }
+
+    /// Every live node has a key, and a key of its own.
+    fn check_keys(&self, d: usize, live: Vec<(NodeId, Option<RecordKey>)>) -> Result<(), Failure> {
+        let mut seen: Vec<(NodeId, RecordKey)> = Vec::with_capacity(live.len());
+        for (node, key) in live {
+            let Some(key) = key else {
+                return Err(self.fail(format!("d{d}: live {node:?} has no key")));
             };
-            if let Some(other) = places.insert((entry.node.parent, key), *node) {
-                return Err(self.fail(format!(
-                    "d{d} sees {other:?} and {node:?} both named {name} in {:?}",
-                    entry.node.parent
-                )));
+            if let Some((other, _)) = seen.iter().find(|(_, k)| *k == key) {
+                return Err(self.fail(format!("d{d}: {other:?} and {node:?} share a key")));
             }
+            seen.push((node, key));
         }
         Ok(())
     }
@@ -679,6 +705,15 @@ impl<S: ServerApi + 'static> Sim<S> {
                 difference(&first, &tree)
             )));
         }
+        let keys = live_keys(&lock(&self.devices[0]));
+        for d in 1..self.devices.len() {
+            if live_keys(&lock(&self.devices[d])) != keys {
+                return Err(self.fail(format!("device {d} holds other node keys than device 0")));
+            }
+        }
+        if live_keys(&fresh) != keys {
+            return Err(self.fail("a new device holds other node keys than device 0"));
+        }
         if let Some(leftover) = first.keys().find(|path| {
             path.to_string()
                 .split('/')
@@ -705,6 +740,18 @@ impl<S: ServerApi + 'static> Sim<S> {
         ));
         Ok(())
     }
+}
+
+/// The key of every live node a device knows.
+fn live_keys<S: ServerApi>(device: &Device<S>) -> BTreeMap<NodeId, Option<RecordKey>> {
+    device
+        .engine
+        .state()
+        .remote
+        .iter()
+        .filter(|(_, entry)| !matches!(entry.node.kind, RemoteKind::Deleted))
+        .map(|(node, entry)| (*node, entry.key.clone()))
+        .collect()
 }
 
 fn brief(report: &SyncReport) -> String {

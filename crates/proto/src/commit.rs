@@ -214,7 +214,7 @@ pub fn verify_chain(
 mod tests {
     use super::*;
     use crate::NodeId;
-    use crate::node::tests::{context, file_payload};
+    use crate::node::tests::{context, file_payload, parent_key};
     use crate::test_util::{damaged, random_bytes, rng};
     use oxisoft_drive_crypto::keys::CollectionKey;
     use proptest::prelude::*;
@@ -235,6 +235,7 @@ mod tests {
                 NodeId::from_bytes([u8::try_from(seq).unwrap(); 16]),
                 &file_payload("f", &[b"c"]),
                 &meta,
+                &parent_key(),
                 &mut rng(3),
                 &context(),
             )
@@ -307,6 +308,7 @@ mod tests {
                     NodeId::from_bytes([n; 16]),
                     &file_payload("f", &[b"c"]),
                     &meta,
+                    &parent_key(),
                     &mut rng(3),
                     &context(),
                 )

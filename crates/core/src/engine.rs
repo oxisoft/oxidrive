@@ -14,11 +14,13 @@ use oxisoft_drive_chunking::{
 };
 use oxisoft_drive_crypto::CryptoRng;
 use oxisoft_drive_crypto::hash::KeyedHasher;
+use oxisoft_drive_crypto::keys::FileKey;
 use oxisoft_drive_crypto::sign::{SigningKey, VerifyingKey};
 use oxisoft_drive_proto::api::{AppendResult, Head};
 use oxisoft_drive_proto::{
     ChunkId, ChunkRef, CollectionId, Commit, CommitDraft, ContentHash, DeviceId, FileInfo,
-    NODE_FORMAT, Name, NodeId, NodeKind, NodePayload, NodeRecord, RecordContext, Version,
+    NODE_FORMAT, Name, NodeId, NodeKind, NodePayload, NodeRecord, RecordContext, RecordKey,
+    Version,
 };
 
 use crate::error::EngineError;
@@ -729,7 +731,12 @@ where
         };
 
         let key = self.config.keys.get(meta.epoch)?;
-        let chunk_keys = ChunkKeys::new(key);
+        let file_key = remote
+            .key
+            .as_ref()
+            .map(RecordKey::to_file_key)
+            .ok_or(EngineError::MissingNodeKey { node })?;
+        let chunk_keys = ChunkKeys::new(&file_key, meta.epoch);
         let mut hasher = KeyedHasher::new(&key.id());
         let temp = self.fs.create_temp().await?;
         for chunk in &meta.chunks {
@@ -847,17 +854,27 @@ where
             let Some(name) = path.name().cloned() else {
                 continue;
             };
-            let (kind, base_kind) = match self.fs.stat(&path).await? {
-                Some(FsEntry::Folder { file_id }) => {
-                    (NodeKind::Folder, BaseKind::Folder { file_id })
+            let (kind, base_kind, (key, key_gen)) = match self.fs.stat(&path).await? {
+                Some(FsEntry::Folder { file_id }) => (
+                    NodeKind::Folder,
+                    BaseKind::Folder { file_id },
+                    self.node_key(node, true),
+                ),
+                Some(FsEntry::File(stat)) => {
+                    // The file's key comes first: its chunks are sealed under it (DR-121).
+                    let (key, key_gen) = self.node_key(node, false);
+                    let Some((info, stat)) =
+                        self.upload_content(&path, stat, &key.to_file_key()).await?
+                    else {
+                        continue;
+                    };
+                    let content = info.content_hash;
+                    (
+                        NodeKind::File(info),
+                        BaseKind::File { stat, content },
+                        (key, key_gen),
+                    )
                 }
-                Some(FsEntry::File(stat)) => match self.upload_content(&path, stat).await? {
-                    Some((info, stat)) => {
-                        let content = info.content_hash;
-                        (NodeKind::File(info), BaseKind::File { stat, content })
-                    }
-                    None => continue,
-                },
                 None => continue,
             };
             let version = self.next_version();
@@ -871,6 +888,8 @@ where
                     kind,
                     version,
                     base,
+                    key: Some(key),
+                    key_gen,
                 },
                 base: Some(BaseEntry {
                     path,
@@ -896,9 +915,34 @@ where
         )
     }
 
+    /// The key a record of `node` carries (DR-121): the committed node's own key while it
+    /// stays the same kind (edits, moves and renames keep it), else a fresh one.
+    fn node_key(&mut self, node: NodeId, folder: bool) -> (RecordKey, u32) {
+        if let Some(entry) = self.remote_entry(node)
+            && let Some(key) = &entry.key
+        {
+            let same_kind = match entry.node.kind {
+                RemoteKind::Folder => folder,
+                RemoteKind::File { .. } => !folder,
+                RemoteKind::Deleted => false,
+            };
+            if same_kind {
+                return (key.clone(), entry.key_gen);
+            }
+        }
+        let key = if folder {
+            RecordKey::new_folder(&mut self.rng)
+        } else {
+            RecordKey::new_file(&mut self.rng)
+        };
+        (key, 0)
+    }
+
     /// The tombstone record for a node deleted locally.
     fn deletion(&mut self, node: NodeId) -> Option<Pending> {
-        let remote = self.remote_entry(node)?.node.clone();
+        let entry = self.remote_entry(node)?;
+        let key_gen = entry.key_gen;
+        let remote = entry.node.clone();
         let version = self.next_version();
         Some(Pending {
             node,
@@ -909,6 +953,8 @@ where
                 kind: NodeKind::Deleted,
                 version,
                 base: Some(remote.version),
+                key: None,
+                key_gen,
             },
             base: None,
         })
@@ -920,10 +966,11 @@ where
         &mut self,
         path: &RelPath,
         stat: Stat,
+        file_key: &FileKey,
     ) -> Result<Option<(FileInfo, Stat)>, EngineError> {
         let key = self.config.keys.current();
-        let chunker = Chunker::new(&key.chunking(), self.config.chunk_params);
-        let chunk_keys = ChunkKeys::new(key);
+        let chunker = Chunker::new(&file_key.chunking(), self.config.chunk_params);
+        let chunk_keys = ChunkKeys::new(file_key, key.epoch());
         let mut hasher = KeyedHasher::new(&key.id());
         let mut chunks = Vec::new();
         let mut batch: Vec<(ChunkId, Vec<u8>)> = Vec::new();
@@ -1015,6 +1062,13 @@ where
         pending: Vec<Pending>,
         report: &mut SyncReport,
     ) -> Result<bool, EngineError> {
+        // Keys of folders this upload creates or changes: their new children are sealed
+        // under them before the folder's own record is committed and replayed.
+        let pending_folders: BTreeMap<NodeId, &RecordKey> = pending
+            .iter()
+            .filter(|item| matches!(item.payload.kind, NodeKind::Folder))
+            .filter_map(|item| Some((item.node, item.payload.key.as_ref()?)))
+            .collect();
         let mut rest = pending.as_slice();
         while !rest.is_empty() {
             let epoch = self.config.keys.current().epoch();
@@ -1030,8 +1084,24 @@ where
             let mut bytes = 0;
             let mut taken = 0;
             for item in rest {
-                let record =
-                    NodeRecord::seal(item.node, &item.payload, &meta, &mut self.rng, &context)?;
+                let parent_key = match item
+                    .payload
+                    .parent
+                    .and_then(|parent| pending_folders.get(&parent))
+                {
+                    Some(key) => key.to_folder_key(),
+                    None => self
+                        .remote
+                        .parent_key(item.payload.parent, self.config.keys.current())?,
+                };
+                let record = NodeRecord::seal(
+                    item.node,
+                    &item.payload,
+                    &meta,
+                    &parent_key,
+                    &mut self.rng,
+                    &context,
+                )?;
                 if !records.is_empty()
                     && (records.len() >= MAX_RECORDS
                         || bytes + record.sealed.len() > MAX_COMMIT_BYTES)
@@ -1252,6 +1322,7 @@ fn consistent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxisoft_drive_crypto::keys::NodeKey;
 
     /// Only a folder whose path changed counts as a move whose descendants are carried
     /// (DR-82: `&&` -> `||` survived the mutation run).
@@ -1296,6 +1367,8 @@ mod tests {
     }
 
     fn payload(parent: Option<u8>, name: &str, kind: NodeKind) -> NodePayload {
+        let key = (!matches!(kind, NodeKind::Deleted))
+            .then(|| RecordKey::folder(&NodeKey::from_record_bytes([parent.unwrap_or(0); 32])));
         NodePayload {
             format: NODE_FORMAT,
             parent: parent.map(id),
@@ -1303,6 +1376,8 @@ mod tests {
             kind,
             version: version(1),
             base: None,
+            key,
+            key_gen: 0,
         }
     }
 

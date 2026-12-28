@@ -37,6 +37,8 @@ exclude_re = [
   "padding\\.rs:.*replace < with <= in padme",
   # Zeroizing the hasher state on drop cannot be observed from safe code.
   "hash\\.rs:.*replace <impl Drop for KeyedHasher>::drop with \\(\\)",
+  # DR-121: the same for a node or file key copied into a record payload (RecordKey).
+  "node\\.rs:.*replace <impl Drop for RecordKey>::drop with \\(\\)",
   # Suite::V1's id is 1, so `Suite::id -> 1` is equivalent while V1 is the only suite.
   "suite\\.rs:.*replace Suite::id -> u8 with 1",
   # DR-67 (core): there is one key per epoch, so a second key of the current epoch never

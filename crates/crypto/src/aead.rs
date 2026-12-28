@@ -99,7 +99,7 @@ pub(crate) fn open_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::CollectionKey;
+    use crate::keys::{CollectionKey, FileKey};
     use crate::test_util::{from_hex, rng};
     use proptest::prelude::*;
     use rand_core::{Infallible, TryCryptoRng, TryRng};
@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn short_or_empty_input_is_rejected() {
-        let key = CollectionKey::generate(&mut rng(10), 0).data();
+        let key = FileKey::generate(&mut rng(10)).data();
         for len in [0, 1, NONCE_LEN, OVERHEAD - 1] {
             assert_eq!(
                 open(&key, b"", &vec![0; len]).unwrap_err(),
@@ -184,7 +184,7 @@ mod tests {
         fn round_trips(plaintext in prop::collection::vec(any::<u8>(), 0..2048),
                        aad in prop::collection::vec(any::<u8>(), 0..64),
                        seed in any::<u8>()) {
-            let key = CollectionKey::generate(&mut rng(seed), 0).thumb();
+            let key = FileKey::generate(&mut rng(seed)).thumb();
             let sealed = seal(&key, &mut rng(seed.wrapping_add(1)), &aad, &plaintext).unwrap();
             prop_assert_eq!(sealed.len(), plaintext.len() + OVERHEAD);
             prop_assert_eq!(&*open(&key, &aad, &sealed).unwrap(), &plaintext);
@@ -194,7 +194,7 @@ mod tests {
         fn any_bit_flip_is_detected(plaintext in prop::collection::vec(any::<u8>(), 0..256),
                                     flip in any::<prop::sample::Index>(),
                                     bit in 0u8..8) {
-            let key = CollectionKey::generate(&mut rng(20), 0).data();
+            let key = FileKey::generate(&mut rng(20)).data();
             let mut sealed = seal(&key, &mut rng(21), b"aad", &plaintext).unwrap();
             let i = flip.index(sealed.len());
             sealed[i] ^= 1 << bit;
@@ -203,12 +203,12 @@ mod tests {
 
         #[test]
         fn wrong_aad_or_key_is_detected(aad in prop::collection::vec(any::<u8>(), 0..32)) {
-            let collection = CollectionKey::generate(&mut rng(30), 0);
-            let sealed = seal(&collection.data(), &mut rng(31), &aad, b"secret").unwrap();
+            let file = FileKey::generate(&mut rng(30));
+            let sealed = seal(&file.data(), &mut rng(31), &aad, b"secret").unwrap();
             let mut other_aad = aad.clone();
             other_aad.push(0);
-            prop_assert!(open(&collection.data(), &other_aad, &sealed).is_err());
-            prop_assert!(open(&collection.meta(), &aad, &sealed).is_err());
+            prop_assert!(open(&file.data(), &other_aad, &sealed).is_err());
+            prop_assert!(open(&file.thumb(), &aad, &sealed).is_err());
         }
     }
 }

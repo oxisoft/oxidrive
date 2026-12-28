@@ -32,7 +32,9 @@ pub use ids::{
     KeysHash, LeaseId, NodeId, PairingId, RecordHash, Seq, Version,
 };
 pub use name::{MAX_NAME_LEN, Name};
-pub use node::{ChunkRef, FileInfo, NODE_FORMAT, NodeKind, NodePayload, NodeRecord, RecordContext};
+pub use node::{
+    ChunkRef, FileInfo, NODE_FORMAT, NodeKind, NodePayload, NodeRecord, RecordContext, RecordKey,
+};
 pub use pairing::{PAIRING_FORMAT, PairingCode, approval_mac_data, auth_message, keys_hash};
 pub use signed::{Signable, Signed};
 

@@ -1,20 +1,23 @@
 //! Chunk objects: what the server stores for one chunk (chunking design §4).
 //!
 //! ```text
-//! object     = format version (1) ‖ suite (1) ‖ epoch (u32 LE) ‖ nonce (24) ‖ ciphertext ‖ tag (16)
+//! object     = format version (2) ‖ suite (1) ‖ epoch (u32 LE) ‖ nonce (24) ‖ ciphertext ‖ tag (16)
 //! plaintext  = flags (1) ‖ original length (u32 LE) ‖ stored length (u32 LE) ‖ stored bytes ‖ zeros
-//! AAD        = "oxidrive chunk v1" ‖ version ‖ suite ‖ epoch ‖ collection ID (16) ‖ chunk ID (32)
+//! AAD        = "oxidrive chunk v2" ‖ version ‖ suite ‖ epoch ‖ collection ID (16) ‖ chunk ID (32)
 //! ```
 //!
 //! The plaintext is padded to its Padmé length. `flags` bit 0 means the stored bytes are
 //! zstd-compressed, which is only done when it makes the padded object smaller (decision H1).
+//!
+//! Format 2 (DR-121): the data and ID keys come from the FILE's own key, not the collection's,
+//! so chunk IDs are per-file ID spaces and a future share of one branch opens no other chunk.
 
 use std::fmt;
 
 use oxisoft_drive_crypto::CryptoRng;
 use oxisoft_drive_crypto::aead;
 use oxisoft_drive_crypto::hash::{Digest, keyed_hash};
-use oxisoft_drive_crypto::keys::{CollectionKey, DataKey, IdKey};
+use oxisoft_drive_crypto::keys::{DataKey, FileKey, IdKey};
 use oxisoft_drive_crypto::suite::Suite;
 use zeroize::Zeroizing;
 
@@ -22,7 +25,7 @@ use crate::ChunkError;
 use crate::padding::padme;
 
 /// Chunk object format version written by this code.
-pub const FORMAT_VERSION: u8 = 1;
+pub const FORMAT_VERSION: u8 = 2;
 /// Largest chunk accepted: 16 MiB, the largest `FastCDC` supports.
 pub const MAX_CHUNK_LEN: usize = 16 * 1024 * 1024;
 /// zstd compression level (decision H2).
@@ -31,9 +34,9 @@ pub const COMPRESSION_LEVEL: i32 = 3;
 const HEADER_LEN: usize = 1 + 1 + 4;
 const PLAINTEXT_HEADER_LEN: usize = 1 + 4 + 4;
 const FLAG_COMPRESSED: u8 = 1;
-const AAD_LABEL: &[u8] = b"oxidrive chunk v1";
+const AAD_LABEL: &[u8] = b"oxidrive chunk v2";
 
-/// The keys one collection epoch needs for its chunks, derived once and reused.
+/// The keys one file's chunks need, derived once from its [`FileKey`] and reused.
 pub struct ChunkKeys {
     data: DataKey,
     id: IdKey,
@@ -41,13 +44,14 @@ pub struct ChunkKeys {
 }
 
 impl ChunkKeys {
-    /// Derives the chunk keys of a collection key.
+    /// Derives the chunk keys of one file. `epoch` is the collection key epoch the file's
+    /// record is written under; it goes into the object header and AAD.
     #[must_use]
-    pub fn new(collection: &CollectionKey) -> Self {
+    pub fn new(file: &FileKey, epoch: u32) -> Self {
         Self {
-            data: collection.data(),
-            id: collection.id(),
-            epoch: collection.epoch(),
+            data: file.data(),
+            id: file.id(),
+            epoch,
         }
     }
 
@@ -245,7 +249,7 @@ mod tests {
     }
 
     fn keys(seed: u8, epoch: u32) -> ChunkKeys {
-        ChunkKeys::new(&CollectionKey::generate(&mut rng(seed), epoch))
+        ChunkKeys::new(&FileKey::generate(&mut rng(seed)), epoch)
     }
 
     fn random_bytes(seed: u8, len: usize) -> Vec<u8> {
@@ -321,6 +325,19 @@ mod tests {
         );
     }
 
+    /// Chunk IDs are per-file ID spaces (DR-121): the same bytes in two files get unrelated
+    /// IDs, and one file's keys open none of the other's objects.
+    #[test]
+    fn files_have_separate_chunk_id_spaces() {
+        let (a, b) = (keys(12, 1), keys(13, 1));
+        assert_ne!(a.chunk_id(b"same"), b.chunk_id(b"same"));
+        let sealed = seal_chunk(&a, &mut rng(14), &COLLECTION, b"same").unwrap();
+        assert_eq!(
+            open_chunk(&b, &COLLECTION, &sealed.id, &sealed.object),
+            Err(ChunkError::Crypto(CryptoError::Decrypt))
+        );
+    }
+
     #[test]
     fn objects_are_bound_to_collection_id_and_epoch() {
         let keys = keys(9, 4);
@@ -357,10 +374,16 @@ mod tests {
             Err(ChunkError::Malformed)
         );
         let mut future = sealed.object.clone();
-        future[0] = 2;
+        future[0] = FORMAT_VERSION + 1;
         assert_eq!(
             object_epoch(&future),
-            Err(ChunkError::UnsupportedVersion(2))
+            Err(ChunkError::UnsupportedVersion(FORMAT_VERSION + 1))
+        );
+        let mut format_1 = sealed.object.clone();
+        format_1[0] = 1;
+        assert_eq!(
+            object_epoch(&format_1),
+            Err(ChunkError::UnsupportedVersion(1))
         );
         let mut unknown_suite = sealed.object.clone();
         unknown_suite[1] = 9;

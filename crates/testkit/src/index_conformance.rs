@@ -13,9 +13,10 @@ use oxisoft_drive_core::{
     RemoteKind, RemoteNode, Stat,
 };
 use oxisoft_drive_crypto::hash::Digest;
+use oxisoft_drive_crypto::keys::FileKey;
 use oxisoft_drive_proto::api::Head;
 use oxisoft_drive_proto::{
-    ChunkId, ChunkRef, CommitHash, ContentHash, DeviceId, Name, NodeId, Version,
+    ChunkId, ChunkRef, CommitHash, ContentHash, DeviceId, Name, NodeId, RecordKey, Version,
 };
 
 /// Generates one `#[tokio::test]` per case, each on a fresh index made by `$fresh`: an async
@@ -106,6 +107,9 @@ fn remote(n: u8, kind: RemoteKind) -> RemoteEntry {
             version: version(u64::from(n) * 10),
         },
         file,
+        // Index stores keep each node's key (DR-121); a tombstone keeps the old one too.
+        key: Some(RecordKey::file(&FileKey::from_record_bytes([n; 32]))),
+        key_gen: u32::from(n),
     }
 }
 
