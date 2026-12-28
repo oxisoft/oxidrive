@@ -1102,3 +1102,189 @@ async fn inbox_sessions_do_not_authenticate_full_routes() {
     let caller = f.service.authenticate("full-token").await.unwrap();
     assert_eq!((caller.account, caller.device), (f.account, device));
 }
+
+/// The photo inbox end to end on the service (DR-123): a device grants an inbox key, signs
+/// in with it, opens an item and uploads exactly its declared chunks; the inbox session gets
+/// nothing else; a full session lists and deletes the item; revoking the device ends it.
+#[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one story, step by step")]
+async fn photo_inbox_write_only_flow() {
+    use oxisoft_drive_crypto::keys::{AccountKemKey, FileKey};
+    use oxisoft_drive_crypto::sign::{SignContext, SigningKey};
+    use oxisoft_drive_proto::{
+        DeviceId, INBOX_FORMAT, InboxGrant, InboxItem, InboxKind, InboxPayload, InboxTarget,
+        auth_message,
+    };
+    let mut f = Fixture::new().await;
+    let origin = "https://drive.example.com";
+    let phone = DeviceId::from_key(&f.devices[0].verifying_key());
+    let caller = oxisoft_drive_server::Caller {
+        account: f.account,
+        device: phone,
+    };
+    let inbox_key = SigningKey::generate(&mut f.rng);
+    let grant = InboxGrant {
+        format: INBOX_FORMAT,
+        account: f.account,
+        device: phone,
+        inbox_key: inbox_key.verifying_key(),
+        collection: f.collection,
+        issued_ms: 1,
+    };
+    // Only the granting device itself may hand in its grant.
+    let other = oxisoft_drive_server::Caller {
+        account: f.account,
+        device: DeviceId::from_key(&f.devices[1].verifying_key()),
+    };
+    let signed_grant = Signed::sign(f.devices[0].signing_key(), &grant);
+    assert!(invalid(
+        f.service.put_inbox_grant(other, &signed_grant).await
+    ));
+    // Signed by another device's key: refused.
+    let forged = Signed::sign(f.devices[1].signing_key(), &grant);
+    assert!(invalid(f.service.put_inbox_grant(caller, &forged).await));
+    let serial = f
+        .service
+        .put_inbox_grant(caller, &signed_grant)
+        .await
+        .unwrap();
+
+    // Sign-in: the device key does not work for the inbox, the inbox key does.
+    let challenge = f.service.challenge(phone).await.unwrap();
+    let wrong = f.devices[0].signing_key().sign(
+        SignContext::InboxAuth,
+        &auth_message(origin, &challenge.nonce, phone),
+    );
+    assert!(matches!(
+        f.service
+            .inbox_sign_in(phone, &challenge.nonce, &wrong, origin)
+            .await,
+        Err(ServiceError::Unauthorized)
+    ));
+    let challenge = f.service.challenge(phone).await.unwrap();
+    let full_context = inbox_key.sign(
+        SignContext::AuthChallenge,
+        &auth_message(origin, &challenge.nonce, phone),
+    );
+    assert!(matches!(
+        f.service
+            .inbox_sign_in(phone, &challenge.nonce, &full_context, origin)
+            .await,
+        Err(ServiceError::Unauthorized)
+    ));
+    let challenge = f.service.challenge(phone).await.unwrap();
+    let answer = inbox_key.sign(
+        SignContext::InboxAuth,
+        &auth_message(origin, &challenge.nonce, phone),
+    );
+    let session = f
+        .service
+        .inbox_sign_in(phone, &challenge.nonce, &answer, origin)
+        .await
+        .unwrap();
+    // The inbox token is no full session, and a full route's check refuses it.
+    assert!(matches!(
+        f.service.authenticate(&session.token).await,
+        Err(ServiceError::Unauthorized)
+    ));
+    let inbox = f.service.authenticate_inbox(&session.token).await.unwrap();
+    assert_eq!(
+        (inbox.account, inbox.device, inbox.collection, inbox.grant),
+        (f.account, phone, f.collection, serial)
+    );
+    assert!(f.service.inbox_quota(inbox).await.unwrap() > 0);
+
+    // An item with two chunks.
+    let (a, a_object) = f.chunk(b"photo part a");
+    let (b, b_object) = f.chunk(b"photo part b");
+    let (stray, stray_object) = f.chunk(b"not declared");
+    let kem = AccountKemKey::generate(&mut f.rng);
+    let mut payload = InboxPayload::new(
+        &FileKey::generate(&mut f.rng),
+        Name::new("IMG_0001.HEIC").unwrap(),
+        InboxKind::Photo,
+        24,
+        1,
+    );
+    payload.chunks = vec![ChunkRef { id: a, len: 12 }, ChunkRef { id: b, len: 12 }];
+    let target = InboxTarget {
+        account: f.account,
+        collection: f.collection,
+        device: phone,
+        kem_epoch: 0,
+        chunk_epoch: 0,
+    };
+    let item = InboxItem::seal(&target, &kem.public_key(), &payload, &mut f.rng, 1).unwrap();
+    // Signed by the device key instead of the inbox key: refused.
+    let bad = Signed::sign(f.devices[0].signing_key(), &item);
+    assert!(invalid(f.service.create_inbox_item(inbox, &bad).await));
+    let signed_item = Signed::sign(&inbox_key, &item);
+    let id = f
+        .service
+        .create_inbox_item(inbox, &signed_item)
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.service.create_inbox_item(inbox, &signed_item).await,
+        Err(ServiceError::Conflict(None))
+    ));
+    assert!(matches!(
+        f.service
+            .put_inbox_chunk(inbox, id, stray, &stray_object)
+            .await,
+        Err(ServiceError::BadLease)
+    ));
+    assert!(
+        !f.service
+            .put_inbox_chunk(inbox, id, a, &a_object)
+            .await
+            .unwrap()
+    );
+    // Not listed while open.
+    let open = f
+        .service
+        .inbox_items(caller, f.collection, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(open, Vec::new());
+    assert!(
+        f.service
+            .put_inbox_chunk(inbox, id, b, &b_object)
+            .await
+            .unwrap()
+    );
+    let listed = f
+        .service
+        .inbox_items(caller, f.collection, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].item.item, id);
+    let stored: Signed<InboxGrant> = minicbor::decode(&listed[0].grant).unwrap();
+    assert_eq!(stored.hash(), signed_grant.hash());
+    // A complete item takes no more uploads.
+    assert!(matches!(
+        f.service.put_inbox_chunk(inbox, id, a, &a_object).await,
+        Err(ServiceError::NotFound)
+    ));
+    f.service
+        .delete_inbox_item(caller, f.collection, id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.service.delete_inbox_item(caller, f.collection, id).await,
+        Err(ServiceError::NotFound)
+    ));
+
+    // Revoking the phone ends its inbox session at once.
+    let certificates = vec![f.certificate(1)];
+    let list = f.list(2, &certificates, &[0]);
+    f.service
+        .put_device_list(f.account, Some(1), &list, &certificates)
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.service.authenticate_inbox(&session.token).await,
+        Err(ServiceError::Unauthorized)
+    ));
+}

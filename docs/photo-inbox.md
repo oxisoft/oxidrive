@@ -189,6 +189,16 @@ break).
    name their grant, are open while `expires_ms` is set and complete once every declared chunk
    is stored; inbox chunk references count as live for garbage marking, listing and forgetting;
    purging a collection drops its grants and items.
-4. server: scoped sessions, inbox routes, quota, lease, events.
+4. server: scoped sessions, inbox routes, quota, lease, events. Service part done in session 5
+   (`crates/server/src/service/inbox.rs`): `put_inbox_grant` (full session of the granting
+   device, verified against its certificate and the current list), `inbox_sign_in` (InboxAuth over
+   the challenge with the active grant's key, session capped at 24 h), `authenticate_inbox` (looks
+   the active grant up on every call, so a replaced grant or a revoked device ends the session at
+   once), `create_inbox_item` (verified against the active grant, lease = upload lease),
+   `put_inbox_chunk` (declared chunks of an open item of this device only; returns completion for
+   the event), `inbox_quota`, `inbox_items` + `delete_inbox_item` for full sessions; garbage
+   collection drops expired open items. Routes take the item in the path:
+   `PUT /v1/inbox/items/{item}/chunks/{chunk}` (session 6, with `GET/DELETE
+   /v1/collections/{c}/inbox[/{item}]` and the `inbox` event).
 5. client + core: uploader (locked side) and claimer, deterministic node IDs.
 6. sim, threat-model update, mutants, PR green on 3 OSes, merge.

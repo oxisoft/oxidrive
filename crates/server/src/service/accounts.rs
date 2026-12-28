@@ -54,11 +54,11 @@ pub(super) fn stored_envelope(envelope: &Envelope) -> Result<StoredEnvelope, Ser
 }
 
 /// The key under which a secret (an invite code, a session token) is stored.
-fn secret_hash(secret: &str) -> [u8; 32] {
+pub(super) fn secret_hash(secret: &str) -> [u8; 32] {
     *hash::hash(secret.as_bytes()).as_bytes()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes
         .iter()
         .fold(String::with_capacity(2 * bytes.len()), |mut out, byte| {
@@ -75,7 +75,7 @@ where
     C: Clock,
     R: CryptoRng + Send,
 {
-    fn random<const N: usize>(&self) -> [u8; N] {
+    pub(super) fn random<const N: usize>(&self) -> [u8; N] {
         let mut bytes = [0; N];
         self.rng
             .lock()
@@ -85,7 +85,7 @@ where
     }
 
     /// An account's current device list, as verified with its key.
-    async fn current_list(
+    pub(super) async fn current_list(
         &self,
         account: AccountId,
         key: &VerifyingKey,

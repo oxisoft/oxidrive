@@ -20,6 +20,6 @@ pub use api::{Api, ApiConfig, Deps, RateLimits, ServiceOf, With};
 
 pub use blob::{BlobError, BlobKey, BlobOp, BlobStore, ChunkBytes, FsBlobStore, MemBlobStore};
 pub use service::{
-    AccountSummary, Caller, Clock, FsckReport, GcReport, RestoreReport, Service, ServiceError,
-    Settings, SystemClock,
+    AccountSummary, Caller, Clock, FsckReport, GcReport, InboxCaller, RestoreReport, Service,
+    ServiceError, Settings, SystemClock,
 };
