@@ -2,9 +2,8 @@
 //! "Rotation"): every live folder gets a new `NodeKey` and every live file a new `FileKey`,
 //! and its record is rewritten (metadata only) under its parent's new key.
 //!
-//! A record's `key_gen` is the collection key epoch of the rotation that made its key (`0` =
-//! made before any rotation, treated as the first epoch). A node needs rotating while its
-//! `key_gen` is older than the collection's newest epoch.
+//! A record's `key_gen` is the collection key epoch current when its key was made. A node
+//! needs rotating while its `key_gen` is older than the collection's newest epoch.
 //!
 //! **Top-down, always.** A child record is sealed under its parent folder's key. Sealing a
 //! rewritten child under a parent key the revoked device still holds would hand it the child's
@@ -37,10 +36,12 @@ pub struct RotatedNode {
     pub payload: NodePayload,
 }
 
-/// Whether `entry`'s key predates the rotation to `epoch`.
+/// Whether `entry`'s key predates the rotation to `epoch`. A key made at epoch `e` has
+/// `key_gen = e`; a collection may start at epoch 0, so `0` is an epoch like any other (reading
+/// it as "the first epoch" would leave every record of a collection started at 0 unrotated
+/// by the first rotation to 1).
 const fn stale(entry: &RemoteEntry, epoch: u32) -> bool {
-    let made = if entry.key_gen == 0 { 1 } else { entry.key_gen };
-    made < epoch
+    entry.key_gen < epoch
 }
 
 const fn live(entry: &RemoteEntry) -> bool {

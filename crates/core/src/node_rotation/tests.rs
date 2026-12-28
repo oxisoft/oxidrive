@@ -128,12 +128,14 @@ fn assert_top_down(state: &RemoteState, batch: &[RotatedNode], epoch: u32) {
 #[test]
 fn nothing_is_pending_at_the_first_epoch_or_after_a_finished_rotation() {
     let state = tree();
-    // key_gen 0 = made at the first epoch, before any rotation.
-    assert!(!node_rotation_pending(&state, 1));
+    // Every key of the tree was made at epoch 0, where the collection started.
+    assert!(!node_rotation_pending(&state, 0));
     assert_eq!(
-        rotate_node_keys(&state, 1, 100, counter(), &mut rot_rng()),
+        rotate_node_keys(&state, 0, 100, counter(), &mut rot_rng()),
         Vec::<RotatedNode>::new()
     );
+    // 0 is an ordinary epoch: the first rotation (to 1) rewrites everything made at 0.
+    assert!(node_rotation_pending(&state, 1));
     assert!(node_rotation_pending(&state, 2));
 }
 

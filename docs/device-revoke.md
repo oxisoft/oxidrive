@@ -198,8 +198,23 @@ a key the revoked device holds. Tombstones and nodes under a deleted folder are 
 Files keep their chunks through `FileInfo.sealed` (`docs/node-keys.md`, "Rotation"). Tests
 (`crates/core/src/node_rotation/tests.rs`): full rotation, every limit 1..6 resumes to completion,
 already-rotated nodes skipped, chunk seal kept across two rotations, the old root and folder keys
-open none of the rewritten records, random trees (proptest). Wiring it into the engine's sync
-pass (pending check, batches, `KeyEpochMoved` retry) is the next step (s8b).
+open none of the rewritten records, random trees (proptest).
+
+The engine runs it at the start of every sync pass, right after fetching new commits and before
+scanning (`Engine::rotate_nodes`, `crates/core/src/engine.rs`): while `node_rotation_pending` holds
+at the current epoch it commits batches of up to 1000 records like any upload (bounded commits,
+compare-and-swap; a lost race fetches and starts the pass again). An index entry that matched the
+committed record moves to the rewritten version, so reconcile sees no remote edit and nothing is
+downloaded again; an entry still behind a remote edit keeps its old version, so that edit still
+downloads. `key_gen` is the epoch current when a key was made and `0` is an ordinary epoch, so a
+collection started at epoch 0 is fully rewritten by its first rotation. New keys come in through
+`Engine::update_keys` (keys + trusted devices): the caller hands them in after it verified a
+rotation, or after a commit came back with `KeyEpochMoved`, and syncs again. Tests
+(`crates/testkit/tests/engine.rs`): `a_key_rotation_rewrites_every_record_and_old_chunks_stay_readable`
+(every record rewritten without a local change or a retry, index in step, the next sync idle, a
+second device commits nothing, a device joining afterwards downloads the old chunks through the
+seal, the next edit uploads under the new epoch and drops the seal) and
+`a_rotation_waits_for_a_pending_remote_edit_to_download`.
 
 **Resumable.** Any trusted device can finish a rotation another one began (the issuer may
 crash or go offline). A rotation is pending while the newest device list revoking someone has

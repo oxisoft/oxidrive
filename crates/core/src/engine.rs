@@ -25,6 +25,7 @@ use oxisoft_drive_proto::{
 
 use crate::error::EngineError;
 use crate::model::{BaseEntry, BaseKind, LocalEntry, LocalTree, RemoteKind, Stat};
+use crate::node_rotation::{node_rotation_pending, rotate_node_keys};
 use crate::path::RelPath;
 use crate::plan::{Conflict, Pause, Plan, Skipped, Step};
 use crate::reconcile::{MassDeleteBrake, Options, reconcile};
@@ -254,6 +255,9 @@ where
                 )
                 .await?;
             self.commit_index(txn).await?;
+            if !self.rotate_nodes(&mut report).await? {
+                continue;
+            }
 
             let marker_present = self.fs.stat(&marker_path()).await?.is_some();
             let id_key = self.config.keys.current().id();
@@ -287,6 +291,68 @@ where
             }
         }
         Err(EngineError::TooManyRetries)
+    }
+
+    /// Replaces the collection keys and trusted devices after a key rotation (or after a
+    /// commit came back with [`crate::traits::ServerError::KeyEpochMoved`]: the caller
+    /// fetches and verifies the newer keys, hands them in, and syncs again).
+    pub fn update_keys(&mut self, keys: CollectionKeys, trusted: BTreeMap<DeviceId, VerifyingKey>) {
+        self.config.keys = keys;
+        self.config.trusted = trusted;
+    }
+
+    /// Finishes a pending node-key rotation to the current epoch (docs/device-revoke.md §4,
+    /// step 5) before anything else is planned: rewrites every stale record top-down in
+    /// bounded commits, each record under its parent's new key. The index entries of synced
+    /// nodes move to the rewritten versions (same path and content), so reconcile does not
+    /// mistake the rewrite for a remote edit. Returns `false` if a commit lost a race.
+    async fn rotate_nodes(&mut self, report: &mut SyncReport) -> Result<bool, EngineError> {
+        let epoch = self.config.keys.current().epoch();
+        while node_rotation_pending(&self.remote, epoch) {
+            let device = DeviceId::from_key(&self.config.signing_key.verifying_key());
+            let mut counter = self.state.counter;
+            let batch = rotate_node_keys(
+                &self.remote,
+                epoch,
+                MAX_RECORDS,
+                || {
+                    counter += 1;
+                    Version { device, counter }
+                },
+                &mut self.rng,
+            );
+            self.state.counter = counter;
+            if batch.is_empty() {
+                break;
+            }
+            let pending = batch
+                .into_iter()
+                .map(|rotated| {
+                    // Only an entry in step with the committed record follows the rewrite;
+                    // one behind it keeps its old version, so the remote edit it has not
+                    // applied yet still shows.
+                    let base = self.state.base.get(&rotated.node).map(|entry| {
+                        if Some(entry.version) == rotated.payload.base {
+                            BaseEntry {
+                                version: rotated.payload.version,
+                                ..entry.clone()
+                            }
+                        } else {
+                            entry.clone()
+                        }
+                    });
+                    Pending {
+                        node: rotated.node,
+                        payload: rotated.payload,
+                        base,
+                    }
+                })
+                .collect();
+            if !self.commit_uploads(pending, report).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Stores a transaction in the index, then mirrors it in memory.
