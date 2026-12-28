@@ -1886,6 +1886,23 @@ dependencies = [
 [[package]]
 name = "oxisoft-drive-daemon"
 version = "0.2.3"
+dependencies = [
+ "clap",
+ "oxisoft-drive-core",
+ "oxisoft-drive-crypto",
+ "oxisoft-drive-proto",
+ "rand_chacha 0.10.1",
+ "rand_core 0.10.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
 
 [[package]]
 name = "oxisoft-drive-it"

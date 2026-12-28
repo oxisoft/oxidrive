@@ -9,5 +9,34 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[dependencies]
+clap.workspace = true
+oxisoft-drive-core.workspace = true
+oxisoft-drive-crypto.workspace = true
+oxisoft-drive-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt",
+  "signal",
+  "sync",
+  "time",
+] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rand_chacha.workspace = true
+rand_core.workspace = true
+# test-util: paused time for the scheduling tests.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util", "time"] }
+
 [lints]
 workspace = true

@@ -1,1 +1,14 @@
 //! oxidrive daemon and command-line interface: background sync for desktops and headless servers.
+//!
+//! `oxidrived` owns the config, the indexes and the keys; `oxidrive` sends it one request
+//! over a local socket ([`ipc`]) and prints the answer. Design: docs/client.md.
+
+pub mod cli;
+pub mod config;
+pub mod daemon;
+pub mod ipc;
+pub mod logs;
+pub mod pass;
+pub mod schedule;
+pub mod secrets;
+pub mod socket;
