@@ -46,6 +46,15 @@ pub enum EngineError {
     /// A photo without content: the server takes no inbox item without chunks.
     #[error("an empty photo can't go into the inbox")]
     EmptyPhoto,
+    /// A photo or video with more chunks than the server takes in one inbox item: it waits
+    /// for the normal sync on unlock instead (nothing was sent).
+    #[error("{chunks} chunks, the server takes at most {max} per inbox item")]
+    PhotoTooLarge {
+        /// Chunks the content was cut into.
+        chunks: usize,
+        /// The server's limit.
+        max: usize,
+    },
     /// Other devices kept committing first; try again later.
     #[error("gave up after repeated commit conflicts")]
     TooManyRetries,

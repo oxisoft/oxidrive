@@ -280,6 +280,16 @@ break).
    through `InboxUploader` (multi-chunk photo, recorded for the replay step); client test
    `the_uploader_sends_a_photo_over_an_inbox_session` runs the uploader over HTTPS and fetches
    every declared chunk with the full session.
-   Still open: large videos past the server's batch limit, re-chunking of epoch-moved items,
-   the unlock check of uploaded item IDs.
+   Session 13: large videos. An item declares at most the server's `max_batch` chunks (10 000
+   by default, about 10 GB at the 1 MiB average chunk). `InboxUploader::with_limits(limits from
+   GET /v1/info)` refuses a longer video locally after the ID pass and before any call
+   (`EngineError::PhotoTooLarge { chunks, max }`): it costs no quota and waits for the normal
+   sync on unlock; no splitting into several items (the claim would have to join them, and the
+   server would learn which items belong together). `POST /v1/inbox/items` gets its own body
+   limit sized from `max_batch` (128 bytes per declared chunk + 64 KiB), so an item at the batch
+   limit is never cut off by the 1 MiB small-body limit (at 14 000 chunks it was over 1 MiB);
+   unit test `an_item_at_the_batch_limit_fits_the_body_limit` encodes real sealed items of 1 to
+   40 000 chunks. Core test: one chunk over the limit is refused with nothing sent, exactly at
+   the limit uploads.
+   Still open: re-chunking of epoch-moved items, the unlock check of uploaded item IDs.
 6. sim, threat-model update, mutants, PR green on 3 OSes, merge.

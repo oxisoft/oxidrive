@@ -7,6 +7,7 @@ use std::task::{Context, Poll, Waker};
 use oxisoft_drive_chunking::{ChunkKeys, ChunkParams, open_chunk};
 use oxisoft_drive_crypto::keys::AccountKemKey;
 use oxisoft_drive_crypto::sign::{SigningKey, VerifyingKey};
+use oxisoft_drive_proto::api::Limits;
 use oxisoft_drive_proto::{
     AccountId, ChunkId, CollectionId, DeviceId, InboxItem, InboxItemId, InboxKind, InboxTarget,
     Name, Signed,
@@ -347,4 +348,50 @@ fn an_item_the_server_never_completes_is_an_error() {
     // Every chunk was still sent once.
     let item = inbox.item();
     assert_eq!(inbox.puts.lock().unwrap().len(), item.chunks.len());
+}
+
+#[test]
+fn a_video_past_the_batch_limit_is_refused_before_anything_is_sent() {
+    let Setup { uploader, rng, .. } = setup();
+    let content = noise(5000, 9);
+    let photo_name = name("long.mov");
+    let photo = Photo {
+        name: &photo_name,
+        kind: InboxKind::Video,
+        mtime_ms: 0,
+        taken_ms: None,
+        content: &content,
+    };
+    // How many chunks this content makes, measured without a limit. The cuts depend on the
+    // fresh file key, so every upload below starts from the same RNG state.
+    let measure = FakeInbox::default();
+    ready(uploader.upload(&measure, &mut rng.clone(), photo, 1)).unwrap();
+    let chunks = measure.item().chunks.len();
+    assert!(chunks > 2, "several chunks");
+    let limits = |max_batch: usize| Limits {
+        max_object: 16 * 1024 * 1024,
+        max_commit: 4 * 1024 * 1024,
+        max_batch: u32::try_from(max_batch).unwrap(),
+    };
+
+    // One over the limit: refused, the server never hears of it.
+    let over = uploader.with_limits(limits(chunks - 1));
+    let inbox = FakeInbox::default();
+    let result = ready(over.upload(&inbox, &mut rng.clone(), photo, 2));
+    assert!(
+        matches!(
+            result,
+            Err(EngineError::PhotoTooLarge { chunks: c, max }) if c == chunks && max == chunks - 1
+        ),
+        "{result:?}"
+    );
+    assert!(inbox.items.lock().unwrap().is_empty());
+    assert!(inbox.puts.lock().unwrap().is_empty());
+
+    // Exactly at the limit: uploaded.
+    let at = over.with_limits(limits(chunks));
+    let inbox = FakeInbox::default();
+    let uploaded = ready(at.upload(&inbox, &mut rng.clone(), photo, 3)).unwrap();
+    assert_eq!(inbox.item().chunks.len(), chunks);
+    assert!(uploaded.chunks_sent > 0);
 }

@@ -16,6 +16,7 @@ use oxisoft_drive_crypto::CryptoRng;
 use oxisoft_drive_crypto::kem::KemPublicKey;
 use oxisoft_drive_crypto::keys::FileKey;
 use oxisoft_drive_crypto::sign::SigningKey;
+use oxisoft_drive_proto::api::Limits;
 use oxisoft_drive_proto::{
     ChunkId, ChunkRef, InboxItem, InboxItemId, InboxKind, InboxPayload, InboxTarget, Name, Signed,
 };
@@ -55,6 +56,8 @@ pub struct InboxUploader {
     account_kem: KemPublicKey,
     inbox_key: SigningKey,
     chunk_params: ChunkParams,
+    /// Most chunks per item (the server's batch limit); `None` = not known, the server checks.
+    max_chunks: Option<usize>,
 }
 
 impl InboxUploader {
@@ -72,7 +75,17 @@ impl InboxUploader {
             account_kem,
             inbox_key,
             chunk_params,
+            max_chunks: None,
         }
+    }
+
+    /// Checks photos against the server's advertised limits (`GET /v1/info`) before anything
+    /// is sent: a video past the batch limit is refused locally, so it never costs quota for
+    /// chunks of an item the server would refuse.
+    #[must_use]
+    pub const fn with_limits(mut self, limits: Limits) -> Self {
+        self.max_chunks = Some(limits.max_batch as usize);
+        self
     }
 
     /// The target items go to.
@@ -87,7 +100,8 @@ impl InboxUploader {
     /// # Errors
     ///
     /// [`EngineError::EmptyPhoto`] for empty content (the server takes no item without
-    /// chunks), [`EngineError::Chunk`] or [`EngineError::Proto`] if the photo can't be sealed (too
+    /// chunks), [`EngineError::PhotoTooLarge`] past the server's batch limit (see
+    /// [`Self::with_limits`]; nothing is sent), [`EngineError::Chunk`] or [`EngineError::Proto`] if the photo can't be sealed (too
     /// large), [`EngineError::Server`] if the server refuses or can't be reached, and
     /// [`ServerError::Rejected`] if the server doesn't call the item complete after its last
     /// chunk.
@@ -125,6 +139,14 @@ impl InboxUploader {
                     .map_err(|_| ServerError::Rejected("chunk over 4 GiB".into()))?,
             });
             ranges.push(range);
+        }
+        if let Some(max) = self.max_chunks
+            && payload.chunks.len() > max
+        {
+            return Err(EngineError::PhotoTooLarge {
+                chunks: payload.chunks.len(),
+                max,
+            });
         }
         let item = InboxItem::seal(&self.target, &self.account_kem, &payload, rng, now_ms)?;
         let signed = Signed::sign(&self.inbox_key, &item);
