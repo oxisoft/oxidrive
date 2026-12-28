@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE inbox_grants SET active = 0 WHERE account = ? AND device = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "ae395f726e2a727a4d1a25215922a4a4777989ba0d62d85c391acc259dc4f68b"
+}

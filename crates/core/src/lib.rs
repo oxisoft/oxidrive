@@ -8,6 +8,7 @@
 
 mod engine;
 mod error;
+mod inbox;
 mod model;
 mod names;
 mod path;
@@ -17,8 +18,12 @@ mod remote;
 mod scan;
 mod traits;
 
-pub use engine::{ConflictTag, Engine, EngineConfig, IgnoreRule, SyncReport};
+pub use engine::{
+    ClaimReport, ConflictTag, Engine, EngineConfig, IgnoreRule, InboxAuthority, SyncReport,
+    UploadCheck,
+};
 pub use error::EngineError;
+pub use inbox::{Claim, InboxUploader, Photo, Uploaded, check_item, claim_item, item_node};
 pub use model::{
     Base, BaseEntry, BaseKind, LocalEntry, LocalTree, RemoteKind, RemoteNode, RemoteTree, Stat,
     TreeError, remote_paths,
@@ -30,6 +35,6 @@ pub use reconcile::{FsRules, MassDeleteBrake, Options, reconcile};
 pub use remote::{CollectionKeys, FileMeta, RemoteEntry, RemoteState};
 pub use scan::{ENGINE_DIR, MARKER, Scan, content_hash, is_engine_path, marker_path, scan};
 pub use traits::{
-    Clock, DirEntry, DirList, FileSystem, FsEntry, FsError, IndexError, IndexState, IndexStore,
-    IndexTxn, ServerApi, ServerError, TempId,
+    Clock, DirEntry, DirList, FileSystem, FsEntry, FsError, InboxClaimApi, InboxUploadApi,
+    IndexError, IndexState, IndexStore, IndexTxn, ServerApi, ServerError, TempId,
 };

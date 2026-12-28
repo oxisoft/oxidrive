@@ -10,10 +10,13 @@
 //! by the frozen verifying key and the IETF example key test in `sign.rs` (DR-120).
 
 use oxisoft_drive_crypto::hash::{self, KeyedHasher};
-use oxisoft_drive_crypto::kem::{self, WrapContext};
-use oxisoft_drive_crypto::keys::{AccountKey, CollectionKey, DeviceIdentity, FileKey, NodeKey};
+use oxisoft_drive_crypto::kem::{self, SealContext, WrapContext};
+use oxisoft_drive_crypto::keys::{
+    AccountKemKey, AccountKey, CollectionKey, DeviceIdentity, FileKey, NodeKey,
+};
 use oxisoft_drive_crypto::pairing::PairingSecret;
 use oxisoft_drive_crypto::recovery::RecoveryKey;
+use oxisoft_drive_crypto::sign::SigningKey;
 use oxisoft_drive_crypto::sign::{ED25519_SIGNATURE_LEN, SignContext};
 use oxisoft_drive_crypto::{CryptoError, aead};
 use std::fmt::Write as _;
@@ -266,6 +269,76 @@ const FROZEN_NODE_KEYS: [(&str, &str); 9] = [
 fn node_key_formats_are_frozen() {
     let actual = node_key_outputs().unwrap();
     let expected: Vec<(&str, String)> = FROZEN_NODE_KEYS
+        .iter()
+        .map(|(name, digest)| (*name, (*digest).to_owned()))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+/// Photo inbox (DR-123, docs/photo-inbox.md): the account KEM key, a payload sealed to it and an
+/// inbox key's item signature. Own seed, so the older vectors' RNG stream stays unchanged.
+fn inbox_outputs() -> Result<Vec<(&'static str, String)>, CryptoError> {
+    let mut rng = rng(0x23);
+    let account_kem = AccountKemKey::generate(&mut rng);
+    let inbox_key = SigningKey::generate(&mut rng);
+    let sealed = kem::seal_to(
+        &mut rng,
+        &account_kem.public_key(),
+        SealContext::InboxItem,
+        b"inbox aad",
+        b"inbox payload",
+    )?;
+    let signature = inbox_key.sign(SignContext::InboxItem, &sealed);
+    let opened = kem::open_with(
+        account_kem.secret_key(),
+        SealContext::InboxItem,
+        b"inbox aad",
+        &sealed,
+    )?;
+    assert_eq!(&*opened, b"inbox payload");
+    inbox_key
+        .verifying_key()
+        .verify(SignContext::InboxItem, &sealed, &signature)?;
+    Ok(vec![
+        (
+            "account kem public key",
+            fingerprint(&account_kem.public_key().to_bytes()),
+        ),
+        (
+            "inbox verifying key",
+            fingerprint(&inbox_key.verifying_key().to_bytes()),
+        ),
+        ("sealed inbox payload", fingerprint(&sealed)),
+        (
+            "inbox item signature, ed25519 half",
+            fingerprint(&signature.to_bytes()[..ED25519_SIGNATURE_LEN]),
+        ),
+    ])
+}
+
+const FROZEN_INBOX: [(&str, &str); 4] = [
+    (
+        "account kem public key",
+        "34b79c05873958c35a36f1c6108afcb81324f944521aec39580c1034801070cc",
+    ),
+    (
+        "inbox verifying key",
+        "16db080250d782eff2aa6cb931b14458fc4c4e4b3aac047edeaf87f7e283f0e7",
+    ),
+    (
+        "sealed inbox payload",
+        "fa24d534633768f52542414c281b92d52e5b6600908810d59a266ee48c8d24c5",
+    ),
+    (
+        "inbox item signature, ed25519 half",
+        "baa90fd7ae0e04e27c59459bb66fc8b2d630a334805a592095557a015ea0165a",
+    ),
+];
+
+#[test]
+fn inbox_formats_are_frozen() {
+    let actual = inbox_outputs().unwrap();
+    let expected: Vec<(&str, String)> = FROZEN_INBOX
         .iter()
         .map(|(name, digest)| (*name, (*digest).to_owned()))
         .collect();

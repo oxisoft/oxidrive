@@ -1,0 +1,77 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT grant_serial, device, signed, created_ms, expires_ms FROM inbox_items\n             WHERE collection = $1 AND item = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "grant_serial",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "grant_serial"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "device",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "device"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "signed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "signed"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "created_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "created_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "expires_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "expires_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "55defa5b6827d14f3186be7d60eb707a81983eb709844305f6ecb1555b48640a"
+}

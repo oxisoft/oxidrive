@@ -127,6 +127,11 @@ random_id!(
     LeaseId
 );
 random_id!(
+    /// One item in a collection's photo inbox (DR-123), chosen at random by the uploading
+    /// device. The claimed node's ID is derived from it ([`crate::inbox_node_id`]).
+    InboxItemId
+);
+random_id!(
     /// One device. Derived from its signing key (decision P4), so an ID can't be paired with
     /// another key; see [`DeviceId::from_key`].
     DeviceId

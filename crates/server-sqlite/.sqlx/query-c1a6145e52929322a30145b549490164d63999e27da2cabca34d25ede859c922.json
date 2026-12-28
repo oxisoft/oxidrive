@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE chunks SET garbage_ms = ?\n             WHERE garbage_ms IS NULL\n               AND NOT EXISTS (SELECT 1 FROM record_chunks rc\n                               WHERE rc.collection = chunks.collection\n                                 AND rc.chunk = chunks.chunk)\n               AND NOT EXISTS (SELECT 1 FROM inbox_chunks ic\n                               WHERE ic.collection = chunks.collection\n                                 AND ic.chunk = chunks.chunk)\n               AND NOT EXISTS (SELECT 1 FROM lease_chunks lc JOIN leases l ON l.id = lc.lease\n                               WHERE l.collection = chunks.collection\n                                 AND lc.chunk = chunks.chunk AND l.expires_ms > ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "c1a6145e52929322a30145b549490164d63999e27da2cabca34d25ede859c922"
+}

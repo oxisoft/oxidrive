@@ -13,8 +13,10 @@ name = "oxidrive-sim"
 path = "src/main.rs"
 
 [dependencies]
+oxisoft-drive-chunking.workspace = true
 oxisoft-drive-client.workspace = true
 oxisoft-drive-core.workspace = true
+oxisoft-drive-crypto.workspace = true
 oxisoft-drive-proto.workspace = true
 oxisoft-drive-testkit = { path = "../testkit" }
 rand_chacha.workspace = true

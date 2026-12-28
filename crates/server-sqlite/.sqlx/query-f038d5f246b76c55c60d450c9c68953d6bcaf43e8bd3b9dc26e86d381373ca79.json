@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT ic.chunk FROM inbox_chunks ic\n             WHERE ic.collection = ? AND ic.item = ?\n               AND NOT EXISTS (SELECT 1 FROM chunks ch\n                               WHERE ch.collection = ic.collection AND ch.chunk = ic.chunk)\n             ORDER BY ic.chunk",
+  "describe": {
+    "columns": [
+      {
+        "name": "chunk",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "inbox_chunks",
+            "name": "chunk"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f038d5f246b76c55c60d450c9c68953d6bcaf43e8bd3b9dc26e86d381373ca79"
+}

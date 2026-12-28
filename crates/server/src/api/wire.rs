@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use oxisoft_drive_proto::api::{ErrorBody, ErrorCode, Head};
 
 use super::{Api, Deps};
-use crate::service::{Caller, ServiceError};
+use crate::service::{Caller, InboxCaller, ServiceError};
 
 /// The metadata content type.
 pub(crate) const CBOR: &str = "application/cbor";
@@ -246,6 +246,24 @@ impl<D: Deps> FromRequestParts<Arc<Api<D>>> for Authed {
         let token =
             bearer(parts).ok_or_else(|| ApiError::new(ErrorCode::Unauthorized, "sign in first"))?;
         let caller = api.service.authenticate(token).await?;
+        api.limiters.check_device(caller.device)?;
+        Ok(Self(caller))
+    }
+}
+
+/// A device signed in with its inbox key (an inbox-scoped session), within its rate limit.
+/// Only the inbox write routes take it; a full session is refused here, as an inbox session
+/// is refused by [`Authed`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InboxAuthed(pub InboxCaller);
+
+impl<D: Deps> FromRequestParts<Arc<Api<D>>> for InboxAuthed {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, api: &Arc<Api<D>>) -> Result<Self, ApiError> {
+        let token =
+            bearer(parts).ok_or_else(|| ApiError::new(ErrorCode::Unauthorized, "sign in first"))?;
+        let caller = api.service.authenticate_inbox(token).await?;
         api.limiters.check_device(caller.device)?;
         Ok(Self(caller))
     }

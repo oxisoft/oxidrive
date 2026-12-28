@@ -28,6 +28,22 @@ pub use limits::RateLimits;
 const SMALL_BODY: usize = 1024 * 1024;
 /// Room for the CBOR framing around a commit.
 const COMMIT_FRAMING: usize = 64 * 1024;
+/// Upper bound of one declared chunk in an encoded `Signed<InboxItem>`: its ID in the header
+/// (34 bytes of CBOR) and its `ChunkRef` in the sealed payload (at most 42, plus Padmé's at
+/// most 12 %), rounded up generously.
+const INBOX_BYTES_PER_CHUNK: usize = 128;
+/// Room for everything else in an inbox item: the KEM ciphertext, name, times, signature.
+const INBOX_ITEM_FRAMING: usize = 64 * 1024;
+
+/// Body limit of `POST /v1/inbox/items`: an item declaring `max_batch` chunks (the most the
+/// service takes) always fits, so a long video is refused by the service with a clear
+/// `TooLarge` past the batch limit and never by the body size below it.
+const fn inbox_item_body(max_batch: u32) -> usize {
+    (max_batch as usize)
+        .saturating_mul(INBOX_BYTES_PER_CHUNK)
+        .saturating_add(INBOX_ITEM_FRAMING)
+}
+
 /// How long any request may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -180,6 +196,26 @@ impl<D: Deps> Api<D> {
                 "/v1/collections/{collection}/heads",
                 get(handlers::attestations::<D>).post(handlers::attest::<D>),
             )
+            .route("/v1/inbox/grant", put(handlers::put_inbox_grant::<D>))
+            .route("/v1/inbox/session", post(handlers::inbox_session::<D>))
+            .route(
+                "/v1/inbox/items",
+                post(handlers::create_inbox_item::<D>)
+                    .layer(DefaultBodyLimit::max(inbox_item_body(limits.max_batch))),
+            )
+            .route(
+                "/v1/inbox/items/{item}/chunks/{chunk}",
+                put(handlers::put_inbox_chunk::<D>).layer(DefaultBodyLimit::max(object_body)),
+            )
+            .route("/v1/inbox/quota", get(handlers::inbox_quota::<D>))
+            .route(
+                "/v1/collections/{collection}/inbox",
+                get(handlers::inbox_items::<D>),
+            )
+            .route(
+                "/v1/collections/{collection}/inbox/{item}",
+                axum::routing::delete(handlers::delete_inbox_item::<D>),
+            )
             .route("/v1/events", get(handlers::events::<D>))
             .layer(DefaultBodyLimit::max(SMALL_BODY))
             .layer(TimeoutLayer::with_status_code(
@@ -187,5 +223,62 @@ impl<D: Deps> Api<D> {
                 REQUEST_TIMEOUT,
             ))
             .with_state(Arc::clone(self))
+    }
+}
+
+#[cfg(test)]
+mod inbox_body_tests {
+    use oxisoft_drive_crypto::keys::{AccountKemKey, FileKey};
+    use oxisoft_drive_crypto::sign::SigningKey;
+    use oxisoft_drive_proto::{
+        AccountId, ChunkId, ChunkRef, CollectionId, DeviceId, InboxItem, InboxKind, InboxPayload,
+        InboxTarget, Name, Signed,
+    };
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+
+    use super::inbox_item_body;
+
+    /// The encoded size of a real item declaring `chunks` chunks, with a long name.
+    fn encoded_item(chunks: u32) -> usize {
+        let mut rng = ChaCha20Rng::from_seed([0x51; 32]);
+        let kem = AccountKemKey::generate(&mut rng);
+        let file_key = FileKey::generate(&mut rng);
+        let name = Name::new(&"\u{1F4F7}".repeat(60)).unwrap();
+        let mut payload = InboxPayload::new(&file_key, name, InboxKind::Video, u64::MAX, i64::MAX);
+        payload.taken_ms = Some(i64::MAX);
+        for n in 0..chunks {
+            let mut id = [0xff; 32];
+            id[..4].copy_from_slice(&n.to_le_bytes());
+            payload.chunks.push(ChunkRef {
+                id: ChunkId(oxisoft_drive_crypto::hash::Digest::from_bytes(id)),
+                len: u32::MAX,
+            });
+        }
+        let target = InboxTarget {
+            account: AccountId::from_bytes([1; 16]),
+            collection: CollectionId::from_bytes([2; 16]),
+            device: DeviceId::from_bytes([3; 16]),
+            kem_epoch: u32::MAX,
+            chunk_epoch: u32::MAX,
+        };
+        let item =
+            InboxItem::seal(&target, &kem.public_key(), &payload, &mut rng, u64::MAX).unwrap();
+        let signed = Signed::sign(&SigningKey::generate(&mut rng), &item);
+        minicbor::to_vec(&signed).unwrap().len()
+    }
+
+    #[test]
+    fn an_item_at_the_batch_limit_fits_the_body_limit() {
+        for max_batch in [1, 1000, 10_000, 40_000] {
+            let size = encoded_item(max_batch);
+            assert!(
+                size <= inbox_item_body(max_batch),
+                "{max_batch} chunks: {size} bytes over {}",
+                inbox_item_body(max_batch)
+            );
+        }
+        // Without the route's own limit, a long video would hit the 1 MiB small-body limit.
+        assert!(encoded_item(14_000) > super::SMALL_BODY);
     }
 }

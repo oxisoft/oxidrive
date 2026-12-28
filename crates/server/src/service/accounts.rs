@@ -13,8 +13,8 @@ use oxisoft_drive_proto::{
     PairingId, Signed, auth_message,
 };
 use oxisoft_drive_server_store::{
-    MetaStore, NewAccount, PairingRow, SessionRow, StoreError, StoredCertificate, StoredDeviceList,
-    StoredEnvelope,
+    MetaStore, NewAccount, PairingRow, SessionRow, SessionScope, StoreError, StoredCertificate,
+    StoredDeviceList, StoredEnvelope,
 };
 use rand_core::Rng;
 
@@ -54,11 +54,11 @@ pub(super) fn stored_envelope(envelope: &Envelope) -> Result<StoredEnvelope, Ser
 }
 
 /// The key under which a secret (an invite code, a session token) is stored.
-fn secret_hash(secret: &str) -> [u8; 32] {
+pub(super) fn secret_hash(secret: &str) -> [u8; 32] {
     *hash::hash(secret.as_bytes()).as_bytes()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes
         .iter()
         .fold(String::with_capacity(2 * bytes.len()), |mut out, byte| {
@@ -75,7 +75,7 @@ where
     C: Clock,
     R: CryptoRng + Send,
 {
-    fn random<const N: usize>(&self) -> [u8; N] {
+    pub(super) fn random<const N: usize>(&self) -> [u8; N] {
         let mut bytes = [0; N];
         self.rng
             .lock()
@@ -85,7 +85,7 @@ where
     }
 
     /// An account's current device list, as verified with its key.
-    async fn current_list(
+    pub(super) async fn current_list(
         &self,
         account: AccountId,
         key: &VerifyingKey,
@@ -289,6 +289,7 @@ where
                     account,
                     device,
                     expires_ms,
+                    scope: SessionScope::Full,
                 },
             )
             .await?;
@@ -299,14 +300,17 @@ where
     ///
     /// # Errors
     ///
-    /// [`ServiceError::Unauthorized`] for an unknown or expired token;
-    /// [`ServiceError::Disabled`] for a disabled account.
+    /// [`ServiceError::Unauthorized`] for an unknown or expired token, or an inbox session's
+    /// (those only write to the photo inbox); [`ServiceError::Disabled`] for a disabled
+    /// account.
     pub async fn authenticate(&self, token: &str) -> Result<Caller, ServiceError> {
         let session = self
             .meta
             .session(secret_hash(token))
             .await?
-            .filter(|session| self.clock.now_ms() < session.expires_ms)
+            .filter(|session| {
+                session.scope == SessionScope::Full && self.clock.now_ms() < session.expires_ms
+            })
             .ok_or(ServiceError::Unauthorized)?;
         self.active_account(session.account).await?;
         Ok(Caller {

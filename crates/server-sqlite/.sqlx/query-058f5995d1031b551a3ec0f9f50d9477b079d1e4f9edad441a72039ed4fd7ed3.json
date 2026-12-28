@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM inbox_chunks WHERE (collection, item) IN\n                 (SELECT collection, item FROM inbox_items WHERE expires_ms <= ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "058f5995d1031b551a3ec0f9f50d9477b079d1e4f9edad441a72039ed4fd7ed3"
+}

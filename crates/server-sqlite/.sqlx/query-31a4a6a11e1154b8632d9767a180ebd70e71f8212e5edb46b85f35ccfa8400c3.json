@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT 1 AS \"one!: i64\" FROM inbox_grants\n             WHERE serial = ? AND collection = ? AND device = ? AND active = 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "one!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "31a4a6a11e1154b8632d9767a180ebd70e71f8212e5edb46b85f35ccfa8400c3"
+}

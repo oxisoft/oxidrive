@@ -7,8 +7,10 @@
 
 use std::future::Future;
 
-use oxisoft_drive_proto::api::{AppendResult, Commits, Head, Missing};
-use oxisoft_drive_proto::{ChunkId, CollectionId, Commit, LeaseId, Name, NodeId, Seq};
+use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, Missing};
+use oxisoft_drive_proto::{
+    ChunkId, CollectionId, Commit, InboxItem, InboxItemId, LeaseId, Name, NodeId, Seq, Signed,
+};
 
 use crate::model::{BaseEntry, Stat};
 use crate::path::RelPath;
@@ -198,6 +200,49 @@ pub trait ServerApi: Send + Sync {
         collection: CollectionId,
         id: ChunkId,
     ) -> impl Future<Output = Result<Vec<u8>, ServerError>> + Send;
+}
+
+/// The claiming side of the photo inbox (DR-123, docs/photo-inbox.md): what an unlocked
+/// device needs besides [`ServerApi`] to list complete inbox items and drop them after the
+/// claim commit. Full sessions only; the locked uploader never gets this.
+pub trait InboxClaimApi: ServerApi {
+    /// Complete items after `after` (the `created_ms` and ID of the last one seen), oldest
+    /// first, at most `limit`, each with its grant.
+    fn inbox_items(
+        &self,
+        collection: CollectionId,
+        after: Option<(u64, InboxItemId)>,
+        limit: u32,
+    ) -> impl Future<Output = Result<InboxItems, ServerError>> + Send;
+
+    /// Deletes a claimed item ([`ServerError::NotFound`] if it is gone already).
+    fn delete_inbox_item(
+        &self,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send;
+}
+
+/// The uploading side of the photo inbox (DR-123, docs/photo-inbox.md): the only calls a
+/// locked device's inbox session has. It can add items and their declared chunks, and read
+/// how many bytes are left; it can't list, read or delete anything.
+pub trait InboxUploadApi: Send + Sync {
+    /// Creates an item, declaring its chunks.
+    fn create_inbox_item(
+        &self,
+        item: &Signed<InboxItem>,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send;
+
+    /// Stores one declared chunk of an open item; whether the item is complete now.
+    fn put_inbox_chunk(
+        &self,
+        item: InboxItemId,
+        chunk: ChunkId,
+        object: Vec<u8>,
+    ) -> impl Future<Output = Result<bool, ServerError>> + Send;
+
+    /// Bytes the account may still store.
+    fn inbox_quota(&self) -> impl Future<Output = Result<u64, ServerError>> + Send;
 }
 
 /// Everything the index holds for one collection on one device.
@@ -408,6 +453,47 @@ impl<T: ServerApi> ServerApi for std::sync::Arc<T> {
         id: ChunkId,
     ) -> impl Future<Output = Result<Vec<u8>, ServerError>> + Send {
         (**self).get_chunk(collection, id)
+    }
+}
+
+impl<T: InboxClaimApi> InboxClaimApi for std::sync::Arc<T> {
+    fn inbox_items(
+        &self,
+        collection: CollectionId,
+        after: Option<(u64, InboxItemId)>,
+        limit: u32,
+    ) -> impl Future<Output = Result<InboxItems, ServerError>> + Send {
+        (**self).inbox_items(collection, after, limit)
+    }
+
+    fn delete_inbox_item(
+        &self,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send {
+        (**self).delete_inbox_item(collection, item)
+    }
+}
+
+impl<T: InboxUploadApi> InboxUploadApi for std::sync::Arc<T> {
+    fn create_inbox_item(
+        &self,
+        item: &Signed<InboxItem>,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send {
+        (**self).create_inbox_item(item)
+    }
+
+    fn put_inbox_chunk(
+        &self,
+        item: InboxItemId,
+        chunk: ChunkId,
+        object: Vec<u8>,
+    ) -> impl Future<Output = Result<bool, ServerError>> + Send {
+        (**self).put_inbox_chunk(item, chunk, object)
+    }
+
+    fn inbox_quota(&self) -> impl Future<Output = Result<u64, ServerError>> + Send {
+        (**self).inbox_quota()
     }
 }
 

@@ -24,8 +24,10 @@
 //! device brings back rightly gets a fresh key, which a timeline check can't tell apart.)
 
 mod http;
+mod inbox;
 
 pub use http::HttpBackend;
+pub use inbox::{InboxSummary, run_inbox};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};

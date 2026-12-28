@@ -4,8 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::limits::Class;
-use super::wire::{ApiError, Authed, Cbor, ClientIp, MaybeAuthed, OCTETS, body_bytes, hex_id};
+use super::wire::{
+    ApiError, Authed, Cbor, ClientIp, InboxAuthed, MaybeAuthed, OCTETS, body_bytes, hex_id,
+};
 use super::{Api, Deps, events};
+use crate::service::ServiceError;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::CONTENT_TYPE;
@@ -14,14 +17,16 @@ use oxisoft_drive_crypto::hash::Digest;
 use oxisoft_drive_crypto::suite::Suite;
 use oxisoft_drive_proto::api::{
     AccountCreated, AppendCommit, AppendResult, Challenge, ChallengeRequest, CollectionInfo,
-    Commits, CreateAccount, CreateCollection, Devices, ErrorCode, Event, Head, Keys, Missing,
-    MissingRequest, PROTOCOL_VERSION, PairingApproval, PairingCreated, PairingRequest,
-    PairingState, PatchCollection, PutDevices, PutKeys, Recovery, ServerInfo, Session,
-    SessionRequest,
+    Commits, CreateAccount, CreateCollection, Devices, ErrorCode, Event, Head, InboxChunkStored,
+    InboxItems, InboxListing, InboxQuota, Keys, Missing, MissingRequest, PROTOCOL_VERSION,
+    PairingApproval, PairingCreated, PairingRequest, PairingState, PatchCollection, PutDevices,
+    PutKeys, Recovery, ServerInfo, Session, SessionRequest,
 };
 use oxisoft_drive_proto::{
-    AccountId, ChunkId, CollectionId, HeadAttestation, LeaseId, PairingId, Seq, Signed,
+    AccountId, ChunkId, CollectionId, HeadAttestation, InboxGrant, InboxItem, InboxItemId, LeaseId,
+    PairingId, Seq, Signed,
 };
+use oxisoft_drive_server_store::StoreError;
 
 type ApiState<D> = State<Arc<Api<D>>>;
 type Result<T> = std::result::Result<T, ApiError>;
@@ -402,4 +407,138 @@ pub(crate) async fn events<D: Deps>(
 ) -> Response {
     let receiver = api.events.subscribe(caller.account);
     upgrade.on_upgrade(move |socket| events::forward(socket, receiver))
+}
+
+// ── photo inbox (docs/photo-inbox.md) ────────────────────────────────────────────────
+
+fn inbox_item_id(text: &str) -> Result<InboxItemId> {
+    hex_id(text).map(InboxItemId::from_bytes)
+}
+
+/// Takes the signed-in device's inbox grant (full session of that device).
+pub(crate) async fn put_inbox_grant<D: Deps>(
+    State(api): ApiState<D>,
+    Authed(caller): Authed,
+    Cbor(grant): Cbor<Signed<InboxGrant>>,
+) -> Result<Response> {
+    api.service.put_inbox_grant(caller, &grant).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+}
+
+/// Signs in with the inbox key over a challenge: an inbox-scoped session.
+pub(crate) async fn inbox_session<D: Deps>(
+    State(api): ApiState<D>,
+    ClientIp(client): ClientIp,
+    Cbor(request): Cbor<SessionRequest>,
+) -> Result<Cbor<Session>> {
+    api.limiters.check(Class::Auth, client)?;
+    let session = api
+        .service
+        .inbox_sign_in(
+            request.device,
+            &request.nonce,
+            &request.signature,
+            &api.config.origin,
+        )
+        .await?;
+    Ok(Cbor(session))
+}
+
+pub(crate) async fn create_inbox_item<D: Deps>(
+    State(api): ApiState<D>,
+    InboxAuthed(caller): InboxAuthed,
+    Cbor(item): Cbor<Signed<InboxItem>>,
+) -> Result<Response> {
+    api.service.create_inbox_item(caller, &item).await?;
+    Ok(axum::http::StatusCode::CREATED.into_response())
+}
+
+pub(crate) async fn put_inbox_chunk<D: Deps>(
+    State(api): ApiState<D>,
+    InboxAuthed(caller): InboxAuthed,
+    Path((item, chunk)): Path<(String, String)>,
+    request: Request,
+) -> Result<Cbor<InboxChunkStored>> {
+    let item = inbox_item_id(&item)?;
+    let chunk = ChunkId(Digest::from_bytes(hex_id(&chunk)?));
+    let object = body_bytes(request, &api, OCTETS).await?;
+    let complete = api
+        .service
+        .put_inbox_chunk(caller, item, chunk, &object)
+        .await?;
+    if complete {
+        api.events.publish(
+            caller.account,
+            Event::Inbox {
+                collection: caller.collection,
+            },
+        );
+    }
+    Ok(Cbor(InboxChunkStored { complete }))
+}
+
+pub(crate) async fn inbox_quota<D: Deps>(
+    State(api): ApiState<D>,
+    InboxAuthed(caller): InboxAuthed,
+) -> Result<Cbor<InboxQuota>> {
+    Ok(Cbor(InboxQuota {
+        bytes_left: api.service.inbox_quota(caller).await?,
+    }))
+}
+
+/// Complete items, oldest first; `?after_ms=T&after_item=ID` continues after a listed item,
+/// `?limit=N` caps the page.
+pub(crate) async fn inbox_items<D: Deps>(
+    State(api): ApiState<D>,
+    Authed(caller): Authed,
+    Path(collection): Path<String>,
+    request: Request,
+) -> Result<Cbor<InboxItems>> {
+    let collection = collection_id(&collection)?;
+    let query = request.uri().query();
+    let after = match (
+        query_number(query, "after_ms")?,
+        query_text(query, "after_item"),
+    ) {
+        (Some(created_ms), Some(item)) => Some((created_ms, inbox_item_id(item)?)),
+        (None, None) => None,
+        _ => {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "after_ms and after_item go together",
+            ));
+        }
+    };
+    let limit = u32::try_from(query_number(query, "limit")?.unwrap_or(1000)).unwrap_or(u32::MAX);
+    let listed = api
+        .service
+        .inbox_items(caller, collection, after, limit)
+        .await?;
+    let internal = |error: minicbor::decode::Error| {
+        ApiError::from(ServiceError::Store(StoreError::Corrupt(error.to_string())))
+    };
+    let items = listed
+        .into_iter()
+        .map(|listed| {
+            Ok(InboxListing {
+                created_ms: listed.item.created_ms,
+                item: minicbor::decode(&listed.item.signed).map_err(internal)?,
+                grant: minicbor::decode(&listed.grant).map_err(internal)?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Cbor(InboxItems { items }))
+}
+
+pub(crate) async fn delete_inbox_item<D: Deps>(
+    State(api): ApiState<D>,
+    Authed(caller): Authed,
+    Path((collection, item)): Path<(String, String)>,
+) -> Result<Response> {
+    let collection = collection_id(&collection)?;
+    let item = inbox_item_id(&item)?;
+    api.service
+        .delete_inbox_item(caller, collection, item)
+        .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }

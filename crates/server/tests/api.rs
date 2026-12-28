@@ -1552,6 +1552,247 @@ async fn limits<M: MetaStore + 'static>(mut f: Fixture<M>) {
     f.api.forget_idle_clients();
 }
 
+/// A fresh sign-in challenge for `device`.
+async fn challenge<M: MetaStore + 'static>(f: &Fixture<M>, device: DeviceId) -> [u8; 32] {
+    let request = ChallengeRequest { device };
+    f.call(Method::POST, "/v1/auth/challenge", None, Some(&request))
+        .await
+        .ok::<Challenge>()
+        .nonce
+}
+
+/// The photo inbox over HTTP (DR-123): a device hands in its inbox grant, signs in with the
+/// inbox key, opens an item and uploads exactly its declared chunks. The inbox token reaches
+/// the inbox write routes only, a full token never reaches them; a full session lists the
+/// complete item with its grant and deletes it.
+async fn photo_inbox<M: MetaStore + 'static>(mut f: Fixture<M>) {
+    use oxisoft_drive_crypto::keys::FileKey;
+    use oxisoft_drive_crypto::sign::SigningKey;
+    use oxisoft_drive_proto::api::{InboxChunkStored, InboxItems, InboxQuota};
+    use oxisoft_drive_proto::{
+        INBOX_FORMAT, InboxGrant, InboxItem, InboxKind, InboxPayload, InboxTarget,
+    };
+    let mut device = f.new_device();
+    let account = f.create_account(&device).await;
+    f.sign_in(&mut device).await;
+    let full = device.token.clone();
+    let key = CollectionKey::generate(&mut f.rng, 0);
+    let collection = CollectionId::random(&mut f.rng);
+    let create = CreateCollection {
+        id: collection,
+        key: envelope(EnvelopeKind::CollectionKey, 0, None, Some(collection)),
+        config: vec![1],
+    };
+    let reply = f
+        .call(
+            Method::POST,
+            "/v1/collections",
+            full.as_deref(),
+            Some(&create),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    let base = format!("/v1/collections/{}", hex(collection.as_bytes()));
+
+    // The grant: signed by the device identity, handed in by that device's full session.
+    let inbox_key = SigningKey::generate(&mut f.rng);
+    let grant = Signed::sign(
+        device.identity.signing_key(),
+        &InboxGrant {
+            format: INBOX_FORMAT,
+            account: account.id,
+            device: device.id(),
+            inbox_key: inbox_key.verifying_key(),
+            collection,
+            issued_ms: 1,
+        },
+    );
+    let reply = f
+        .call(Method::PUT, "/v1/inbox/grant", None, Some(&grant))
+        .await;
+    assert_eq!(reply.code(), ErrorCode::Unauthorized);
+    let reply = f
+        .call(
+            Method::PUT,
+            "/v1/inbox/grant",
+            full.as_deref(),
+            Some(&grant),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+
+    // Inbox sign-in: the device key over the challenge is refused, the inbox key works.
+    let inbox_session = |signer: &SigningKey, nonce: [u8; 32]| SessionRequest {
+        device: device.id(),
+        nonce,
+        signature: signer.sign(
+            SignContext::InboxAuth,
+            &auth_message(ORIGIN, &nonce, device.id()),
+        ),
+    };
+    let nonce = challenge(&f, device.id()).await;
+    let wrong = inbox_session(device.identity.signing_key(), nonce);
+    let reply = f
+        .call(Method::POST, "/v1/inbox/session", None, Some(&wrong))
+        .await;
+    assert_eq!(reply.code(), ErrorCode::Unauthorized);
+    let nonce = challenge(&f, device.id()).await;
+    let request = inbox_session(&inbox_key, nonce);
+    // The inbox answer is no full sign-in.
+    let reply = f
+        .call(Method::POST, "/v1/auth/session", None, Some(&request))
+        .await;
+    assert_eq!(reply.code(), ErrorCode::Unauthorized);
+    let nonce = challenge(&f, device.id()).await;
+    let request = inbox_session(&inbox_key, nonce);
+    let session: Session = f
+        .call(Method::POST, "/v1/inbox/session", None, Some(&request))
+        .await
+        .ok();
+    let inbox = Some(session.token.as_str());
+
+    // The inbox token reaches no full route, the full token no inbox write route.
+    for path in [
+        "/v1/devices".to_owned(),
+        "/v1/keys".to_owned(),
+        "/v1/collections".to_owned(),
+        format!("{base}/head"),
+        format!("{base}/commits"),
+        format!("{base}/inbox"),
+    ] {
+        assert_eq!(
+            f.get(&path, inbox).await.code(),
+            ErrorCode::Unauthorized,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        f.get("/v1/inbox/quota", full.as_deref()).await.code(),
+        ErrorCode::Unauthorized
+    );
+    let quota: InboxQuota = f.get("/v1/inbox/quota", inbox).await.ok();
+    assert!(quota.bytes_left > 0);
+
+    // An item of two chunks, sealed to the account KEM key.
+    let file = FileKey::generate(&mut f.rng);
+    let keys = ChunkKeys::new(&file, key.epoch());
+    let mut seal = |plain: &[u8]| {
+        let sealed = seal_chunk(&keys, &mut f.rng, collection.as_bytes(), plain).unwrap();
+        (ChunkId(sealed.id), sealed.object)
+    };
+    let (a, a_object) = seal(b"photo part a");
+    let (b, b_object) = seal(b"photo part b");
+    let (stray, stray_object) = seal(b"not declared");
+    let mut payload = InboxPayload::new(
+        &file,
+        Name::new("IMG_0001.HEIC").unwrap(),
+        InboxKind::Photo,
+        24,
+        1,
+    );
+    payload.chunks = vec![ChunkRef { id: a, len: 12 }, ChunkRef { id: b, len: 12 }];
+    let target = InboxTarget {
+        account: account.id,
+        collection,
+        device: device.id(),
+        kem_epoch: 0,
+        chunk_epoch: 0,
+    };
+    let item =
+        InboxItem::seal(&target, &account.kem.public_key(), &payload, &mut f.rng, 1).unwrap();
+    let signed_item = Signed::sign(&inbox_key, &item);
+    let reply = f
+        .call(
+            Method::POST,
+            "/v1/inbox/items",
+            full.as_deref(),
+            Some(&signed_item),
+        )
+        .await;
+    assert_eq!(reply.code(), ErrorCode::Unauthorized);
+    let forged = Signed::sign(device.identity.signing_key(), &item);
+    let reply = f
+        .call(Method::POST, "/v1/inbox/items", inbox, Some(&forged))
+        .await;
+    assert_eq!(reply.code(), ErrorCode::BadRequest);
+    let reply = f
+        .call(Method::POST, "/v1/inbox/items", inbox, Some(&signed_item))
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    let reply = f
+        .call(Method::POST, "/v1/inbox/items", inbox, Some(&signed_item))
+        .await;
+    assert_eq!(reply.code(), ErrorCode::Conflict);
+
+    let item_path = format!("/v1/inbox/items/{}", hex(item.item.as_bytes()));
+    let chunk_path = |chunk: ChunkId| format!("{item_path}/chunks/{}", hex(chunk.0.as_bytes()));
+    let put = |path: String, token: Option<&str>, object: Vec<u8>| {
+        let f = &f;
+        let token = token.map(str::to_owned);
+        async move {
+            f.send(
+                Method::PUT,
+                &path,
+                token.as_deref(),
+                "application/octet-stream",
+                object,
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        put(chunk_path(stray), inbox, stray_object).await.code(),
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        put(chunk_path(a), full.as_deref(), a_object.clone())
+            .await
+            .code(),
+        ErrorCode::Unauthorized
+    );
+    let stored: InboxChunkStored = put(chunk_path(a), inbox, a_object.clone()).await.ok();
+    assert!(!stored.complete);
+    let listed: InboxItems = f.get(&format!("{base}/inbox"), full.as_deref()).await.ok();
+    assert_eq!(listed.items, []);
+    let stored: InboxChunkStored = put(chunk_path(b), inbox, b_object).await.ok();
+    assert!(stored.complete);
+    // A complete item takes no more uploads.
+    assert_eq!(
+        put(chunk_path(a), inbox, a_object).await.code(),
+        ErrorCode::NotFound
+    );
+
+    // The full session lists it with its grant, pages past it, and deletes it.
+    let listed: InboxItems = f.get(&format!("{base}/inbox"), full.as_deref()).await.ok();
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0].item.hash(), signed_item.hash());
+    assert_eq!(listed.items[0].grant.hash(), grant.hash());
+    let after = format!(
+        "{base}/inbox?after_ms={}&after_item={}",
+        listed.items[0].created_ms,
+        hex(item.item.as_bytes())
+    );
+    let page: InboxItems = f.get(&after, full.as_deref()).await.ok();
+    assert_eq!(page.items, []);
+    assert_eq!(
+        f.get(&format!("{base}/inbox?after_ms=1"), full.as_deref())
+            .await
+            .code(),
+        ErrorCode::BadRequest
+    );
+    let delete = format!("{base}/inbox/{}", hex(item.item.as_bytes()));
+    let reply = f.call::<()>(Method::DELETE, &delete, inbox, None).await;
+    assert_eq!(reply.code(), ErrorCode::Unauthorized);
+    let reply = f
+        .call::<()>(Method::DELETE, &delete, full.as_deref(), None)
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let reply = f
+        .call::<()>(Method::DELETE, &delete, full.as_deref(), None)
+        .await;
+    assert_eq!(reply.code(), ErrorCode::NotFound);
+}
+
 fn tight_limits() -> (RateLimits, Settings) {
     let limits = RateLimits {
         info_per_minute: 2,
@@ -1589,6 +1830,10 @@ macro_rules! scenarios {
                 $fixture(Default::default(), Default::default()).await,
             )
             .await;
+        }
+        #[tokio::test]
+        async fn photo_inbox() {
+            super::photo_inbox($fixture(Default::default(), Default::default()).await).await;
         }
         #[tokio::test]
         async fn limits() {

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO inbox_items\n                 (collection, item, grant_serial, device, signed, created_ms, expires_ms)\n             VALUES (?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "4c95080939e8eeec28ad62a24e87f5c4cc4707f2f3431b883f36cc2db1704123"
+}

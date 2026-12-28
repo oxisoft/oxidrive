@@ -5,9 +5,9 @@
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use oxisoft_drive_core::{ServerApi, ServerError};
-use oxisoft_drive_proto::api::{AppendResult, Commits, Head, Missing};
-use oxisoft_drive_proto::{ChunkId, CollectionId, Commit, LeaseId, Seq};
+use oxisoft_drive_core::{InboxClaimApi, ServerApi, ServerError};
+use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, Missing};
+use oxisoft_drive_proto::{ChunkId, CollectionId, Commit, InboxItemId, LeaseId, Seq};
 
 /// A server operation, for failure injection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,10 @@ pub enum ServerOp {
     PutChunk,
     /// `get_chunk`.
     GetChunk,
+    /// `inbox_items` (DR-123).
+    InboxItems,
+    /// `delete_inbox_item` (DR-123).
+    DeleteInboxItem,
 }
 
 /// How an injected failure behaves.
@@ -57,8 +61,9 @@ impl std::fmt::Debug for PendingHook {
 struct State {
     failures: Vec<(ServerOp, ServerFailure)>,
     operations: usize,
-    calls: [usize; 6],
+    calls: [usize; 8],
     fail_at: Option<(usize, ServerFailure)>,
+    fail_call: Option<(ServerOp, usize, ServerFailure)>,
     hook_at: Option<(usize, PendingHook)>,
 }
 
@@ -103,6 +108,14 @@ impl<S> Flaky<S> {
         state.fail_at = Some((at, failure));
     }
 
+    /// Makes the call of `op` that comes `skip` calls of `op` from now fail (0 = the next one,
+    /// as [`Flaky::fail_next`]): e.g. the second commit of a sync.
+    pub fn fail_nth(&self, op: ServerOp, skip: usize, failure: ServerFailure) {
+        let mut state = self.lock();
+        let at = state.calls[op as usize] + skip + 1;
+        state.fail_call = Some((op, at, failure));
+    }
+
     /// Runs `hook` right before the operation `count` operations from now: another device
     /// syncing, or a user editing, at an exact point of this device's sync. The hook may use
     /// the server itself.
@@ -116,6 +129,7 @@ impl<S> Flaky<S> {
     pub fn cancel_failures(&self) {
         let mut state = self.lock();
         state.fail_at = None;
+        state.fail_call = None;
         state.hook_at = None;
         state.failures.clear();
     }
@@ -153,6 +167,13 @@ impl<S> Flaky<S> {
             .fail_at
             .is_some_and(|(at, _)| at + 1 == state.operations)
             && let Some((_, failure)) = state.fail_at.take()
+        {
+            return Some(failure);
+        }
+        if state
+            .fail_call
+            .is_some_and(|(failing, at, _)| failing == op && at == state.calls[op as usize])
+            && let Some((_, _, failure)) = state.fail_call.take()
         {
             return Some(failure);
         }
@@ -266,6 +287,41 @@ impl<S: ServerApi> ServerApi for Flaky<S> {
                 return Err(unavailable());
             }
             self.inner.get_chunk(collection, id).await
+        }
+    }
+}
+
+impl<S: InboxClaimApi> InboxClaimApi for Flaky<S> {
+    fn inbox_items(
+        &self,
+        collection: CollectionId,
+        after: Option<(u64, InboxItemId)>,
+        limit: u32,
+    ) -> impl Future<Output = Result<InboxItems, ServerError>> + Send {
+        let failed = self.failure(ServerOp::InboxItems).is_some();
+        async move {
+            if failed {
+                return Err(unavailable());
+            }
+            self.inner.inbox_items(collection, after, limit).await
+        }
+    }
+
+    fn delete_inbox_item(
+        &self,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send {
+        let failure = self.failure(ServerOp::DeleteInboxItem);
+        async move {
+            match failure {
+                Some(ServerFailure::LostResponse) => {
+                    self.inner.delete_inbox_item(collection, item).await?;
+                    Err(unavailable())
+                }
+                Some(_) => Err(unavailable()),
+                None => self.inner.delete_inbox_item(collection, item).await,
+            }
         }
     }
 }

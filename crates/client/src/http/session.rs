@@ -30,11 +30,22 @@ fn now_ms() -> u64 {
         })
 }
 
+/// What a session may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Everything the device may do, signed in with its identity key.
+    Full,
+    /// Only the photo inbox's write routes, signed in with the device's inbox key (a locked
+    /// device, `docs/photo-inbox.md`).
+    Inbox,
+}
+
 /// A device's session with one server.
 pub struct Session {
     api: Api,
     key: SigningKey,
     device: DeviceId,
+    scope: Scope,
     token: Mutex<Option<Token>>,
 }
 
@@ -43,6 +54,7 @@ impl std::fmt::Debug for Session {
         f.debug_struct("Session")
             .field("origin", &self.api.origin())
             .field("device", &self.device)
+            .field("scope", &self.scope)
             .finish_non_exhaustive()
     }
 }
@@ -56,8 +68,28 @@ impl Session {
             api,
             key,
             device,
+            scope: Scope::Full,
             token: Mutex::new(None),
         })
+    }
+
+    /// The inbox session of `device`, signing in with its inbox key `inbox_key`: it reaches
+    /// the inbox write routes only.
+    #[must_use]
+    pub fn inbox(api: Api, device: DeviceId, inbox_key: SigningKey) -> Arc<Self> {
+        Arc::new(Self {
+            api,
+            key: inbox_key,
+            device,
+            scope: Scope::Inbox,
+            token: Mutex::new(None),
+        })
+    }
+
+    /// What the session may do.
+    #[must_use]
+    pub const fn scope(&self) -> Scope {
+        self.scope
     }
 
     /// The API.
@@ -86,15 +118,19 @@ impl Session {
         }
         let challenge = self.api.challenge(self.device).await?;
         let message = auth_message(self.api.origin(), &challenge.nonce, self.device);
-        let signature = self.key.sign(SignContext::AuthChallenge, &message);
-        let session = self
-            .api
-            .session(&SessionRequest {
-                device: self.device,
-                nonce: challenge.nonce,
-                signature,
-            })
-            .await?;
+        let context = match self.scope {
+            Scope::Full => SignContext::AuthChallenge,
+            Scope::Inbox => SignContext::InboxAuth,
+        };
+        let request = SessionRequest {
+            device: self.device,
+            nonce: challenge.nonce,
+            signature: self.key.sign(context, &message),
+        };
+        let session = match self.scope {
+            Scope::Full => self.api.session(&request).await?,
+            Scope::Inbox => self.api.inbox_session(&request).await?,
+        };
         let value = session.token.clone();
         *held = Some(Token {
             value: session.token,

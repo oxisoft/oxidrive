@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT grant_serial, device, signed, created_ms, expires_ms FROM inbox_items\n             WHERE collection = ? AND item = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "grant_serial",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "grant_serial"
+          }
+        }
+      },
+      {
+        "name": "device",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "device"
+          }
+        }
+      },
+      {
+        "name": "signed",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "signed"
+          }
+        }
+      },
+      {
+        "name": "created_ms",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "created_ms"
+          }
+        }
+      },
+      {
+        "name": "expires_ms",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "expires_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "65f1d7ed032bdddfd6a78b767970c9b97db560e0087d6a24f3b13e21458f5bcc"
+}

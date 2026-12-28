@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT expires_ms FROM inbox_items WHERE collection = ? AND item = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "expires_ms",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "expires_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "2898519829c8d4f84802d12c284e82795c4be85ff02c2938065a3157f5231855"
+}

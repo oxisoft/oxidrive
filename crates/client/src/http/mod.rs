@@ -12,20 +12,21 @@ use std::time::Duration;
 use minicbor::{Decode, Encode};
 use oxisoft_drive_proto::api::{
     AccountCreated, AppendCommit, AppendResult, Challenge, ChallengeRequest, CollectionInfo,
-    Commits, CreateAccount, CreateCollection, Devices, ErrorBody, ErrorCode, Head, Keys, Missing,
-    MissingRequest, PairingApproval, PairingCreated, PairingRequest, PairingState, PatchCollection,
-    PutDevices, PutKeys, Recovery, ServerInfo, Session as Token, SessionRequest,
+    Commits, CreateAccount, CreateCollection, Devices, ErrorBody, ErrorCode, Head,
+    InboxChunkStored, InboxItems, InboxQuota, Keys, Missing, MissingRequest, PairingApproval,
+    PairingCreated, PairingRequest, PairingState, PatchCollection, PutDevices, PutKeys, Recovery,
+    ServerInfo, Session as Token, SessionRequest,
 };
 use oxisoft_drive_proto::{
-    AccountId, ChunkId, CollectionId, Commit, DeviceId, HeadAttestation, LeaseId, PairingId, Seq,
-    Signed,
+    AccountId, ChunkId, CollectionId, Commit, DeviceId, HeadAttestation, InboxGrant, InboxItem,
+    InboxItemId, LeaseId, PairingId, Seq, Signed,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
 
 pub use events::{Events, Notice};
-pub use server::HttpServer;
-pub use session::Session;
+pub use server::{HttpServer, InboxHttp};
+pub use session::{Scope, Session};
 pub use tls::{Trust, client_config, key_pin};
 
 const CBOR: &str = "application/cbor";
@@ -594,6 +595,139 @@ impl Api {
     ) -> Result<Vec<Signed<HeadAttestation>>, ApiError> {
         let path = Self::collection_path(collection, "/heads");
         self.call(Method::GET, &path, Some(token), Body::None).await
+    }
+
+    // ── photo inbox (docs/photo-inbox.md) ──────────────────────────────────────────
+
+    /// `PUT /v1/inbox/grant`: hands in this device's inbox grant (full session).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`].
+    pub async fn put_inbox_grant(
+        &self,
+        token: &str,
+        grant: &Signed<InboxGrant>,
+    ) -> Result<(), ApiError> {
+        self.empty(
+            Method::PUT,
+            "/v1/inbox/grant",
+            Some(token),
+            Body::Cbor(encode(grant)?),
+        )
+        .await
+    }
+
+    /// `POST /v1/inbox/session`: signs in with the inbox key (an inbox-scoped token).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`].
+    pub async fn inbox_session(&self, request: &SessionRequest) -> Result<Token, ApiError> {
+        self.call(
+            Method::POST,
+            "/v1/inbox/session",
+            None,
+            Body::Cbor(encode(request)?),
+        )
+        .await
+    }
+
+    /// `POST /v1/inbox/items` (inbox session).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`].
+    pub async fn create_inbox_item(
+        &self,
+        token: &str,
+        item: &Signed<InboxItem>,
+    ) -> Result<(), ApiError> {
+        self.empty(
+            Method::POST,
+            "/v1/inbox/items",
+            Some(token),
+            Body::Cbor(encode(item)?),
+        )
+        .await
+    }
+
+    /// `PUT /v1/inbox/items/{item}/chunks/{chunk}` (inbox session): whether the item is
+    /// complete now.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`].
+    pub async fn put_inbox_chunk(
+        &self,
+        token: &str,
+        item: InboxItemId,
+        id: ChunkId,
+        object: Vec<u8>,
+    ) -> Result<bool, ApiError> {
+        let path = format!(
+            "/v1/inbox/items/{}/chunks/{}",
+            hex(item.as_bytes()),
+            hex(id.0.as_bytes())
+        );
+        let stored: InboxChunkStored = self
+            .call(Method::PUT, &path, Some(token), Body::Octets(object))
+            .await?;
+        Ok(stored.complete)
+    }
+
+    /// `GET /v1/inbox/quota` (inbox session): bytes the account may still store.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`].
+    pub async fn inbox_quota(&self, token: &str) -> Result<u64, ApiError> {
+        let quota: InboxQuota = self
+            .call(Method::GET, "/v1/inbox/quota", Some(token), Body::None)
+            .await?;
+        Ok(quota.bytes_left)
+    }
+
+    /// `GET /v1/collections/{id}/inbox`: complete items after `after` (the `created_ms` and
+    /// ID of the last one seen), oldest first, at most `limit` (full session).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`].
+    pub async fn inbox_items(
+        &self,
+        token: &str,
+        collection: CollectionId,
+        after: Option<(u64, InboxItemId)>,
+        limit: u32,
+    ) -> Result<InboxItems, ApiError> {
+        let query = after.map_or_else(
+            || format!("?limit={limit}"),
+            |(created_ms, item)| {
+                format!(
+                    "?after_ms={created_ms}&after_item={}&limit={limit}",
+                    hex(item.as_bytes())
+                )
+            },
+        );
+        let path = Self::collection_path(collection, &format!("/inbox{query}"));
+        self.call(Method::GET, &path, Some(token), Body::None).await
+    }
+
+    /// `DELETE /v1/collections/{id}/inbox/{item}`, after a claim (full session).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`].
+    pub async fn delete_inbox_item(
+        &self,
+        token: &str,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> Result<(), ApiError> {
+        let path = Self::collection_path(collection, &format!("/inbox/{}", hex(item.as_bytes())));
+        self.empty(Method::DELETE, &path, Some(token), Body::None)
+            .await
     }
 }
 

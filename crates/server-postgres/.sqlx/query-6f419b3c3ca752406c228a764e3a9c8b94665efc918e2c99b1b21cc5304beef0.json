@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT ic.chunk FROM inbox_chunks ic\n             WHERE ic.collection = $1 AND ic.item = $2\n               AND NOT EXISTS (SELECT 1 FROM chunks ch\n                               WHERE ch.collection = ic.collection AND ch.chunk = ic.chunk)\n             ORDER BY ic.chunk",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "chunk",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "inbox_chunks",
+            "name": "chunk"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6f419b3c3ca752406c228a764e3a9c8b94665efc918e2c99b1b21cc5304beef0"
+}

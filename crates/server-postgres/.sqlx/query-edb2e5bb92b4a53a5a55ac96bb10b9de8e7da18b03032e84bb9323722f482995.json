@@ -1,12 +1,12 @@
 {
-  "db_name": "SQLite",
-  "query": "SELECT account, device, expires_ms FROM sessions WHERE hash = ?",
+  "db_name": "PostgreSQL",
+  "query": "SELECT account, device, expires_ms, scope FROM sessions WHERE hash = $1",
   "describe": {
     "columns": [
       {
-        "name": "account",
         "ordinal": 0,
-        "type_info": "Blob",
+        "name": "account",
+        "type_info": "Bytea",
         "origin": {
           "Table": {
             "table": "sessions",
@@ -15,9 +15,9 @@
         }
       },
       {
-        "name": "device",
         "ordinal": 1,
-        "type_info": "Blob",
+        "name": "device",
+        "type_info": "Bytea",
         "origin": {
           "Table": {
             "table": "sessions",
@@ -26,25 +26,39 @@
         }
       },
       {
-        "name": "expires_ms",
         "ordinal": 2,
-        "type_info": "Integer",
+        "name": "expires_ms",
+        "type_info": "Int8",
         "origin": {
           "Table": {
             "table": "sessions",
             "name": "expires_ms"
           }
         }
+      },
+      {
+        "ordinal": 3,
+        "name": "scope",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "scope"
+          }
+        }
       }
     ],
     "parameters": {
-      "Right": 1
+      "Left": [
+        "Bytea"
+      ]
     },
     "nullable": [
+      false,
       false,
       false,
       false
     ]
   },
-  "hash": "453e16c7a171e3823f7d20db7796bb948b661a3a6e5f2c1bcf3af0c02f81862b"
+  "hash": "edb2e5bb92b4a53a5a55ac96bb10b9de8e7da18b03032e84bb9323722f482995"
 }

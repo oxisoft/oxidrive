@@ -553,9 +553,14 @@ fn a_restore_refuses_what_it_cant_trust() {
         error
     };
     assert!(edited("format = 1", "format = 9", "a").contains("format 9"));
-    assert!(
-        edited("schema_version = 3", "schema_version = 99", "b").contains("newer than this one")
-    );
+    // The current schema version, whatever it is (a hard-coded one silently stops testing
+    // this once a migration is added).
+    let schema = manifest
+        .lines()
+        .find(|line| line.starts_with("schema_version = "))
+        .unwrap()
+        .to_owned();
+    assert!(edited(&schema, "schema_version = 99", "b").contains("newer than this one"));
     assert!(
         edited("backend = \"sqlite\"", "backend = \"postgres\"", "c").contains("postgres server")
     );

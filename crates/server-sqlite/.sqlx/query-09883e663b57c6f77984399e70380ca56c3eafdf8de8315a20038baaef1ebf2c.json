@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT i.item, i.grant_serial, i.device, i.signed, i.created_ms,\n                    g.signed AS grant_signed\n             FROM inbox_items i JOIN inbox_grants g ON g.serial = i.grant_serial\n             WHERE i.collection = ? AND i.expires_ms IS NULL\n               AND (i.created_ms > ? OR (i.created_ms = ? AND i.item > ?))\n             ORDER BY i.created_ms, i.item LIMIT ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "item",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "item"
+          }
+        }
+      },
+      {
+        "name": "grant_serial",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "grant_serial"
+          }
+        }
+      },
+      {
+        "name": "device",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "device"
+          }
+        }
+      },
+      {
+        "name": "signed",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "signed"
+          }
+        }
+      },
+      {
+        "name": "created_ms",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "created_ms"
+          }
+        }
+      },
+      {
+        "name": "grant_signed",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "inbox_grants",
+            "name": "signed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "09883e663b57c6f77984399e70380ca56c3eafdf8de8315a20038baaef1ebf2c"
+}

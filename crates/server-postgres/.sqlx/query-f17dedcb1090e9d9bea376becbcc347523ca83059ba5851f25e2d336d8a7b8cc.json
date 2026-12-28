@@ -1,0 +1,77 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT serial, collection, inbox_key, signed, created_ms\n             FROM inbox_grants WHERE account = $1 AND device = $2 AND active",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "serial",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "inbox_grants",
+            "name": "serial"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "collection",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "inbox_grants",
+            "name": "collection"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "inbox_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "inbox_grants",
+            "name": "inbox_key"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "signed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "inbox_grants",
+            "name": "signed"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "created_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "inbox_grants",
+            "name": "created_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f17dedcb1090e9d9bea376becbcc347523ca83059ba5851f25e2d336d8a7b8cc"
+}

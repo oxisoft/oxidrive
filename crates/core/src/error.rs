@@ -28,6 +28,12 @@ pub enum EngineError {
         /// The epoch.
         epoch: u32,
     },
+    /// An inbox item is sealed to an account KEM key epoch this device doesn't have.
+    #[error("missing account KEM key for epoch {epoch}")]
+    MissingAccountKey {
+        /// The epoch.
+        epoch: u32,
+    },
     /// A record names a parent folder whose key this device doesn't know (DR-121).
     #[error("no key for parent folder {node:?}")]
     MissingNodeKey {
@@ -37,6 +43,18 @@ pub enum EngineError {
     /// A downloaded file doesn't match its content hash.
     #[error("downloaded content doesn't match its hash")]
     ContentMismatch,
+    /// A photo without content: the server takes no inbox item without chunks.
+    #[error("an empty photo can't go into the inbox")]
+    EmptyPhoto,
+    /// A photo or video with more chunks than the server takes in one inbox item: it waits
+    /// for the normal sync on unlock instead (nothing was sent).
+    #[error("{chunks} chunks, the server takes at most {max} per inbox item")]
+    PhotoTooLarge {
+        /// Chunks the content was cut into.
+        chunks: usize,
+        /// The server's limit.
+        max: usize,
+    },
     /// Other devices kept committing first; try again later.
     #[error("gave up after repeated commit conflicts")]
     TooManyRetries,

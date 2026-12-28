@@ -12,12 +12,14 @@ use std::time::Duration;
 use oxisoft_drive_crypto::hash::Digest;
 use oxisoft_drive_proto::api::Head;
 use oxisoft_drive_proto::{
-    AccountId, ChunkId, CollectionId, CommitHash, DeviceId, LeaseId, PairingId, RecordHash, Seq,
+    AccountId, ChunkId, CollectionId, CommitHash, DeviceId, InboxItemId, LeaseId, PairingId,
+    RecordHash, Seq,
 };
 use oxisoft_drive_server_store::{
-    AccountRow, AccountStatus, AppendOutcome, ChunkRow, CollectionRow, LeaseRow, MetaStore,
-    NewAccount, NewChunk, NewCollection, NewLease, PairingRow, PreparedAppend, RecordRef,
-    SessionRow, StoreError, StoredAttestation, StoredCertificate, StoredCommit, StoredDeviceList,
+    AccountRow, AccountStatus, AppendOutcome, ChunkRow, CollectionRow, InboxGrantRow, InboxItemRow,
+    LeaseRow, ListedInboxItem, MetaStore, NewAccount, NewChunk, NewCollection, NewInboxGrant,
+    NewInboxItem, NewLease, PairingRow, PreparedAppend, RecordRef, SessionRow, SessionScope,
+    StoreError, StoredAttestation, StoredCertificate, StoredCommit, StoredDeviceList,
     StoredEnvelope, StoredSlot,
 };
 use sqlx::sqlite::{
@@ -348,6 +350,41 @@ async fn insert_envelopes(
     Ok(())
 }
 
+fn scope_text(scope: SessionScope) -> &'static str {
+    match scope {
+        SessionScope::Full => "full",
+        SessionScope::Inbox => "inbox",
+    }
+}
+
+fn scope_of(text: &str) -> Result<SessionScope, StoreError> {
+    match text {
+        "full" => Ok(SessionScope::Full),
+        "inbox" => Ok(SessionScope::Inbox),
+        other => Err(StoreError::Corrupt(format!("session scope {other:?}"))),
+    }
+}
+
+/// The chunks an inbox item declares, in ID order.
+async fn inbox_chunks_of(
+    tx: &mut Transaction<'static, Sqlite>,
+    collection: &[u8],
+    item: &[u8],
+) -> Result<Vec<ChunkId>, StoreError> {
+    let chunks = sqlx::query_scalar!(
+        "SELECT chunk FROM inbox_chunks WHERE collection = ? AND item = ? ORDER BY chunk",
+        collection,
+        item
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(backend)?;
+    chunks
+        .iter()
+        .map(|chunk| digest(chunk).map(ChunkId))
+        .collect()
+}
+
 /// Clears the garbage marks of these chunks: they are referenced or leased now.
 async fn clear_marks(
     tx: &mut Transaction<'static, Sqlite>,
@@ -532,6 +569,14 @@ impl MetaStore for SqliteStore {
             let device = device.as_bytes().as_slice();
             sqlx::query!(
                 "DELETE FROM sessions WHERE account = ? AND device = ?",
+                key,
+                device
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+            sqlx::query!(
+                "UPDATE inbox_grants SET active = 0 WHERE account = ? AND device = ?",
                 key,
                 device
             )
@@ -1030,6 +1075,9 @@ impl MetaStore for SqliteStore {
                AND NOT EXISTS (SELECT 1 FROM record_chunks rc
                                WHERE rc.collection = chunks.collection
                                  AND rc.chunk = chunks.chunk)
+               AND NOT EXISTS (SELECT 1 FROM inbox_chunks ic
+                               WHERE ic.collection = chunks.collection
+                                 AND ic.chunk = chunks.chunk)
                AND NOT EXISTS (SELECT 1 FROM lease_chunks lc JOIN leases l ON l.id = lc.lease
                                WHERE l.collection = chunks.collection
                                  AND lc.chunk = chunks.chunk AND l.expires_ms > ?)",
@@ -1045,6 +1093,8 @@ impl MetaStore for SqliteStore {
              WHERE garbage_ms IS NOT NULL
                AND (EXISTS (SELECT 1 FROM record_chunks rc
                             WHERE rc.collection = chunks.collection AND rc.chunk = chunks.chunk)
+                    OR EXISTS (SELECT 1 FROM inbox_chunks ic
+                               WHERE ic.collection = chunks.collection AND ic.chunk = chunks.chunk)
                     OR EXISTS (SELECT 1 FROM lease_chunks lc JOIN leases l ON l.id = lc.lease
                                WHERE l.collection = chunks.collection
                                  AND lc.chunk = chunks.chunk AND l.expires_ms > ?))",
@@ -1071,6 +1121,8 @@ impl MetaStore for SqliteStore {
              WHERE ch.garbage_ms <= ?
                AND NOT EXISTS (SELECT 1 FROM record_chunks rc
                                WHERE rc.collection = ch.collection AND rc.chunk = ch.chunk)
+               AND NOT EXISTS (SELECT 1 FROM inbox_chunks ic
+                               WHERE ic.collection = ch.collection AND ic.chunk = ch.chunk)
                AND NOT EXISTS (SELECT 1 FROM lease_chunks lc JOIN leases l ON l.id = lc.lease
                                WHERE l.collection = ch.collection AND lc.chunk = ch.chunk
                                  AND l.expires_ms > ?)
@@ -1116,6 +1168,9 @@ impl MetaStore for SqliteStore {
                    AND NOT EXISTS (SELECT 1 FROM record_chunks rc
                                    WHERE rc.collection = chunks.collection
                                      AND rc.chunk = chunks.chunk)
+                   AND NOT EXISTS (SELECT 1 FROM inbox_chunks ic
+                                   WHERE ic.collection = chunks.collection
+                                     AND ic.chunk = chunks.chunk)
                    AND NOT EXISTS (SELECT 1 FROM lease_chunks lc JOIN leases l ON l.id = lc.lease
                                    WHERE l.collection = chunks.collection
                                      AND lc.chunk = chunks.chunk AND l.expires_ms > ?)
@@ -1324,12 +1379,14 @@ impl MetaStore for SqliteStore {
             session.device.as_bytes().as_slice(),
             int(session.expires_ms),
         );
+        let scope = scope_text(session.scope);
         sqlx::query!(
-            "INSERT INTO sessions (hash, account, device, expires_ms) VALUES (?, ?, ?, ?)",
+            "INSERT INTO sessions (hash, account, device, expires_ms, scope) VALUES (?, ?, ?, ?, ?)",
             key,
             account,
             device,
-            expires
+            expires,
+            scope
         )
         .execute(&self.pool)
         .await
@@ -1340,7 +1397,7 @@ impl MetaStore for SqliteStore {
     async fn session(&self, hash: [u8; 32]) -> Result<Option<SessionRow>, StoreError> {
         let key = hash.as_slice();
         let row = sqlx::query!(
-            "SELECT account, device, expires_ms FROM sessions WHERE hash = ?",
+            "SELECT account, device, expires_ms, scope FROM sessions WHERE hash = ?",
             key
         )
         .fetch_optional(&self.pool)
@@ -1351,6 +1408,7 @@ impl MetaStore for SqliteStore {
                 account: AccountId::from_bytes(fixed(&row.account)?),
                 device: DeviceId::from_bytes(fixed(&row.device)?),
                 expires_ms: uint(row.expires_ms)?,
+                scope: scope_of(&row.scope)?,
             })
         })
         .transpose()
@@ -1548,6 +1606,18 @@ impl MetaStore for SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(backend)?;
+        sqlx::query!("DELETE FROM inbox_chunks WHERE collection = ?", key)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        sqlx::query!("DELETE FROM inbox_items WHERE collection = ?", key)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        sqlx::query!("DELETE FROM inbox_grants WHERE collection = ?", key)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
         sqlx::query!("UPDATE collections SET purged = 1 WHERE id = ?", key)
             .execute(&mut *tx)
             .await
@@ -1663,6 +1733,322 @@ impl MetaStore for SqliteStore {
                 })
             })
             .collect()
+    }
+
+    async fn put_inbox_grant(&self, grant: &NewInboxGrant) -> Result<u64, StoreError> {
+        let (account, device, collection) = (
+            grant.account.as_bytes().as_slice(),
+            grant.device.as_bytes().as_slice(),
+            grant.collection.as_bytes().as_slice(),
+        );
+        let created = int(grant.created_ms);
+        let mut tx = self.write().await?;
+        let owned = sqlx::query_scalar!(
+            "SELECT 1 AS \"one!: i64\" FROM collections
+             WHERE id = ? AND account = ? AND deleted_ms IS NULL",
+            collection,
+            account
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if owned.is_none() {
+            return Err(StoreError::NotFound);
+        }
+        sqlx::query!(
+            "UPDATE inbox_grants SET active = 0 WHERE account = ? AND device = ?",
+            account,
+            device
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let serial = sqlx::query_scalar!(
+            "INSERT INTO inbox_grants
+                 (account, device, collection, inbox_key, signed, created_ms, active)
+             VALUES (?, ?, ?, ?, ?, ?, 1) RETURNING serial AS \"serial!: i64\"",
+            account,
+            device,
+            collection,
+            grant.inbox_key,
+            grant.signed,
+            created
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        tx.commit().await.map_err(backend)?;
+        uint(serial)
+    }
+
+    async fn inbox_grant(
+        &self,
+        account: AccountId,
+        device: DeviceId,
+    ) -> Result<Option<InboxGrantRow>, StoreError> {
+        let (key, dev) = (account.as_bytes().as_slice(), device.as_bytes().as_slice());
+        let row = sqlx::query!(
+            "SELECT serial AS \"serial!: i64\", collection, inbox_key, signed, created_ms
+             FROM inbox_grants WHERE account = ? AND device = ? AND active = 1",
+            key,
+            dev
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?;
+        row.map(|row| {
+            Ok(InboxGrantRow {
+                serial: uint(row.serial)?,
+                grant: NewInboxGrant {
+                    account,
+                    device,
+                    collection: CollectionId::from_bytes(fixed(&row.collection)?),
+                    inbox_key: row.inbox_key,
+                    signed: row.signed,
+                    created_ms: uint(row.created_ms)?,
+                },
+                active: true,
+            })
+        })
+        .transpose()
+    }
+
+    async fn create_inbox_item(&self, item: &NewInboxItem) -> Result<(), StoreError> {
+        let (collection, id, device) = (
+            item.collection.as_bytes().as_slice(),
+            item.item.as_bytes().as_slice(),
+            item.device.as_bytes().as_slice(),
+        );
+        let (grant, created, expires) = (
+            i64::try_from(item.grant).map_err(|_| StoreError::NotFound)?,
+            int(item.created_ms),
+            int(item.expires_ms),
+        );
+        let mut tx = self.write().await?;
+        let valid = sqlx::query_scalar!(
+            "SELECT 1 AS \"one!: i64\" FROM inbox_grants
+             WHERE serial = ? AND collection = ? AND device = ? AND active = 1",
+            grant,
+            collection,
+            device
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if valid.is_none() {
+            return Err(StoreError::NotFound);
+        }
+        sqlx::query!(
+            "INSERT INTO inbox_items
+                 (collection, item, grant_serial, device, signed, created_ms, expires_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            collection,
+            id,
+            grant,
+            device,
+            item.signed,
+            created,
+            expires
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        for chunk in &item.chunks {
+            let chunk = chunk.0.as_bytes().as_slice();
+            sqlx::query!(
+                "INSERT INTO inbox_chunks (collection, item, chunk) VALUES (?, ?, ?)
+                 ON CONFLICT DO NOTHING",
+                collection,
+                id,
+                chunk
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        }
+        clear_marks(&mut tx, collection, &item.chunks).await?;
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn inbox_item(
+        &self,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> Result<Option<InboxItemRow>, StoreError> {
+        let (key, id) = (collection.as_bytes().as_slice(), item.as_bytes().as_slice());
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let Some(row) = sqlx::query!(
+            "SELECT grant_serial, device, signed, created_ms, expires_ms FROM inbox_items
+             WHERE collection = ? AND item = ?",
+            key,
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?
+        else {
+            return Ok(None);
+        };
+        let chunks = inbox_chunks_of(&mut tx, key, id).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(Some(InboxItemRow {
+            collection,
+            item,
+            grant: uint(row.grant_serial)?,
+            device: DeviceId::from_bytes(fixed(&row.device)?),
+            signed: row.signed,
+            chunks,
+            created_ms: uint(row.created_ms)?,
+            expires_ms: row.expires_ms.map(uint).transpose()?,
+        }))
+    }
+
+    async fn complete_inbox_item(
+        &self,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> Result<Vec<ChunkId>, StoreError> {
+        let (key, id) = (collection.as_bytes().as_slice(), item.as_bytes().as_slice());
+        let mut tx = self.write().await?;
+        let Some(expires) = sqlx::query_scalar!(
+            "SELECT expires_ms FROM inbox_items WHERE collection = ? AND item = ?",
+            key,
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?
+        else {
+            return Err(StoreError::NotFound);
+        };
+        if expires.is_none() {
+            return Ok(Vec::new());
+        }
+        let missing = sqlx::query_scalar!(
+            "SELECT ic.chunk FROM inbox_chunks ic
+             WHERE ic.collection = ? AND ic.item = ?
+               AND NOT EXISTS (SELECT 1 FROM chunks ch
+                               WHERE ch.collection = ic.collection AND ch.chunk = ic.chunk)
+             ORDER BY ic.chunk",
+            key,
+            id
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if missing.is_empty() {
+            sqlx::query!(
+                "UPDATE inbox_items SET expires_ms = NULL WHERE collection = ? AND item = ?",
+                key,
+                id
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        }
+        tx.commit().await.map_err(backend)?;
+        missing
+            .iter()
+            .map(|chunk| digest(chunk).map(ChunkId))
+            .collect()
+    }
+
+    async fn inbox_items(
+        &self,
+        collection: CollectionId,
+        after: Option<(u64, InboxItemId)>,
+        limit: u32,
+    ) -> Result<Vec<ListedInboxItem>, StoreError> {
+        let key = collection.as_bytes().as_slice();
+        // "After nothing" is after (-1, the empty ID): every real item sorts later.
+        let (after_ms, after_item) = after.map_or((-1, Vec::new()), |(ms, item)| {
+            (int(ms), item.as_bytes().to_vec())
+        });
+        let limit = i64::from(limit);
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let rows = sqlx::query!(
+            "SELECT i.item, i.grant_serial, i.device, i.signed, i.created_ms,
+                    g.signed AS grant_signed
+             FROM inbox_items i JOIN inbox_grants g ON g.serial = i.grant_serial
+             WHERE i.collection = ? AND i.expires_ms IS NULL
+               AND (i.created_ms > ? OR (i.created_ms = ? AND i.item > ?))
+             ORDER BY i.created_ms, i.item LIMIT ?",
+            key,
+            after_ms,
+            after_ms,
+            after_item,
+            limit
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let mut listed = Vec::with_capacity(rows.len());
+        for row in rows {
+            let chunks = inbox_chunks_of(&mut tx, key, &row.item).await?;
+            listed.push(ListedInboxItem {
+                item: InboxItemRow {
+                    collection,
+                    item: InboxItemId::from_bytes(fixed(&row.item)?),
+                    grant: uint(row.grant_serial)?,
+                    device: DeviceId::from_bytes(fixed(&row.device)?),
+                    signed: row.signed,
+                    chunks,
+                    created_ms: uint(row.created_ms)?,
+                    expires_ms: None,
+                },
+                grant: row.grant_signed,
+            });
+        }
+        tx.commit().await.map_err(backend)?;
+        Ok(listed)
+    }
+
+    async fn delete_inbox_item(
+        &self,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> Result<bool, StoreError> {
+        let (key, id) = (collection.as_bytes().as_slice(), item.as_bytes().as_slice());
+        let mut tx = self.write().await?;
+        sqlx::query!(
+            "DELETE FROM inbox_chunks WHERE collection = ? AND item = ?",
+            key,
+            id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let deleted = sqlx::query!(
+            "DELETE FROM inbox_items WHERE collection = ? AND item = ?",
+            key,
+            id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?
+        .rows_affected();
+        tx.commit().await.map_err(backend)?;
+        Ok(deleted > 0)
+    }
+
+    async fn drop_expired_inbox_items(&self, now_ms: u64) -> Result<u64, StoreError> {
+        let now = int(now_ms);
+        let mut tx = self.write().await?;
+        sqlx::query!(
+            "DELETE FROM inbox_chunks WHERE (collection, item) IN
+                 (SELECT collection, item FROM inbox_items WHERE expires_ms <= ?)",
+            now
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let dropped = sqlx::query!("DELETE FROM inbox_items WHERE expires_ms <= ?", now)
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?
+            .rows_affected();
+        tx.commit().await.map_err(backend)?;
+        Ok(dropped)
     }
 
     async fn beat(&self, name: &str, now_ms: u64) -> Result<(), StoreError> {

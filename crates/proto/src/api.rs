@@ -8,6 +8,7 @@ use oxisoft_drive_crypto::sign::{Signature, VerifyingKey};
 use crate::cbor;
 use crate::device::{DeviceCertificate, DeviceList, KemKeyPublication};
 use crate::envelope::Envelope;
+use crate::inbox::{InboxGrant, InboxItem};
 use crate::signed::Signed;
 use crate::{
     AccountId, ChunkId, CollectionId, Commit, CommitHash, DeviceId, LeaseId, PairingId, Seq,
@@ -434,6 +435,56 @@ pub enum Event {
     },
     // 4 is retired: a "pairing waiting" event the server can't address, since a new device
     // isn't signed in to any account (server HTTP I4). Never reuse it.
+    /// An inbox item of the collection is complete and waits for a claim.
+    #[n(5)]
+    Inbox {
+        /// The collection.
+        #[n(0)]
+        collection: CollectionId,
+    },
+}
+
+/// `PUT /v1/inbox/items/{item}/chunks/{chunk}`: whether the item is complete now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct InboxChunkStored {
+    /// Every declared chunk is stored: the item is listed for claiming.
+    #[n(0)]
+    pub complete: bool,
+}
+
+/// `GET /v1/inbox/quota`: the only thing an inbox session learns about its account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct InboxQuota {
+    /// Bytes the account may still store.
+    #[n(0)]
+    pub bytes_left: u64,
+}
+
+/// One complete inbox item with the grant it was made under.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct InboxListing {
+    /// When the server took it, milliseconds since the Unix epoch (the paging cursor, with
+    /// the item ID).
+    #[n(0)]
+    pub created_ms: u64,
+    /// The item, signed by the inbox key.
+    #[n(1)]
+    pub item: Signed<InboxItem>,
+    /// Its grant, signed by the uploading device.
+    #[n(2)]
+    pub grant: Signed<InboxGrant>,
+}
+
+/// `GET /v1/collections/{c}/inbox`: complete items, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct InboxItems {
+    /// The items.
+    #[n(0)]
+    pub items: Vec<InboxListing>,
 }
 
 /// Machine-readable error codes (server API §1).

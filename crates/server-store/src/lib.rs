@@ -13,14 +13,17 @@ mod types;
 use std::future::Future;
 
 pub use types::{
-    AccountRow, AccountStatus, AppendOutcome, ChunkRow, CollectionRow, LeaseRow, NewAccount,
-    NewChunk, NewCollection, NewLease, PairingRow, PreparedAppend, PreparedRecord, RecordRef,
-    SessionRow, StoredAttestation, StoredCertificate, StoredCommit, StoredDeviceList,
-    StoredEnvelope, StoredSlot,
+    AccountRow, AccountStatus, AppendOutcome, ChunkRow, CollectionRow, InboxGrantRow, InboxItemRow,
+    LeaseRow, ListedInboxItem, NewAccount, NewChunk, NewCollection, NewInboxGrant, NewInboxItem,
+    NewLease, PairingRow, PreparedAppend, PreparedRecord, RecordRef, SessionRow, SessionScope,
+    StoredAttestation, StoredCertificate, StoredCommit, StoredDeviceList, StoredEnvelope,
+    StoredSlot,
 };
 
 use oxisoft_drive_proto::api::Head;
-use oxisoft_drive_proto::{AccountId, ChunkId, CollectionId, DeviceId, LeaseId, PairingId, Seq};
+use oxisoft_drive_proto::{
+    AccountId, ChunkId, CollectionId, DeviceId, InboxItemId, LeaseId, PairingId, Seq,
+};
 
 /// Store failures.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -86,8 +89,9 @@ pub trait MetaStore: Send + Sync {
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Replaces an account's device list, adds certificates and envelopes (for the new
-    /// devices), and ends the sessions of `revoked` devices, if the stored list still has
-    /// version `expected` (`None`: no list yet). [`StoreError::Conflict`] otherwise.
+    /// devices), ends the sessions of `revoked` devices and makes their inbox grants
+    /// inactive, if the stored list still has version `expected` (`None`: no list yet).
+    /// [`StoreError::Conflict`] otherwise.
     fn put_device_list(
         &self,
         account: AccountId,
@@ -219,8 +223,9 @@ pub trait MetaStore: Send + Sync {
         now_ms: u64,
     ) -> impl Future<Output = Result<Vec<CollectionId>, StoreError>> + Send;
 
-    /// Empties a trashed collection: its commits, records, leases, envelopes and
-    /// attestations go; its chunks become garbage. The collection row stays, marked.
+    /// Empties a trashed collection: its commits, records, leases, envelopes,
+    /// attestations and inbox grants and items go; its chunks become garbage. The
+    /// collection row stays, marked.
     fn purge_collection(
         &self,
         id: CollectionId,
@@ -365,13 +370,14 @@ pub trait MetaStore: Send + Sync {
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Marks garbage (server binary §5): stamps `now_ms` on every chunk without a mark that
-    /// no unpruned record references and no lease unexpired at `now_ms` covers, then clears
+    /// no unpruned record or inbox item references and no lease unexpired at
+    /// `now_ms` covers, then clears
     /// the mark of every marked chunk that is referenced or leased after all (one that an
     /// append running meanwhile took). Returns how many were newly marked.
     fn mark_garbage(&self, now_ms: u64) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Up to `limit` chunks marked at or before `marked_before_ms`, referenced by no unpruned
-    /// record and covered by no lease that is unexpired at `now_ms`.
+    /// record or inbox item and covered by no lease that is unexpired at `now_ms`.
     fn garbage(
         &self,
         now_ms: u64,
@@ -396,6 +402,72 @@ pub trait MetaStore: Send + Sync {
         after: Option<(CollectionId, ChunkId)>,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<ChunkRow>, StoreError>> + Send;
+
+    // ── photo inbox (docs/photo-inbox.md) ─────────────────────────────────────────
+
+    /// Stores a device's inbox grant and returns its serial; the device's earlier grants
+    /// stop being active in the same transaction. [`StoreError::NotFound`] unless the
+    /// collection belongs to the grant's account and isn't in the trash.
+    fn put_inbox_grant(
+        &self,
+        grant: &NewInboxGrant,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// A device's active inbox grant.
+    fn inbox_grant(
+        &self,
+        account: AccountId,
+        device: DeviceId,
+    ) -> impl Future<Output = Result<Option<InboxGrantRow>, StoreError>> + Send;
+
+    /// Opens an inbox item with its declared chunks; those chunks lose their garbage mark in
+    /// the same transaction and stay alive while the item exists. [`StoreError::Duplicate`]
+    /// if the collection has an item with this ID, [`StoreError::NotFound`] unless the grant
+    /// is active and belongs to the item's device and collection.
+    fn create_inbox_item(
+        &self,
+        item: &NewInboxItem,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// An inbox item, open or complete.
+    fn inbox_item(
+        &self,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> impl Future<Output = Result<Option<InboxItemRow>, StoreError>> + Send;
+
+    /// Completes an open item if the collection stores every chunk it declares, checked in
+    /// the transaction. Returns the declared chunks still missing (empty: complete now, or
+    /// complete already). [`StoreError::NotFound`] if there is no such item.
+    fn complete_inbox_item(
+        &self,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> impl Future<Output = Result<Vec<ChunkId>, StoreError>> + Send;
+
+    /// Up to `limit` complete items of a collection after `after` (created time, ID), oldest
+    /// first, each with its grant.
+    fn inbox_items(
+        &self,
+        collection: CollectionId,
+        after: Option<(u64, InboxItemId)>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<ListedInboxItem>, StoreError>> + Send;
+
+    /// Deletes an inbox item and its chunk references (a commit referencing the chunks keeps
+    /// them alive). `false` if there was none.
+    fn delete_inbox_item(
+        &self,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Deletes open inbox items that expired at or before `now_ms`, with their chunk
+    /// references; returns how many.
+    fn drop_expired_inbox_items(
+        &self,
+        now_ms: u64,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     // ── maintenance ───────────────────────────────────────────────────────────────
 

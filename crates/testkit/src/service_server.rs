@@ -7,14 +7,17 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use oxisoft_drive_core::{ServerApi, ServerError};
+use oxisoft_drive_core::{InboxClaimApi, InboxUploadApi, ServerApi, ServerError};
 use oxisoft_drive_crypto::keys::{AccountKey, AccountSigningKey, DeviceIdentity};
-use oxisoft_drive_proto::api::{AppendResult, Commits, Head, Missing};
+use oxisoft_drive_crypto::sign::{SignContext, SigningKey};
+use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, InboxListing, Missing};
 use oxisoft_drive_proto::{
     AccountId, CertificateHash, ChunkId, CollectionId, Commit, DEVICE_FORMAT, DeviceCertificate,
-    DeviceEntry, DeviceId, DeviceList, LeaseId, Seq, Signed,
+    DeviceEntry, DeviceId, DeviceList, InboxItem, InboxItemId, LeaseId, Seq, Signed, auth_message,
 };
-use oxisoft_drive_server::{FsBlobStore, Service, ServiceError, Settings, SystemClock};
+use oxisoft_drive_server::{
+    Caller, FsBlobStore, InboxCaller, Service, ServiceError, Settings, SystemClock,
+};
 use oxisoft_drive_server_postgres::PostgresStore;
 use oxisoft_drive_server_sqlite::SqliteStore;
 use oxisoft_drive_server_store::MetaStore;
@@ -321,6 +324,149 @@ impl<M: MetaStore> ServerApi for ServiceServer<M> {
         id: ChunkId,
     ) -> impl Future<Output = Result<Vec<u8>, ServerError>> + Send {
         let result = self.run(self.service.get_chunk(self.account, collection, id));
+        std::future::ready(result.map_err(server_error))
+    }
+}
+
+impl<M: MetaStore> ServiceServer<M> {
+    /// A full-session caller of this account. The inbox claim calls check only the account,
+    /// so the device is a placeholder.
+    fn caller(&self) -> Caller {
+        Caller {
+            account: self.account,
+            device: DeviceId::from_bytes([0; 16]),
+        }
+    }
+}
+
+/// Decodes a stored `Signed<..>`, as the HTTP handler does.
+fn decode<T: for<'b> minicbor::Decode<'b, ()>>(bytes: &[u8]) -> Result<T, ServerError> {
+    minicbor::decode(bytes).map_err(|error| ServerError::Rejected(error.to_string()))
+}
+
+impl<M: MetaStore> InboxClaimApi for ServiceServer<M> {
+    fn inbox_items(
+        &self,
+        collection: CollectionId,
+        after: Option<(u64, InboxItemId)>,
+        limit: u32,
+    ) -> impl Future<Output = Result<InboxItems, ServerError>> + Send {
+        let result = self
+            .run(
+                self.service
+                    .inbox_items(self.caller(), collection, after, limit),
+            )
+            .map_err(server_error)
+            .and_then(|listed| {
+                listed
+                    .into_iter()
+                    .map(|listed| {
+                        Ok(InboxListing {
+                            created_ms: listed.item.created_ms,
+                            item: decode(&listed.item.signed)?,
+                            grant: decode(&listed.grant)?,
+                        })
+                    })
+                    .collect::<Result<_, _>>()
+                    .map(|items| InboxItems { items })
+            });
+        std::future::ready(result)
+    }
+
+    fn delete_inbox_item(
+        &self,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send {
+        let result = self.run(
+            self.service
+                .delete_inbox_item(self.caller(), collection, item),
+        );
+        std::future::ready(result.map_err(server_error))
+    }
+}
+
+impl<M: MetaStore> ServiceServer<M> {
+    /// The inbox of a device signed in with its inbox key `inbox_key` (inbox scope, as a
+    /// locked phone signs in): core's [`InboxUploadApi`] on the real service.
+    ///
+    /// # Errors
+    ///
+    /// If the service refuses the sign-in (no active grant for that key, say).
+    pub fn inbox_session(
+        &self,
+        device: DeviceId,
+        inbox_key: &SigningKey,
+    ) -> Result<ServiceInbox<'_, M>, ServerError> {
+        let origin = "https://drive.example.com";
+        let challenge = self
+            .run(self.service.challenge(device))
+            .map_err(server_error)?;
+        let answer = inbox_key.sign(
+            SignContext::InboxAuth,
+            &auth_message(origin, &challenge.nonce, device),
+        );
+        let session = self
+            .run(
+                self.service
+                    .inbox_sign_in(device, &challenge.nonce, &answer, origin),
+            )
+            .map_err(server_error)?;
+        let caller = self
+            .run(self.service.authenticate_inbox(&session.token))
+            .map_err(server_error)?;
+        Ok(ServiceInbox {
+            server: self,
+            caller,
+        })
+    }
+}
+
+/// A locked device's inbox session on a [`ServiceServer`] ([`ServiceServer::inbox_session`]).
+#[derive(Debug)]
+pub struct ServiceInbox<'a, M> {
+    server: &'a ServiceServer<M>,
+    caller: InboxCaller,
+}
+
+impl<M> ServiceInbox<'_, M> {
+    /// Who the server sees.
+    #[must_use]
+    pub const fn caller(&self) -> InboxCaller {
+        self.caller
+    }
+}
+
+impl<M: MetaStore> InboxUploadApi for ServiceInbox<'_, M> {
+    fn create_inbox_item(
+        &self,
+        item: &Signed<InboxItem>,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send {
+        let result = self
+            .server
+            .run(self.server.service.create_inbox_item(self.caller, item));
+        std::future::ready(result.map(|_| ()).map_err(server_error))
+    }
+
+    fn put_inbox_chunk(
+        &self,
+        item: InboxItemId,
+        chunk: ChunkId,
+        object: Vec<u8>,
+    ) -> impl Future<Output = Result<bool, ServerError>> + Send {
+        let result = self.server.run(self.server.service.put_inbox_chunk(
+            self.caller,
+            item,
+            chunk,
+            &object,
+        ));
+        std::future::ready(result.map_err(server_error))
+    }
+
+    fn inbox_quota(&self) -> impl Future<Output = Result<u64, ServerError>> + Send {
+        let result = self
+            .server
+            .run(self.server.service.inbox_quota(self.caller));
         std::future::ready(result.map_err(server_error))
     }
 }

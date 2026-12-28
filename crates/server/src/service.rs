@@ -24,9 +24,11 @@ use crate::blob::{BlobError, BlobKey, BlobStore};
 mod accounts;
 mod admin;
 mod collections;
+mod inbox;
 
 pub use accounts::Caller;
 pub use admin::{AccountSummary, RestoreReport};
+pub use inbox::InboxCaller;
 
 /// Milliseconds since the Unix epoch, as the service sees them.
 pub trait Clock: Send + Sync {
@@ -160,6 +162,8 @@ pub struct GcReport {
     pub sign_ins: u64,
     /// Expired leases dropped.
     pub leases: u64,
+    /// Open inbox items dropped after their lease ran out (photo inbox).
+    pub inbox_items: u64,
     /// Chunks newly marked as garbage; they are deleted after the grace period.
     pub marked: u64,
     /// Chunks deleted.
@@ -659,6 +663,20 @@ where
         if !valid {
             return Err(ServiceError::BadLease);
         }
+        self.store_chunk(&row, collection, id, object, now).await
+    }
+
+    /// Stores a chunk object the caller may upload (checked by the caller): size, format and
+    /// quota checks, the object first, then its row. A chunk the collection has is a no-op.
+    async fn store_chunk(
+        &self,
+        row: &AccountRow,
+        collection: CollectionId,
+        id: ChunkId,
+        object: &[u8],
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        let account = row.id;
         if object.len() > self.settings.limits.max_object as usize {
             return Err(ServiceError::TooLarge);
         }
@@ -745,6 +763,7 @@ where
         report.sign_ins = self.meta.drop_expired_sessions(now).await?
             + self.meta.drop_expired_pairings(now).await?;
         report.leases = self.meta.drop_expired_leases(now).await?;
+        report.inbox_items = self.meta.drop_expired_inbox_items(now).await?;
         report.marked = self.meta.mark_garbage(now).await?;
         let marked_before = now.saturating_sub(self.settings.garbage_grace_ms);
         loop {
