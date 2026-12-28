@@ -110,7 +110,7 @@ pub fn log_applied() {
 #[cfg(unix)]
 mod os {
     use super::Step;
-    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    use rustix::process::{Resource, Rlimit, setrlimit};
 
     pub(super) fn core_limit_zero() -> Step {
         let zero = Rlimit {
@@ -145,6 +145,7 @@ mod os {
     ))]
     pub(super) fn lock_memory() -> Step {
         use rustix::mm::{MlockAllFlags, mlockall};
+        use rustix::process::getrlimit;
         // `None` is RLIM_INFINITY. A finite limit plus MCL_FUTURE turns the first allocation
         // past it into an abort, so lock only when nothing can run out.
         if getrlimit(Resource::Memlock).current.is_some() {
@@ -162,8 +163,7 @@ mod os {
         target_os = "netbsd",
         target_os = "openbsd"
     )))]
-    pub(super) fn lock_memory() -> Step {
-        let _ = getrlimit;
+    pub(super) const fn lock_memory() -> Step {
         Step::Skipped("no mlockall on this OS")
     }
 }
