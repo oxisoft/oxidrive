@@ -1,0 +1,171 @@
+# Remote wipe and device revoke (DR-124)
+
+Status: design, 2026-12-28. Spec: oxidrive-app `docs/architecture.md` §4 (approved by Alex
+2026-12-27). Builds on DR-120 (hybrid signatures) and DR-121 (per-folder and per-file keys,
+`docs/node-keys.md`).
+
+## Goal
+
+The user picks a lost device on another device of the account and presses "Wipe". From that
+moment:
+
+1. the lost device can no longer talk to the server (revoke);
+2. the lost device erases its keys (and, by choice, its files) the next time it reaches the
+   server (wipe);
+3. everything written afterwards is under keys the lost device never had (rotation).
+
+A thief who keeps the phone offline defeats (2) but not (1) and (3). The server cannot forge,
+widen or redirect any of it: it only stores and delivers signed objects.
+
+## What exists already
+
+- `DeviceList` (`crates/proto/src/device.rs`) has `revoked`; `check_update` refuses rollback and
+  re-trusting a revoked device. It is signed by the account signing key.
+- `put_devices` ends every session of a device that drops out of the trusted set, and the photo
+  inbox grant and inbox sessions of that device go with it (`crates/server/src/service.rs`,
+  `replace_device_list`, `untrusted`).
+- `sign_in` refuses any device not trusted by the current list.
+- `PUT /v1/keys` adds an account key epoch; collection keys live in envelopes per epoch, older
+  epochs stay readable through the envelope chain (`crates/proto/src/envelope.rs`).
+
+So revoke itself works. Missing: the wipe command, its delivery to a device that can no longer
+sign in, and the key rotation that makes revoke mean "learns nothing new".
+
+## 1. The wipe command
+
+New proto type `DeviceWipe` (CBOR map, `Signable`, new frozen context
+`SignContext::DeviceWipe` = `"oxidrive device wipe v1"`):
+
+- `format` (u8, 1)
+- `account` (AccountId)
+- `target` (DeviceId): the device to wipe
+- `issuer` (DeviceId): the device that sent it
+- `list_version` (u64): the version of the signed device list that revokes `target`
+- `erase_files` (bool): also delete synced files (see 3)
+- `issued_ms` (u64)
+- `nonce` (16 random bytes)
+
+Signed with the issuer's device key (hybrid Ed25519 + ML-DSA-65, signature suite 2), so the
+log can tell which device pressed the button.
+
+**Valid** only if all hold, checked by the server on upload and again by the target before it
+acts:
+
+1. the hybrid signature verifies under the issuer's certificate, and that certificate verifies
+   under the account signing key;
+2. the device list with `list_version` is signed by the account signing key, trusts `issuer`
+   and lists `target` in `revoked`;
+3. `account` matches the list and both certificates;
+4. `issuer != target`.
+
+Consequences:
+
+- **Forged wipe**: the server holds no device or account signing key. Rejected.
+- **Wipe of a trusted device**: a wipe needs a list that revokes the target, and a revoked device
+  is never trusted again (`check_update`). A server cannot wipe a device the user still uses.
+- **Replay**: a wipe is bound to one account and one target. Replaying it can only wipe the same
+  already-revoked device again: idempotent. Replaying it to another device or account breaks the
+  signature. After a wipe the target keeps no state, so a replay at most erases an empty store
+  again.
+- **Wipe without revoke** does not exist (architecture: "wipe always comes with revoke").
+  **Revoke without wipe** does (retiring a device the user still holds): the device stops
+  syncing and keeps its files.
+
+## 2. Delivery to a device that can no longer sign in
+
+New routes:
+
+- `PUT /v1/devices/{device}/wipe` (full session of a trusted device of the same account): stores
+  one signed `DeviceWipe` after the checks above. A newer one replaces an older one.
+- `POST /v1/devices/{device}/wipe` with `{nonce, signature}`: the revoked device answers a normal
+  `POST /v1/auth/challenge` nonce, signed with `SignContext::AuthChallenge` for this origin,
+  exactly like `sign_in`. If the signature verifies under that device's certificate and the
+  current list revokes it, the answer is the signed `DeviceWipe` plus the signed device list
+  (or `404` when the device is revoked without a wipe). No session is created.
+
+Why challenge-signed and not a plain GET: a GET would let anyone who learns a device ID ask
+"was this device wiped?". With the challenge, only the device itself learns it, and an
+unknown or trusted device gets the same `401` as a failed sign-in (no oracle).
+
+Server-store needs: keep the certificate of a revoked device (so its challenge answer can be
+checked; today the certificate set follows the list) and one `device_wipes` row per target
+(account, target, signed bytes). SQLite and PostgreSQL, conformance cases in
+`crates/server-store`.
+
+Client flow: `sign_in` gets `401` -> the client asks for its wipe with the same identity. On a
+valid wipe it erases (3). On `404` with a verified list that revokes it, it stops syncing and
+reports "this device was removed from the account". Anything else (network, invalid
+signature, list not signed by the account) changes nothing: a server must not be able to make a
+device erase itself, or to stop it syncing, without the account's signature.
+
+The same check runs when a trusted device sees a new device list on the event stream that
+revokes itself (it may still hold a session for a moment): fetch the wipe, verify, erase.
+
+## 3. What the target erases
+
+- **Always**: device identity in the OS keystore, every account and collection key, the inbox
+  key, the local index, the chunk cache and thumbnails. Keys first, so an interrupted wipe still
+  leaves the rest unreadable.
+- **Mobile**: the app sandbox holds the synced files, so the whole sandbox goes.
+- **Desktop and CLI**: files in the user's sync folders are deleted only when `erase_files` is
+  set. The app sets it by default for "lost or stolen", and offers "remove from account, keep
+  files" for a retired computer (revoke only, no wipe).
+
+Implemented in core as `Engine::apply_wipe` behind a `Wiper` trait (keystore, index, cache,
+folders), so the daemon, the mobile bridge and the tests share one decision path.
+
+## 4. Rotation: the revoked device learns nothing new
+
+The device that sends the wipe runs, in this order:
+
+1. **Revoke**: `PUT /v1/devices` with a list that moves the target to `revoked`. Its sessions,
+   inbox grant and inbox sessions end at once. From here on the lost device cannot fetch
+   anything.
+2. **Wipe**: `PUT /v1/devices/{target}/wipe`.
+3. **Account key epoch**: a new `AccountKey` epoch via `PUT /v1/keys`, envelopes for every
+   still-trusted device and recovery, linked to the previous epoch. The revoked device gets no
+   envelope.
+4. **Collection key epochs**: a new `CollectionKey` epoch for every collection, wrapped under the
+   new account key. New `RootKey` and `MetaKey` follow (derived).
+5. **Node keys** (`docs/node-keys.md`, "Rotation"): without sharing the revoked device could
+   read the whole collection, so every folder gets a new `NodeKey` and every file a new
+   `FileKey`; records are rewritten under the new keys (metadata only) in normal signed commits,
+   in batches. Existing chunks stay as they are (the device could have downloaded them already);
+   new versions use the new file keys.
+
+**Resumable.** Any trusted device can finish a rotation another one began (the issuer may
+crash or go offline). A rotation is pending while the newest device list revoking someone has
+a higher `version` than the `for_list` value of the newest account epoch (a new field in the
+epoch batch, signed inside the account-key link), or while any live record of a collection has a
+`key_gen` older than the collection's newest epoch. The engine checks this at every sync pass
+and continues from where the records stand; every step is idempotent.
+
+**Server gate.** Once a collection has a newer key epoch, the server refuses commits that declare
+an older one (`409`, "key epoch moved"), so a trusted device that has not heard of the rotation
+yet cannot add new data under keys the revoked device holds. The device fetches the new
+envelopes and retries.
+
+## Tests (Done = all green)
+
+- proto: frozen vector for `DeviceWipe` and its signature context; verify rejects a wrong
+  account, a target still trusted, issuer = target, a list not signed by the account, a list of
+  another version, a forged or truncated signature, an issuer not in the list.
+- server (SQLite + PostgreSQL): store a wipe, replace it, refuse one for a trusted target or
+  another account; revoked device's challenge answer returns the wipe; unknown, trusted or
+  wrong-signature requests get the same `401`; revoked device's sign-in and old session token
+  both refused; replayed challenge refused; commit under an old epoch refused after rotation.
+- core: `apply_wipe` erases keys first, then index, cache, files per `erase_files`; a forged
+  wipe, a wipe for another device and a list without the revocation change nothing; rotation
+  run to completion leaves every live record at the new `key_gen` and no envelope for the
+  revoked device; a rotation interrupted at each step and resumed by another device completes.
+- sim: random seeds with a revoke + wipe in the middle of concurrent edits; invariants: the
+  revoked device commits nothing after the revoke, every record written after the rotation is
+  under keys it never held, trusted devices converge.
+- mutants on the diff, as for DR-121/DR-123.
+
+## Build order (sessions)
+
+1. This note. 2. proto `DeviceWipe` + context + vectors. 3. server store (revoked certificates,
+`device_wipes`) + conformance. 4. service + routes (store wipe, challenge-signed fetch, epoch gate).
+5. client HTTP calls. 6. core `apply_wipe` + `Wiper`. 7. core rotation (account + collection epochs).
+8. core node-key rotation, resumable. 9. sim. 10. threat model update, mutants, CI, merge.
