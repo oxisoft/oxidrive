@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use oxisoft_drive_core::{ServerApi, ServerError};
-use oxisoft_drive_proto::api::{AppendResult, Commits, ErrorCode, Head, Missing};
-use oxisoft_drive_proto::{ChunkId, CollectionId, Commit, LeaseId, Seq};
+use oxisoft_drive_core::{InboxClaimApi, ServerApi, ServerError};
+use oxisoft_drive_proto::api::{AppendResult, Commits, ErrorCode, Head, InboxItems, Missing};
+use oxisoft_drive_proto::{ChunkId, CollectionId, Commit, InboxItemId, LeaseId, Seq};
 
 use super::{ApiError, Session};
 
@@ -149,6 +149,47 @@ impl ServerApi for HttpServer {
             .with_token(|token| {
                 let session = Arc::clone(&self.session);
                 async move { session.api().get_chunk(&token, collection, id).await }
+            })
+            .await
+            .map_err(server_error)
+    }
+}
+
+impl InboxClaimApi for HttpServer {
+    async fn inbox_items(
+        &self,
+        collection: CollectionId,
+        after: Option<(u64, InboxItemId)>,
+        limit: u32,
+    ) -> Result<InboxItems, ServerError> {
+        self.session
+            .with_token(|token| {
+                let session = Arc::clone(&self.session);
+                async move {
+                    session
+                        .api()
+                        .inbox_items(&token, collection, after, limit)
+                        .await
+                }
+            })
+            .await
+            .map_err(server_error)
+    }
+
+    async fn delete_inbox_item(
+        &self,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> Result<(), ServerError> {
+        self.session
+            .with_token(|token| {
+                let session = Arc::clone(&self.session);
+                async move {
+                    session
+                        .api()
+                        .delete_inbox_item(&token, collection, item)
+                        .await
+                }
             })
             .await
             .map_err(server_error)

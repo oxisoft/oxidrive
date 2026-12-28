@@ -7,14 +7,14 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use oxisoft_drive_core::{ServerApi, ServerError};
+use oxisoft_drive_core::{InboxClaimApi, ServerApi, ServerError};
 use oxisoft_drive_crypto::keys::{AccountKey, AccountSigningKey, DeviceIdentity};
-use oxisoft_drive_proto::api::{AppendResult, Commits, Head, Missing};
+use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, InboxListing, Missing};
 use oxisoft_drive_proto::{
     AccountId, CertificateHash, ChunkId, CollectionId, Commit, DEVICE_FORMAT, DeviceCertificate,
-    DeviceEntry, DeviceId, DeviceList, LeaseId, Seq, Signed,
+    DeviceEntry, DeviceId, DeviceList, InboxItemId, LeaseId, Seq, Signed,
 };
-use oxisoft_drive_server::{FsBlobStore, Service, ServiceError, Settings, SystemClock};
+use oxisoft_drive_server::{Caller, FsBlobStore, Service, ServiceError, Settings, SystemClock};
 use oxisoft_drive_server_postgres::PostgresStore;
 use oxisoft_drive_server_sqlite::SqliteStore;
 use oxisoft_drive_server_store::MetaStore;
@@ -321,6 +321,64 @@ impl<M: MetaStore> ServerApi for ServiceServer<M> {
         id: ChunkId,
     ) -> impl Future<Output = Result<Vec<u8>, ServerError>> + Send {
         let result = self.run(self.service.get_chunk(self.account, collection, id));
+        std::future::ready(result.map_err(server_error))
+    }
+}
+
+impl<M: MetaStore> ServiceServer<M> {
+    /// A full-session caller of this account. The inbox claim calls check only the account,
+    /// so the device is a placeholder.
+    fn caller(&self) -> Caller {
+        Caller {
+            account: self.account,
+            device: DeviceId::from_bytes([0; 16]),
+        }
+    }
+}
+
+/// Decodes a stored `Signed<..>`, as the HTTP handler does.
+fn decode<T: for<'b> minicbor::Decode<'b, ()>>(bytes: &[u8]) -> Result<T, ServerError> {
+    minicbor::decode(bytes).map_err(|error| ServerError::Rejected(error.to_string()))
+}
+
+impl<M: MetaStore> InboxClaimApi for ServiceServer<M> {
+    fn inbox_items(
+        &self,
+        collection: CollectionId,
+        after: Option<(u64, InboxItemId)>,
+        limit: u32,
+    ) -> impl Future<Output = Result<InboxItems, ServerError>> + Send {
+        let result = self
+            .run(
+                self.service
+                    .inbox_items(self.caller(), collection, after, limit),
+            )
+            .map_err(server_error)
+            .and_then(|listed| {
+                listed
+                    .into_iter()
+                    .map(|listed| {
+                        Ok(InboxListing {
+                            created_ms: listed.item.created_ms,
+                            item: decode(&listed.item.signed)?,
+                            grant: decode(&listed.grant)?,
+                        })
+                    })
+                    .collect::<Result<_, _>>()
+                    .map(|items| InboxItems { items })
+            });
+        std::future::ready(result)
+    }
+
+    fn delete_inbox_item(
+        &self,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send {
+        let result = self.run(
+            self.service
+                .delete_inbox_item(self.caller(), collection, item),
+        );
         std::future::ready(result.map_err(server_error))
     }
 }

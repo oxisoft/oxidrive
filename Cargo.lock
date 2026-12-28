@@ -2025,6 +2025,7 @@ dependencies = [
 name = "oxisoft-drive-testkit"
 version = "0.2.3"
 dependencies = [
+ "minicbor",
  "oxisoft-drive-chunking",
  "oxisoft-drive-core",
  "oxisoft-drive-crypto",

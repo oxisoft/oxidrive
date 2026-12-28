@@ -233,6 +233,11 @@ break).
    item's file key is never imported; nothing is uploaded again. The replay check runs before
    the payload is opened. Names taken in the library folder get a `(photo n)` suffix.
    Thumbnail chunks are not referenced by the record yet (no thumbnail field in `NodePayload`).
-   Still open: the `ServerApi` inbox calls + engine wiring (one claim commit, then DELETE),
-   the uploader side, testkit fakes.
+   Session 8: the claim calls are their own core trait `InboxClaimApi: ServerApi`
+   (`inbox_items`, `delete_inbox_item`; full sessions only), so the uploader and the plain
+   sync path never see them. Implemented for `Arc<T>`, the client's `HttpServer` and the
+   testkit's `ServiceServer` (test `crates/testkit/tests/inbox_claim_api.rs`); `MemServer`,
+   `Flaky` and the sim backend follow with the engine pass.
+   Still open: engine wiring (list, `check_item` + `claim_item`, one claim commit, then
+   DELETE), the uploader side, the `MemServer` fake.
 6. sim, threat-model update, mutants, PR green on 3 OSes, merge.
