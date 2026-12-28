@@ -248,6 +248,16 @@ after the trust check and before the head check (`Service::append`, test
 - sim: random seeds with a revoke + wipe in the middle of concurrent edits; invariants: the
   revoked device commits nothing after the revoke, every record written after the rotation is
   under keys it never held, trusted devices converge.
+  Done (s9a): `crates/sim` rotates the collection key in about half the epochs at a random
+  tick (own random stream, so older seeds keep their timelines); each device takes the new
+  keys at once or lags until a record it can't open (`MissingKey`) or the epoch gate
+  (`KeyEpochMoved`) makes it fetch them, or it restarts. Rotation thus runs inside ordinary,
+  interleaved and faulty syncs and across crashes. New invariant at every settle: every live
+  node on every device, the fresh one included, is at the current epoch's `key_gen`. Test
+  `seeds_rotate_keys_under_faults` asserts the seeds really rotate, fetch and fail mid-way.
+  Open (s9b): a sim device actually revoked (server refuses it, its later commits never
+  land), records after the rotation unopenable with its keys, and the server epoch gate in
+  the sim (`Backend::Sqlite` stores no collection key envelopes yet).
 - mutants on the diff, as for DR-121/DR-123.
 
 ## Build order (sessions)

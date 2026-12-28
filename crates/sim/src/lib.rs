@@ -22,6 +22,16 @@
 //! parent's key is checked by every replay, the fresh device's above all. (A node keeping
 //! its key across edits and moves is tested in testkit `engine.rs`: here a deleted node a
 //! device brings back rightly gets a fresh key, which a timeline check can't tell apart.)
+//!
+//! **Key rotations (DR-124):** in about half the epochs, at a random tick, the collection key
+//! rotates, as after a device revoke. Each device picks up the new key at once or lags: it
+//! keeps syncing under the old epoch until a record it can't open (missing key) or the
+//! server's epoch gate makes it fetch the new keys, as the client does, or until it restarts.
+//! Rotation then runs inside ordinary syncs, so it meets edits on other devices, interleaved
+//! syncs, injected failures and crashes half way. Once quiet, 5. **rotation complete:** every
+//! live node on every device, the fresh one included, carries the current epoch's key.
+//! Rotations draw from their own random stream, so the timeline of every older seed stays
+//! the same.
 
 mod http;
 mod inbox;
@@ -35,10 +45,13 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use oxisoft_drive_core::ServerApi;
-use oxisoft_drive_core::{FileSystem, FsError, FsRules, RelPath, RemoteKind, SyncReport};
+use oxisoft_drive_core::{
+    EngineError, FileSystem, FsError, FsRules, RelPath, RemoteKind, ServerError, SyncReport,
+};
 use oxisoft_drive_proto::{Name, NodeId, RecordKey};
 use oxisoft_drive_testkit::{
-    Device, MemFs, MemServer, ServerFailure, ServiceServer, Tree, World, contents,
+    Device, MemFs, MemServer, ServerFailure, ServiceServer, Tree, World, collection_keys, contents,
+    trusted_keys,
 };
 use rand_chacha::ChaCha20Rng;
 use rand_core::{Rng, SeedableRng};
@@ -84,6 +97,10 @@ pub struct Summary {
     pub retries: usize,
     /// Conflicts resolved by keeping both versions.
     pub conflicts: usize,
+    /// Collection key rotations.
+    pub rotations: usize,
+    /// Times a lagging device fetched the newer keys after a sync ran into them.
+    pub key_fetches: usize,
 }
 
 impl fmt::Display for Summary {
@@ -91,7 +108,7 @@ impl fmt::Display for Summary {
         write!(
             f,
             "{} devices{}, {} edits, {} syncs, {} interleaved, {} faults, {} crashes, \
-             {} commits, {} retries, {} conflicts",
+             {} commits, {} retries, {} conflicts, {} rotations, {} key fetches",
             self.devices,
             if self.case_insensitive {
                 " (case-insensitive)"
@@ -105,7 +122,9 @@ impl fmt::Display for Summary {
             self.crashes,
             self.commits,
             self.retries,
-            self.conflicts
+            self.conflicts,
+            self.rotations,
+            self.key_fetches
         )
     }
 }
@@ -235,6 +254,8 @@ struct Edit {
 struct Interleaved {
     edit: Option<Edit>,
     sync: Option<Result<SyncReport, String>>,
+    /// Why the other device fetched newer keys, if it did.
+    fetched: Option<String>,
     counter: u64,
 }
 
@@ -243,7 +264,11 @@ struct Sim<S> {
     config: Config,
     world: World<S>,
     rng: ChaCha20Rng,
+    /// Draws the key rotations, apart from `rng` so older seeds keep their timelines.
+    rotation_rng: ChaCha20Rng,
     devices: Vec<Shared<S>>,
+    /// Devices still on the keys from before the last rotation.
+    lagging: Vec<bool>,
     /// The tick until which each device is offline.
     offline_until: Vec<usize>,
     tick: usize,
@@ -285,7 +310,9 @@ impl<S: ServerApi + 'static> Sim<S> {
             // Devices 0..count commit; the fresh device checking convergence doesn't.
             world: World::with_server(rules, count - 1, server),
             rng,
+            rotation_rng: ChaCha20Rng::seed_from_u64(seed ^ 0x6b65_795f_726f_7461),
             devices: Vec::new(),
+            lagging: vec![false; count],
             offline_until: vec![0; count],
             tick: 0,
             counter: 0,
@@ -310,7 +337,13 @@ impl<S: ServerApi + 'static> Sim<S> {
 
     fn run(mut self) -> Result<Summary, Failure> {
         for epoch in 0..self.config.epochs {
-            for _ in 0..self.config.ticks {
+            let ticks = self.config.ticks as u64;
+            let rotate_at = (ticks > 0 && self.rotation_rng.next_u64() % 2 == 0)
+                .then(|| self.rotation_rng.next_u64() % ticks);
+            for at in 0..ticks {
+                if rotate_at == Some(at) {
+                    self.rotate();
+                }
                 self.tick += 1;
                 self.step()?;
             }
@@ -383,6 +416,49 @@ impl<S: ServerApi + 'static> Sim<S> {
                 self.go_offline();
                 Ok(())
             }
+        }
+    }
+
+    /// The collection key rotates (a device was revoked); each device takes the new keys now
+    /// or lags behind.
+    fn rotate(&mut self) {
+        let epochs = self.world.rotate();
+        self.summary.rotations += 1;
+        let mut lagging = Vec::new();
+        for d in 0..self.devices.len() {
+            if self.rotation_rng.next_u64() % 2 == 0 {
+                let (keys, trusted) = self.world.keys();
+                lock(&self.devices[d]).engine.update_keys(keys, trusted);
+                self.lagging[d] = false;
+            } else {
+                self.lagging[d] = true;
+                lagging.push(format!("d{d}"));
+            }
+        }
+        self.log(format_args!(
+            "key rotation to epoch {}, lagging: {}",
+            epochs - 1,
+            if lagging.is_empty() {
+                "none".to_owned()
+            } else {
+                lagging.join(" ")
+            }
+        ));
+    }
+
+    /// Device `d` syncs; one that runs into newer keys fetches them and syncs again.
+    fn sync_device(&mut self, d: usize) -> Result<SyncReport, String> {
+        let (epochs, trusted) = (self.world.epochs(), self.world.trusted);
+        let (result, fetched) = sync_fetching_keys(&mut lock(&self.devices[d]), epochs, trusted);
+        self.fetched(d, fetched);
+        result
+    }
+
+    fn fetched(&mut self, d: usize, fetched: Option<String>) {
+        if let Some(why) = fetched {
+            self.summary.key_fetches += 1;
+            self.lagging[d] = false;
+            self.log(format_args!("d{d} fetches the newer keys ({why})"));
         }
     }
 
@@ -515,7 +591,7 @@ impl<S: ServerApi + 'static> Sim<S> {
         let Some(d) = self.online_device() else {
             return Ok(());
         };
-        let result = lock(&self.devices[d]).sync().map_err(|e| e.to_string());
+        let result = self.sync_device(d);
         self.checked(d, "sync", result, true).map(drop)
     }
 
@@ -541,20 +617,24 @@ impl<S: ServerApi + 'static> Sim<S> {
         let mut counter = self.counter;
         let slot: Arc<Mutex<Option<Interleaved>>> = Arc::default();
         let out = Arc::clone(&slot);
+        let (epochs, trusted) = (self.world.epochs(), self.world.trusted);
         self.world.server.interleave_after(
             at,
             Box::new(move || {
                 let edit = user_edits.then(|| edit(&fs, &mut rng, &mut counter));
-                let sync =
-                    other_device.map(|device| lock(&device).sync().map_err(|e| e.to_string()));
+                let (sync, fetched) = other_device.map_or((None, None), |device| {
+                    let (result, fetched) = sync_fetching_keys(&mut lock(&device), epochs, trusted);
+                    (Some(result), fetched)
+                });
                 *lock(&out) = Some(Interleaved {
                     edit,
                     sync,
+                    fetched,
                     counter,
                 });
             }),
         );
-        let result = lock(&self.devices[a]).sync().map_err(|e| e.to_string());
+        let result = self.sync_device(a);
         self.world.server.cancel_failures();
 
         let fired = lock(&slot).take();
@@ -568,6 +648,9 @@ impl<S: ServerApi + 'static> Sim<S> {
             if let Some(edit) = &inside.edit {
                 clean = false;
                 self.record_edit(a, edit);
+            }
+            if let Some(b) = other {
+                self.fetched(b, inside.fetched);
             }
             if let (Some(b), Some(result)) = (other, inside.sync) {
                 self.checked(b, "sync inside", result, true)?;
@@ -638,6 +721,8 @@ impl<S: ServerApi + 'static> Sim<S> {
         self.log(format_args!("d{d} crashes and restarts"));
         let device = Arc::clone(&self.devices[d]);
         let reopened = self.world.reopen(&mut lock(&device));
+        // A restarted device unwraps the keys there are now.
+        self.lagging[d] = false;
         reopened.map_err(|error| self.fail(format!("d{d} didn't restart: {error}")))
     }
 
@@ -665,12 +750,21 @@ impl<S: ServerApi + 'static> Sim<S> {
     /// Every device syncs until none has anything left to do; then the invariants.
     fn settle(&mut self, epoch: usize) -> Result<(), Failure> {
         self.offline_until.fill(0);
+        // A lagging device that never ran into the newer keys fetches them now, as the client
+        // does on its periodic key check.
+        for d in 0..self.devices.len() {
+            if self.lagging[d] {
+                let (keys, trusted) = self.world.keys();
+                lock(&self.devices[d]).engine.update_keys(keys, trusted);
+                self.fetched(d, Some("periodic key check".to_owned()));
+            }
+        }
         let expected = self.dirty.clone();
         let mut quiet = false;
         for _ in 0..16 {
             let mut work = 0;
             for d in 0..self.devices.len() {
-                let result = lock(&self.devices[d]).sync().map_err(|e| e.to_string());
+                let result = self.sync_device(d);
                 let report = self.checked(d, "settling sync", result, true)?;
                 work += report.planned + report.deferred;
             }
@@ -716,6 +810,19 @@ impl<S: ServerApi + 'static> Sim<S> {
         if live_keys(&fresh) != keys {
             return Err(self.fail("a new device holds other node keys than device 0"));
         }
+        let key_epoch = self.world.epochs() - 1;
+        for d in 0..=self.devices.len() {
+            let stale = if d == self.devices.len() {
+                stale_node(&fresh, key_epoch)
+            } else {
+                stale_node(&lock(&self.devices[d]), key_epoch)
+            };
+            if let Some((node, key_gen)) = stale {
+                return Err(self.fail(format!(
+                    "rotation incomplete: d{d} sees live {node:?} at key epoch {key_gen}, not {key_epoch}"
+                )));
+            }
+        }
         if let Some(leftover) = first.keys().find(|path| {
             path.to_string()
                 .split('/')
@@ -742,6 +849,42 @@ impl<S: ServerApi + 'static> Sim<S> {
         ));
         Ok(())
     }
+}
+
+/// One sync; if it runs into keys this device lacks (a record of a newer epoch, or the
+/// server's epoch gate), the device fetches the current keys, as the client does, and syncs
+/// again. Returns why it fetched, if it did.
+fn sync_fetching_keys<S: ServerApi>(
+    device: &mut Device<S>,
+    epochs: u32,
+    trusted: usize,
+) -> (Result<SyncReport, String>, Option<String>) {
+    match device.sync() {
+        Err(
+            error @ (EngineError::MissingKey { .. }
+            | EngineError::Server(ServerError::KeyEpochMoved)),
+        ) => {
+            device
+                .engine
+                .update_keys(collection_keys(epochs), trusted_keys(trusted));
+            let result = device.sync().map_err(|e| e.to_string());
+            (result, Some(error.to_string()))
+        }
+        other => (other.map_err(|e| e.to_string()), None),
+    }
+}
+
+/// A live node whose record is not yet under epoch `epoch`'s keys, with its key epoch.
+fn stale_node<S: ServerApi>(device: &Device<S>, epoch: u32) -> Option<(NodeId, u32)> {
+    device
+        .engine
+        .state()
+        .remote
+        .iter()
+        .find(|(_, entry)| {
+            !matches!(entry.node.kind, RemoteKind::Deleted) && entry.key_gen != epoch
+        })
+        .map(|(node, entry)| (*node, entry.key_gen))
 }
 
 /// The key of every live node a device knows.

@@ -136,6 +136,27 @@ fn regressions() {
     }
 }
 
+/// The fixed seeds really rotate keys (DR-124): rotations happen, lagging devices run into
+/// the newer keys and fetch them, and rotation runs while syncs fail and devices crash.
+#[test]
+fn seeds_rotate_keys_under_faults() {
+    let (mut rotations, mut fetches, mut runs_with_both) = (0, 0, 0);
+    for seed in 0..10 {
+        let summary = run(seed, CONFIG).unwrap_or_else(|failure| panic!("{failure}"));
+        rotations += summary.rotations;
+        fetches += summary.key_fetches;
+        if summary.rotations > 0 && summary.faults > 0 && summary.crashes > 0 {
+            runs_with_both += 1;
+        }
+    }
+    assert!(rotations >= 10, "{rotations} rotations in 10 seeds");
+    assert!(fetches >= 5, "{fetches} key fetches in 10 seeds");
+    assert!(
+        runs_with_both >= 5,
+        "{runs_with_both} runs rotated under faults"
+    );
+}
+
 /// Seeds on the real server with SQLite (server storage H3).
 #[test]
 fn seeds_on_sqlite() {

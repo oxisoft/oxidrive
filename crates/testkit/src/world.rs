@@ -10,7 +10,7 @@ use oxisoft_drive_core::{
     ServerApi, SyncReport,
 };
 use oxisoft_drive_crypto::keys::CollectionKey;
-use oxisoft_drive_crypto::sign::SigningKey;
+use oxisoft_drive_crypto::sign::{SigningKey, VerifyingKey};
 use oxisoft_drive_proto::{CollectionId, DeviceId};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
@@ -38,8 +38,9 @@ pub struct World<S = MemServer> {
     pub rules: FsRules,
     /// How many devices are trusted (device numbers `0..=trusted`).
     pub trusted: usize,
-    /// Collection key epochs every device holds (`0..epochs`, the last one current).
-    epochs: u32,
+    /// Collection key epochs every device opened now holds (`0..epochs`, the last one
+    /// current); [`World::rotate`] adds one.
+    epochs: std::sync::atomic::AtomicU32,
     /// Engines opened so far: every engine gets its own random stream, as real ones draw from
     /// the operating system, so a restarted engine never repeats node IDs.
     opened: std::sync::atomic::AtomicU64,
@@ -79,7 +80,7 @@ impl<S: ServerApi> World<S> {
             collection: COLLECTION,
             rules,
             trusted,
-            epochs: 1,
+            epochs: std::sync::atomic::AtomicU32::new(1),
             opened: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -87,9 +88,32 @@ impl<S: ServerApi> World<S> {
     /// The same world after `epochs - 1` key rotations: every device holds the collection
     /// keys of epochs `0..epochs` and writes under the last one. Set before opening devices.
     #[must_use]
-    pub const fn with_epochs(mut self, epochs: u32) -> Self {
-        self.epochs = if epochs == 0 { 1 } else { epochs };
+    pub fn with_epochs(self, epochs: u32) -> Self {
+        self.epochs
+            .store(epochs.max(1), std::sync::atomic::Ordering::SeqCst);
         self
+    }
+
+    /// One more collection key rotation (DR-124): devices opened or reopened from now on
+    /// hold the new epoch's key too and write under it; running engines keep their keys
+    /// until handed [`World::keys`]. Returns the new number of epochs.
+    pub fn rotate(&self) -> u32 {
+        self.epochs
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    /// How many collection key epochs there are now.
+    #[must_use]
+    pub fn epochs(&self) -> u32 {
+        self.epochs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The collection keys and trusted devices every device holds now, as handed to
+    /// `Engine::update_keys` after a rotation.
+    #[must_use]
+    pub fn keys(&self) -> (CollectionKeys, BTreeMap<DeviceId, VerifyingKey>) {
+        (collection_keys(self.epochs()), trusted_keys(self.trusted))
     }
 
     /// The signing key of device `number` (the same in every world).
@@ -105,24 +129,7 @@ impl<S: ServerApi> World<S> {
         fs: &Arc<MemFs>,
         index: &Arc<MemIndex>,
     ) -> Result<DeviceEngine<S>, EngineError> {
-        let trusted = (0..=self.trusted)
-            .map(|d| {
-                let key = Self::signing_key(d).verifying_key();
-                (DeviceId::from_key(&key), key)
-            })
-            .collect();
-        // Every device unwraps the same collection keys; seeded RNGs stand in for that.
-        let mut keys = CollectionKeys::new(CollectionKey::generate(
-            &mut ChaCha20Rng::from_seed([77; 32]),
-            0,
-        ));
-        for epoch in 1..self.epochs {
-            let seed = 77_u8.wrapping_add(u8::try_from(epoch).unwrap_or(u8::MAX));
-            keys.add(CollectionKey::generate(
-                &mut ChaCha20Rng::from_seed([seed; 32]),
-                epoch,
-            ));
-        }
+        let (keys, trusted) = self.keys();
         let label = format!("d{number}");
         let config = EngineConfig {
             collection: self.collection,
@@ -192,6 +199,35 @@ impl<S: ServerApi> Device<S> {
     pub fn tree(&self) -> Tree {
         self.fs.tree()
     }
+}
+
+/// The collection keys of epochs `0..epochs` (the last one current) that every device of
+/// every world unwraps; seeded RNGs stand in for the unwrapping.
+#[must_use]
+pub fn collection_keys(epochs: u32) -> CollectionKeys {
+    let mut keys = CollectionKeys::new(CollectionKey::generate(
+        &mut ChaCha20Rng::from_seed([77; 32]),
+        0,
+    ));
+    for epoch in 1..epochs {
+        let seed = 77_u8.wrapping_add(u8::try_from(epoch).unwrap_or(u8::MAX));
+        keys.add(CollectionKey::generate(
+            &mut ChaCha20Rng::from_seed([seed; 32]),
+            epoch,
+        ));
+    }
+    keys
+}
+
+/// The devices `0..=trusted` may commit, by their [`World::signing_key`]s.
+#[must_use]
+pub fn trusted_keys(trusted: usize) -> BTreeMap<DeviceId, VerifyingKey> {
+    (0..=trusted)
+        .map(|d| {
+            let key = World::<MemServer>::signing_key(d).verifying_key();
+            (DeviceId::from_key(&key), key)
+        })
+        .collect()
 }
 
 /// Every file content of a tree.

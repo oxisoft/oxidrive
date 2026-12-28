@@ -41,7 +41,9 @@ pub use server::MemServer;
 pub use service_server::{
     ACCOUNT, ServiceInbox, ServiceServer, SetupError, account_signing_key, new_postgres_database,
 };
-pub use world::{COLLECTION, Device, DeviceEngine, Tree, World, contents};
+pub use world::{
+    COLLECTION, Device, DeviceEngine, Tree, World, collection_keys, contents, trusted_keys,
+};
 
 /// Runs `future` to completion on the current thread. In-memory implementations complete
 /// immediately, so tests stay deterministic.
