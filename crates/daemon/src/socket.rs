@@ -73,13 +73,13 @@ mod unix {
         /// # Errors
         ///
         /// [`BindError::InUse`] for a live daemon, [`BindError::Io`] otherwise.
-        pub async fn bind(path: &Path) -> Result<Self, BindError> {
+        pub fn bind(path: &Path) -> Result<Self, BindError> {
             if let Some(dir) = path.parent() {
                 create_private_dir(dir).map_err(|error| BindError::io(path, error))?;
             }
             match std::fs::symlink_metadata(path) {
                 Ok(_) => {
-                    if UnixStream::connect(path).await.is_ok() {
+                    if std::os::unix::net::UnixStream::connect(path).is_ok() {
                         return Err(BindError::InUse(path.to_owned()));
                     }
                     std::fs::remove_file(path).map_err(|error| BindError::io(path, error))?;
@@ -206,8 +206,7 @@ mod windows {
         /// # Errors
         ///
         /// [`BindError::InUse`] for a live daemon, [`BindError::Io`] otherwise.
-        #[expect(clippy::unused_async, reason = "same signature as the Unix listener")]
-        pub async fn bind(path: &Path) -> Result<Self, BindError> {
+        pub fn bind(path: &Path) -> Result<Self, BindError> {
             let next = ServerOptions::new()
                 .first_pipe_instance(true)
                 .reject_remote_clients(true)
@@ -291,7 +290,7 @@ mod tests {
     async fn a_client_reaches_the_daemon_twice() {
         let dir = tempfile::tempdir().unwrap();
         let path = socket_path(dir.path());
-        let mut listener = Listener::bind(&path).await.unwrap();
+        let mut listener = Listener::bind(&path).unwrap();
         for _ in 0..2 {
             let server = answer_one(&mut listener);
             let client = async {
@@ -313,15 +312,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = socket_path(dir.path());
         assert!(connect(&path).await.is_err(), "nothing listens yet");
-        let first = Listener::bind(&path).await.unwrap();
+        let first = Listener::bind(&path).unwrap();
         assert!(matches!(
-            Listener::bind(&path).await,
+            Listener::bind(&path),
             Err(BindError::InUse(taken)) if taken == path
         ));
         drop(first);
         #[cfg(unix)]
         assert!(!path.exists(), "the socket file goes with the listener");
-        drop(Listener::bind(&path).await.unwrap());
+        drop(Listener::bind(&path).unwrap());
     }
 
     #[cfg(unix)]
@@ -335,7 +334,7 @@ mod tests {
         // A socket file nobody listens on, as a killed daemon leaves it.
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         assert!(path.exists());
-        let _listener = Listener::bind(&path).await.unwrap();
+        let _listener = Listener::bind(&path).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
