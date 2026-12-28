@@ -236,8 +236,19 @@ break).
    Session 8: the claim calls are their own core trait `InboxClaimApi: ServerApi`
    (`inbox_items`, `delete_inbox_item`; full sessions only), so the uploader and the plain
    sync path never see them. Implemented for `Arc<T>`, the client's `HttpServer` and the
-   testkit's `ServiceServer` (test `crates/testkit/tests/inbox_claim_api.rs`); `MemServer`,
-   `Flaky` and the sim backend follow with the engine pass.
-   Still open: engine wiring (list, `check_item` + `claim_item`, one claim commit, then
-   DELETE), the uploader side, the `MemServer` fake.
+   testkit's `ServiceServer` (test `crates/testkit/tests/inbox_claim_api.rs`).
+   Session 9: `MemServer` keeps an inbox (`put_inbox_item` stores what a locked device would
+   leave, unchecked) and `Flaky` fails `inbox_items` / `delete_inbox_item` on demand (a lost
+   delete answer still deletes); test `crates/testkit/tests/mem_inbox.rs`. Engine pass
+   `Engine::claim_inbox(&InboxAuthority) -> ClaimReport` (`crates/core/src/engine/claim.rs`):
+   list every complete item (paged), verify each against its device's certificate and the
+   current device list, claim, commit all imports through the normal bounded commit path (a
+   lost race refreshes and claims again, so items of a commit that landed become
+   `already_claimed`), and only then DELETE (`NotFound` = done). An item that doesn't open or
+   whose chunks disagree is refused and kept, never blocking the rest. Epoch-moved items are
+   reported and kept (re-chunking still open). Tests `crates/testkit/tests/engine_inbox.rs`:
+   photos reach every device, replay of a claimed or deleted photo imports nothing, an
+   untrusted phone's item stays, a failed delete is finished by the next pass.
+   Still open: re-chunking of epoch-moved items, the uploader side, an end-to-end test on
+   `ServiceServer` (real append with inbox-held chunks), sim backend coverage.
 6. sim, threat-model update, mutants, PR green on 3 OSes, merge.
