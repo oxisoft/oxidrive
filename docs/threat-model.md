@@ -289,8 +289,11 @@ private-information-retrieval or client-driven garbage collection design becomes
   GitHub build provenance attestation; every archive also an SBOM attestation. Users verify with
   `gh attestation verify --signer-workflow ...` (README, "Verifying a release"), which ties a
   file to this repository, this workflow and the tag. A stolen maintainer laptop alone cannot
-  produce a valid attestation. Missing: a reproducible-build check of `oxidrive-server`
-  (DR-119), so the attestation does not have to be trusted blindly.
+  produce a valid attestation. The Linux `oxidrive-server` build is reproducible: the release
+  workflow's dry run (every pull request touching it) builds it a second time from another
+  directory with a fresh target dir and fails unless the bytes match, so anyone can rebuild the
+  tag and compare instead of trusting the attestation blindly. Remaining: the check runs on
+  pull requests, not on the tag build itself, and only on Linux.
 
 ## Cryptography review
 

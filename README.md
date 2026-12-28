@@ -51,6 +51,20 @@ sha256sum --check --ignore-missing SHA256SUMS
 
 A file that fails either check did not come from this repository: do not run it.
 
+The Linux `oxidrive-server` build is reproducible: CI builds it twice, from two different
+directories with separate target dirs, and fails unless both binaries are byte-identical (every
+pull request that touches the release workflow). To rebuild it yourself, check out the tag and
+run, with the toolchain from `rust-toolchain.toml`, the release's own command (same package set,
+so features unify the same way):
+
+```sh
+cargo build --release --locked --target x86_64-unknown-linux-gnu \
+  --bins -p oxisoft-drive-daemon -p oxisoft-drive-server
+```
+
+On the runner's Ubuntu image the `oxidrive-server` inside the archive should match byte for
+byte; a different system linker or libc can change the bytes.
+
 ## Development
 
 Requires the Rust toolchain pinned in `rust-toolchain.toml` (installed automatically by
