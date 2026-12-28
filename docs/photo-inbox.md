@@ -314,3 +314,16 @@ break).
    shows as waiting, never as claimed. Test
    `the_unlock_check_tells_claimed_waiting_and_dropped_uploads_apart`.
 6. sim, threat-model update, mutants, PR green on 3 OSes, merge.
+   Session 16: the inbox simulator, `oxisoft_drive_sim::run_inbox(seed, config)` (crates/sim/src/inbox.rs,
+   in-memory server). A locked phone uploads through core's `InboxUploader` over testkit's new
+   `MemInbox` (an `InboxUploadApi` on `MemServer`: only declared chunks, complete after the last
+   one); two devices claim at random (some passes with an injected `inbox_items`,
+   `delete_inbox_item` or `append` failure, lost answers included), sync and delete photos; the
+   server replays once-completed items and drops listed ones. At each settle: inbox drained,
+   devices agree, no foreign content, and per upload the unlock check says claimed (held exactly
+   once, or deleted and never back) or missing (only if the server dropped it, held nowhere),
+   never waiting; no item is reported imported twice, no trusted item refused. 40 seeds x 3
+   epochs x 60 ticks green in the unit test, which also asserts the runs reach lost items and
+   recognised replays. The first run caught a wrong expectation in the sim itself: a dropped item
+   the server later replays is legitimately imported, and a pass can commit and still fail before
+   its report, so the collection (via the unlock check), not the reports, says what was claimed.

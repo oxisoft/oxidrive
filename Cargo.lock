@@ -2012,8 +2012,10 @@ dependencies = [
 name = "oxisoft-drive-sim"
 version = "0.2.3"
 dependencies = [
+ "oxisoft-drive-chunking",
  "oxisoft-drive-client",
  "oxisoft-drive-core",
+ "oxisoft-drive-crypto",
  "oxisoft-drive-proto",
  "oxisoft-drive-testkit",
  "rand_chacha 0.10.1",
