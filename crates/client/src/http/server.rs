@@ -39,6 +39,10 @@ fn server_error(error: ApiError) -> ServerError {
             ..
         } => ServerError::NotFound,
         ApiError::Server {
+            code: ErrorCode::KeyEpochMoved,
+            ..
+        } => ServerError::KeyEpochMoved,
+        ApiError::Server {
             status,
             code,
             message,
@@ -262,5 +266,38 @@ impl InboxUploadApi for InboxHttp {
             })
             .await
             .map_err(server_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(status: u16, code: ErrorCode) -> ApiError {
+        ApiError::Server {
+            status,
+            code,
+            message: "m".into(),
+            head: None,
+            retry_after: None,
+        }
+    }
+
+    #[test]
+    fn a_moved_key_epoch_is_its_own_engine_error() {
+        // DR-124: never a plain refusal or a stale head, so the engine refreshes its keys
+        // instead of giving up or retrying the same commit.
+        assert_eq!(
+            server_error(refusal(409, ErrorCode::KeyEpochMoved)),
+            ServerError::KeyEpochMoved
+        );
+        assert_eq!(
+            server_error(refusal(409, ErrorCode::Conflict)),
+            ServerError::Rejected("Conflict: m".into())
+        );
+        assert_eq!(
+            server_error(refusal(404, ErrorCode::NotFound)),
+            ServerError::NotFound
+        );
     }
 }

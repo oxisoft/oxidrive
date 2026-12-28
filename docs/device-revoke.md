@@ -117,6 +117,13 @@ reports "this device was removed from the account". Anything else (network, inva
 signature, list not signed by the account) changes nothing: a server must not be able to make a
 device erase itself, or to stop it syncing, without the account's signature.
 
+Client side (`crates/client`): `Api::put_wipe` / `Api::fetch_wipe` are the two routes;
+`Session::wipe_status` answers a fresh challenge with the device identity key (an inbox session
+cannot ask) and returns the `WipeAnswer` unverified, for the caller to check against the pinned
+account key. A `409 KeyEpochMoved` reaches the engine as its own `ServerError::KeyEpochMoved`,
+never as a stale head or a plain refusal. Test `tests/http.rs` `a_revoked_device_fetches_its_wipe`
+runs against the real server in process.
+
 The same check runs when a trusted device sees a new device list on the event stream that
 revokes itself (it may still hold a session for a moment): fetch the wipe, verify, erase.
 

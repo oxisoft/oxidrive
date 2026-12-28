@@ -149,6 +149,17 @@ impl ServiceServer<PostgresStore> {
     }
 }
 
+/// The seed of the random stream that sets up a new server's account; its first draw is the
+/// account signing key.
+const ACCOUNT_SEED: u64 = 1;
+
+/// The account signing key of every server set up with trusted devices (the same in every
+/// world), for tests that act as the account: signing a device list that revokes a device.
+#[must_use]
+pub fn account_signing_key() -> AccountSigningKey {
+    AccountSigningKey::generate(&mut ChaCha20Rng::seed_from_u64(ACCOUNT_SEED))
+}
+
 fn runtime() -> Result<tokio::runtime::Runtime, SetupError> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -184,7 +195,7 @@ impl<M: MetaStore> ServiceServer<M> {
                 temporary: None,
             });
         };
-        let mut rng = ChaCha20Rng::seed_from_u64(1);
+        let mut rng = ChaCha20Rng::seed_from_u64(ACCOUNT_SEED);
         let signing = AccountSigningKey::generate(&mut rng);
         let meta = AccountKey::generate(&mut rng, 0).meta();
         let certificates: Vec<Signed<DeviceCertificate>> = (0..=trusted)
@@ -249,6 +260,7 @@ impl<M: MetaStore> ServiceServer<M> {
 fn server_error(error: ServiceError) -> ServerError {
     match error {
         ServiceError::NotFound => ServerError::NotFound,
+        ServiceError::KeyEpochMoved(_) => ServerError::KeyEpochMoved,
         ServiceError::Store(error) => ServerError::Unavailable(error.to_string()),
         ServiceError::Blob(error) => ServerError::Unavailable(error.to_string()),
         other => ServerError::Rejected(other.to_string()),
