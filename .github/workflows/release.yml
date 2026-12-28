@@ -4,10 +4,15 @@ name: Release
 # archive, attests build provenance and the SBOM with GitHub's Sigstore-backed attestations
 # and publishes everything as a draft release (the release notes are written by hand).
 # How to verify a download: README, "Verifying a release".
+# A pull request that changes this file (or a manual run) is a dry run: same builds, SBOMs and
+# archives, uploaded as workflow artifacts, but no attestation and no release.
 
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+  workflow_dispatch:
 
 permissions: {}
 
@@ -51,7 +56,8 @@ jobs:
       TARGET: ${{ matrix.target }}
       ARCHIVE: ${{ matrix.archive }}
       SERVER: ${{ matrix.server }}
-      TAG: ${{ github.ref_name }}
+      REF_TYPE: ${{ github.ref_type }}
+      REF_NAME: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,9 +69,14 @@ jobs:
         run: |
           version=$(cargo metadata --format-version 1 --no-deps --locked \
             | jq -r '.packages[] | select(.name == "oxisoft-drive-daemon") | .version')
-          if [ "v$version" != "$TAG" ]; then
-            echo "tag $TAG does not match workspace version $version" >&2
-            exit 1
+          if [ "$REF_TYPE" = tag ]; then
+            if [ "v$version" != "$REF_NAME" ]; then
+              echo "tag $REF_NAME does not match workspace version $version" >&2
+              exit 1
+            fi
+            echo "TAG=$REF_NAME" >> "$GITHUB_ENV"
+          else
+            echo "TAG=v$version-dryrun" >> "$GITHUB_ENV"
           fi
       - name: Build
         run: |
@@ -97,18 +108,33 @@ jobs:
           package oxidrive crates/daemon oxidrived oxidrive
           if [ "$SERVER" = true ]; then package oxidrive-server crates/server oxidrive-server; fi
           ls -l dist
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      - name: Reproducible build check (dry run, server)
+        if: github.ref_type != 'tag' && matrix.server
+        run: |
+          # A second build from another directory and a fresh target dir must give the same bytes.
+          first=$(sha256sum "target/$TARGET/release/oxidrive-server" | cut -d' ' -f1)
+          copy="$RUNNER_TEMP/repro"
+          git ls-files -z | rsync -a --from0 --files-from=- ./ "$copy/"
+          (cd "$copy" && CARGO_TARGET_DIR="$RUNNER_TEMP/repro-target" \
+            cargo build --release --locked --target "$TARGET" --bins -p oxisoft-drive-daemon -p oxisoft-drive-server)
+          second=$(sha256sum "$RUNNER_TEMP/repro-target/$TARGET/release/oxidrive-server" | cut -d' ' -f1)
+          echo "first  $first"
+          echo "second $second"
+          [ "$first" = "$second" ]
+      - if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
-      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
-        with:
-          subject-path: dist/oxidrive-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
-          sbom-path: dist/oxidrive-${{ github.ref_name }}-${{ matrix.target }}.cdx.json
-      - if: matrix.server
+      - if: github.ref_type == 'tag'
         uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         with:
-          subject-path: dist/oxidrive-server-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
-          sbom-path: dist/oxidrive-server-${{ github.ref_name }}-${{ matrix.target }}.cdx.json
+          subject-path: dist/oxidrive-${{ env.TAG }}-${{ matrix.target }}.${{ matrix.archive }}
+          sbom-path: dist/oxidrive-${{ env.TAG }}-${{ matrix.target }}.cdx.json
+      - if: github.ref_type == 'tag' && matrix.server
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: dist/oxidrive-server-${{ env.TAG }}-${{ matrix.target }}.${{ matrix.archive }}
+          sbom-path: dist/oxidrive-server-${{ env.TAG }}-${{ matrix.target }}.cdx.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.target }}
@@ -118,6 +144,7 @@ jobs:
   release:
     name: draft release
     needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the draft release and upload its assets
