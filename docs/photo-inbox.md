@@ -219,4 +219,8 @@ break).
    (`InboxAuthed` vs `Authed` extractors); API test `photo_inbox` covers it on SQLite and
    PostgreSQL.
 5. client + core: uploader (locked side) and claimer, deterministic node IDs.
+   Client HTTP part done in session 6: `Api::{put_inbox_grant, inbox_session,
+   create_inbox_item, put_inbox_chunk, inbox_quota, inbox_items, delete_inbox_item}` and
+   `Session::inbox(api, device, inbox_key)` (`Scope::Inbox`: signs `InboxAuth` and uses
+   `/v1/inbox/session`; renewal as for full sessions); test `inbox_calls_reach_the_server`.
 6. sim, threat-model update, mutants, PR green on 3 OSes, merge.

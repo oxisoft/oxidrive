@@ -602,3 +602,115 @@ fn an_absent_server_is_a_network_error() {
         assert_eq!(ACCOUNT, AccountId::from_bytes([5; 16]));
     });
 }
+
+/// The photo inbox calls (DR-123): a full session hands in the grant, an inbox session signs
+/// in with the inbox key, opens an item and uploads its chunks, and gets nothing else; the
+/// full session lists and deletes the item.
+#[test]
+fn inbox_calls_reach_the_server() {
+    use oxisoft_drive_chunking::{ChunkKeys, seal_chunk};
+    use oxisoft_drive_client::http::Scope;
+    use oxisoft_drive_crypto::keys::{AccountKemKey, FileKey};
+    use oxisoft_drive_crypto::sign::SigningKey;
+    use oxisoft_drive_proto::{
+        ChunkRef, INBOX_FORMAT, InboxGrant, InboxItem, InboxKind, InboxPayload, InboxTarget, Name,
+    };
+    let prepared = prepare(1, None, "");
+    runtime().block_on(async {
+        let server = start(&prepared).await;
+        let full = session(&prepared, 0);
+        let api = full.api().clone();
+        let token = full.token().await.unwrap();
+        let mut rng = ChaCha20Rng::seed_from_u64(11);
+        let inbox_key = SigningKey::generate(&mut rng);
+        let grant = Signed::sign(
+            &device_key(0),
+            &InboxGrant {
+                format: INBOX_FORMAT,
+                account: ACCOUNT,
+                device: full.device(),
+                inbox_key: inbox_key.verifying_key(),
+                collection: COLLECTION,
+                issued_ms: 1,
+            },
+        );
+        api.put_inbox_grant(&token, &grant).await.unwrap();
+
+        let file = FileKey::generate(&mut rng);
+        let keys = ChunkKeys::new(&file, 0);
+        let sealed = seal_chunk(&keys, &mut rng, COLLECTION.as_bytes(), b"photo").unwrap();
+        let chunk = ChunkId(sealed.id);
+        let mut payload = InboxPayload::new(
+            &file,
+            Name::new("IMG_0002.JPG").unwrap(),
+            InboxKind::Photo,
+            5,
+            1,
+        );
+        payload.chunks = vec![ChunkRef { id: chunk, len: 5 }];
+        let target = InboxTarget {
+            account: ACCOUNT,
+            collection: COLLECTION,
+            device: full.device(),
+            kem_epoch: 0,
+            chunk_epoch: 0,
+        };
+        let kem = AccountKemKey::generate(&mut rng);
+        let item = InboxItem::seal(&target, &kem.public_key(), &payload, &mut rng, 1).unwrap();
+        let signed = Signed::sign(&inbox_key, &item);
+
+        let inbox = Session::inbox(api.clone(), full.device(), inbox_key);
+        assert_eq!((inbox.scope(), full.scope()), (Scope::Inbox, Scope::Full));
+        let inbox_token = inbox.token().await.unwrap();
+        assert!(api.inbox_quota(&inbox_token).await.unwrap() > 0);
+        // Each token reaches its own routes only.
+        assert_eq!(
+            code(api.devices(&inbox_token).await),
+            ErrorCode::Unauthorized
+        );
+        assert_eq!(
+            code(api.inbox_items(&inbox_token, COLLECTION, None, 10).await),
+            ErrorCode::Unauthorized
+        );
+        assert_eq!(code(api.inbox_quota(&token).await), ErrorCode::Unauthorized);
+
+        assert_eq!(
+            code(api.create_inbox_item(&token, &signed).await),
+            ErrorCode::Unauthorized
+        );
+        api.create_inbox_item(&inbox_token, &signed).await.unwrap();
+        assert!(
+            api.put_inbox_chunk(&inbox_token, item.item, chunk, sealed.object.clone())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            code(
+                api.put_inbox_chunk(&inbox_token, item.item, chunk, sealed.object)
+                    .await
+            ),
+            ErrorCode::NotFound
+        );
+
+        let listed = api.inbox_items(&token, COLLECTION, None, 10).await.unwrap();
+        assert_eq!(listed.items.len(), 1);
+        assert_eq!(listed.items[0].item.hash(), signed.hash());
+        assert_eq!(listed.items[0].grant.hash(), grant.hash());
+        let after = Some((listed.items[0].created_ms, item.item));
+        let page = api
+            .inbox_items(&token, COLLECTION, after, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.items, []);
+        api.delete_inbox_item(&token, COLLECTION, item.item)
+            .await
+            .unwrap();
+        assert_eq!(
+            code(api.delete_inbox_item(&token, COLLECTION, item.item).await),
+            ErrorCode::NotFound
+        );
+        // The chunk stays readable to the full session until garbage collection decides.
+        assert!(api.get_chunk(&token, COLLECTION, chunk).await.is_ok());
+        stop(server).await;
+    });
+}
