@@ -175,6 +175,20 @@ The device that sends the wipe runs, in this order:
    in batches. Existing chunks stay as they are (the device could have downloaded them already);
    new versions use the new file keys.
 
+Steps 3 and 4 are `oxisoft_drive_core::rotate_keys` (`crates/core/src/rotation.rs`): it builds
+the whole `PutKeys` batch in one go (account key to every device the list still trusts, recovery,
+older key, the account signing and KEM keys re-wrapped, one new `CollectionKey` per collection,
+all at epoch current + 1, so the server's epoch gate moves for every collection in the same
+request). Nothing it uses is taken from the server on trust: the list must verify against the
+pinned account key, and a device's KEM key comes only from a certificate that verifies and
+whose hash the list holds for that device (a swapped KEM key gets no envelope).
+
+Open for later sessions (found in s7): the revoked device knew the account signing key and the
+account KEM key (both wrapped under the old account key), and re-wrapping does not change that.
+Rotating them means a new pinned account key on every device and a new `KemKeyPublication`; the
+threat model update (s10) must state this, or the rotation gains these two steps. `for_list` is
+returned by `rotate_keys` but not yet signed into the batch: `PutKeys` has no signature today.
+
 **Resumable.** Any trusted device can finish a rotation another one began (the issuer may
 crash or go offline). A rotation is pending while the newest device list revoking someone has
 a higher `version` than the `for_list` value of the newest account epoch (a new field in the

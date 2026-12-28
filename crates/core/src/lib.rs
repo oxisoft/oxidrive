@@ -15,6 +15,7 @@ mod path;
 mod plan;
 mod reconcile;
 mod remote;
+mod rotation;
 mod scan;
 mod traits;
 mod wipe;
@@ -34,6 +35,7 @@ pub use path::RelPath;
 pub use plan::{Conflict, Pause, Plan, SkipReason, Skipped, Step};
 pub use reconcile::{FsRules, MassDeleteBrake, Options, reconcile};
 pub use remote::{CollectionKeys, FileMeta, RemoteEntry, RemoteState};
+pub use rotation::{RotatedKeys, RotationError, RotationInput, rotate_keys};
 pub use scan::{ENGINE_DIR, MARKER, Scan, content_hash, is_engine_path, marker_path, scan};
 pub use traits::{
     Clock, DirEntry, DirList, FileSystem, FsEntry, FsError, InboxClaimApi, InboxUploadApi,
