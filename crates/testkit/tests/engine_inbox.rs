@@ -442,3 +442,98 @@ fn the_unlock_check_tells_claimed_waiting_and_dropped_uploads_apart() {
     assert_eq!(check.waiting, vec![]);
     assert_eq!(check.missing, vec![dropped.item]);
 }
+
+#[test]
+fn more_items_than_one_page_are_all_listed_checked_and_claimed() {
+    // One more item than the engine's page size (100): both the claim pass and the unlock
+    // check must read the second page.
+    let world = World::new(FsRules::default(), 1);
+    let mut laptop = world.device(0).unwrap();
+    let mut phone_engine = world.device(1).unwrap();
+    let mut phone = Phone::new(10);
+    let authority = phone.authority(true);
+    let uploads: Vec<Uploaded> = (0..101_u64)
+        .map(|n| {
+            uploaded(&phone.upload(
+                &world,
+                &format!("IMG_{n}.jpg"),
+                format!("photo {n}").as_bytes(),
+                10 + n,
+            ))
+        })
+        .collect();
+    let check = block_on(phone_engine.engine.check_uploads(&uploads)).unwrap();
+    assert_eq!(check.waiting.len(), 101);
+    assert_eq!(check.missing, vec![]);
+
+    let report = block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+    assert_eq!(report.imported.len(), 101);
+    assert_eq!(report.refused, vec![]);
+    assert_eq!(world.server.inner().inbox_count(world.collection), 0);
+    let check = block_on(phone_engine.engine.check_uploads(&uploads)).unwrap();
+    assert_eq!(check.claimed.len(), 101);
+}
+
+#[test]
+fn a_current_epoch_item_whose_content_disagrees_is_refused_and_kept() {
+    let world = World::new(FsRules::default(), 1);
+    let mut laptop = world.device(0).unwrap();
+    let mut phone = Phone::new(11);
+    let authority = phone.authority(true);
+    let good = phone.upload(&world, "IMG_20.jpg", b"a good photo", 10);
+    let bad = phone.upload_tampered(&world, "IMG_21.jpg", b"a bad photo", 20, |payload| {
+        payload.size += 1;
+    });
+    let id = |listing: &InboxListing| listing.item.decode_unverified().unwrap().item;
+    let report = block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+    assert_eq!(report.imported.len(), 1);
+    assert_eq!(report.imported[0].0, id(&good));
+    assert_eq!(report.refused, vec![id(&bad)]);
+    assert_eq!(world.server.inner().inbox_count(world.collection), 1);
+}
+
+#[test]
+fn a_server_failure_while_claiming_fails_the_pass_instead_of_refusing() {
+    // Current epoch (claim_item) and older epoch (re-chunk): an unavailable server is this
+    // device's problem, never the item's, so the pass fails and the item is claimed later.
+    for epochs in [1, 2] {
+        let world = World::new(FsRules::default(), 1).with_epochs(epochs);
+        let mut laptop = world.device(0).unwrap();
+        let mut phone = Phone::new(12);
+        let authority = phone.authority(true);
+        phone.upload(&world, "IMG_22.jpg", b"claimed on the second try", 10);
+        world
+            .server
+            .fail_next(ServerOp::GetChunk, ServerFailure::Unavailable);
+        assert!(block_on(laptop.engine.claim_inbox(&authority)).is_err());
+        assert_eq!(world.server.inner().inbox_count(world.collection), 1);
+        let report = block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+        assert_eq!(report.imported.len(), 1, "epochs {epochs}");
+        assert_eq!(report.refused, vec![]);
+    }
+}
+
+#[test]
+fn a_lost_commit_race_reuses_the_rechunked_content() {
+    // The same older-epoch claim twice, the second time losing one commit race: the retry
+    // must reuse the re-chunked content (same epoch), not upload it again under a new key.
+    let photo: Vec<u8> = (0..=255).cycle().take(3000).collect();
+    let mut counts = Vec::new();
+    for race in [false, true] {
+        let world = World::new(FsRules::default(), 1).with_epochs(2);
+        let mut laptop = world.device(0).unwrap();
+        let mut phone = Phone::new(13);
+        let authority = phone.authority(true);
+        phone.upload(&world, "IMG_23.jpg", &photo, 10);
+        if race {
+            world
+                .server
+                .fail_next(ServerOp::Append, ServerFailure::Conflict);
+        }
+        let report = block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+        assert_eq!(report.imported.len(), 1);
+        assert_eq!(report.retries, usize::from(race));
+        counts.push(world.server.inner().chunk_count(world.collection));
+    }
+    assert_eq!(counts[0], counts[1]);
+}
