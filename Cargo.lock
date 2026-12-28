@@ -1887,6 +1887,7 @@ dependencies = [
 name = "oxisoft-drive-daemon"
 version = "0.2.3"
 dependencies = [
+ "clap",
  "oxisoft-drive-proto",
  "serde",
  "serde_json",

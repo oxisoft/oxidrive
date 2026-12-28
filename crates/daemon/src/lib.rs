@@ -3,6 +3,7 @@
 //! `oxidrived` owns the config, the indexes and the keys; `oxidrive` sends it one request
 //! over a local socket ([`ipc`]) and prints the answer. Design: docs/client.md.
 
+pub mod cli;
 pub mod config;
 pub mod ipc;
 pub mod socket;

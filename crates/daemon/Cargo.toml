@@ -10,12 +10,13 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+clap.workspace = true
 oxisoft-drive-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
 toml.workspace = true
 
 [dev-dependencies]

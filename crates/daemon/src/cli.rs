@@ -1,0 +1,554 @@
+//! The `oxidrive` command line: turns one command into one [`Request`], sends it to the
+//! running `oxidrived` over the local socket and prints the answer (docs/client.md).
+//!
+//! [`run`] does the work with the outputs given, so tests run commands in process.
+//! Exit codes: 0 done, 1 the daemon refused or isn't running, 2 a usage error.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::{Parser, Subcommand};
+
+use crate::config::Paths;
+use crate::ipc::{self, FolderState, Request, Response, Status};
+use crate::socket;
+
+/// oxidrive: controls the background sync daemon `oxidrived`.
+#[derive(Debug, Parser)]
+#[command(name = "oxidrive", version)]
+pub struct Cli {
+    /// The daemon's config file (finds the daemon's socket); else `OXIDRIVE_CONFIG`, else
+    /// the platform default.
+    #[arg(long, short, global = true)]
+    pub config: Option<PathBuf>,
+    /// What to do.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// The commands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Creates an account on a server from an invite.
+    Signup {
+        /// The server's origin, like `https://drive.example.org`.
+        origin: String,
+        /// The invite code from the server's admin.
+        #[arg(long)]
+        invite: String,
+        /// The server certificate's SHA-256 pin, 64 hex digits.
+        #[arg(long)]
+        pin: Option<String>,
+    },
+    /// Joins this device to an existing account: prints a code to approve elsewhere.
+    Pair {
+        /// The server's origin.
+        origin: String,
+        /// The server certificate's SHA-256 pin, 64 hex digits.
+        #[arg(long)]
+        pin: Option<String>,
+    },
+    /// Approves another device's pairing code (on a device already signed in).
+    Approve {
+        /// The code the other device printed.
+        code: String,
+    },
+    /// Synced folders.
+    #[command(subcommand)]
+    Folder(FolderCommand),
+    /// The server and every folder's state.
+    Status {
+        /// Print it as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Syncs one folder, or every folder, now.
+    Sync {
+        /// The folder; every folder without it.
+        folder: Option<PathBuf>,
+        /// Lift the mass-delete brake for this one pass.
+        #[arg(long)]
+        allow_mass_delete: bool,
+    },
+    /// The daemon's last log lines.
+    Logs {
+        /// How many.
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
+    },
+}
+
+/// The folder commands.
+#[derive(Debug, Subcommand)]
+pub enum FolderCommand {
+    /// Starts syncing a folder: a new collection, or an existing one by name.
+    Add {
+        /// The folder.
+        path: PathBuf,
+        /// The existing collection to join.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Stops syncing a folder; its files stay.
+    Remove {
+        /// The folder.
+        path: PathBuf,
+    },
+}
+
+impl Command {
+    /// The request this command sends; relative folder paths are taken from `cwd`.
+    #[must_use]
+    pub fn to_request(&self, cwd: &Path) -> Request {
+        let absolute = |path: &Path| cwd.join(path);
+        match self {
+            Self::Signup {
+                origin,
+                invite,
+                pin,
+            } => Request::Signup {
+                origin: origin.clone(),
+                invite: invite.clone(),
+                pin: pin.clone(),
+            },
+            Self::Pair { origin, pin } => Request::Pair {
+                origin: origin.clone(),
+                pin: pin.clone(),
+            },
+            Self::Approve { code } => Request::Approve { code: code.clone() },
+            Self::Folder(FolderCommand::Add { path, name }) => Request::FolderAdd {
+                path: absolute(path),
+                name: name.clone(),
+            },
+            Self::Folder(FolderCommand::Remove { path }) => Request::FolderRemove {
+                path: absolute(path),
+            },
+            Self::Status { .. } => Request::Status,
+            Self::Sync {
+                folder,
+                allow_mass_delete,
+            } => Request::Sync {
+                folder: folder.as_deref().map(absolute),
+                allow_mass_delete: *allow_mass_delete,
+            },
+            Self::Logs { lines } => Request::Logs { lines: *lines },
+        }
+    }
+}
+
+/// Runs `oxidrive` with this process's arguments and outputs.
+pub fn main() -> ExitCode {
+    run(
+        std::env::args_os(),
+        &mut io::stdout().lock(),
+        &mut io::stderr().lock(),
+    )
+}
+
+/// Runs a command line: `args` with the program name first, the answer written to `out`
+/// and errors to `err`.
+pub fn run(
+    args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let code = if error.use_stderr() { 2 } else { 0 };
+            let text = error.render().to_string();
+            let target: &mut dyn Write = if error.use_stderr() { err } else { out };
+            let _ = write!(target, "{text}");
+            return ExitCode::from(code);
+        }
+    };
+    let paths = match Paths::from_env(cli.config.clone()) {
+        Ok(paths) => paths,
+        Err(message) => {
+            let _ = writeln!(err, "error: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            let _ = writeln!(err, "error: the current directory: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let _ = writeln!(err, "error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(send(&cli.command, &paths.socket, &cwd, out, err))
+}
+
+/// Sends `command` to the daemon listening on `socket` and prints its answer.
+pub async fn send(
+    command: &Command,
+    socket: &Path,
+    cwd: &Path,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    let stream = match socket::connect(socket).await {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            let _ = writeln!(
+                err,
+                "error: oxidrived is not running (no daemon at {})",
+                socket.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            let _ = writeln!(err, "error: {}: {error}", socket.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    match ipc::exchange(stream, &command.to_request(cwd)).await {
+        Ok(response) => {
+            let json = matches!(command, Command::Status { json: true });
+            print(&response, json, now(), out, err)
+        }
+        Err(error) => {
+            let _ = writeln!(err, "error: talking to oxidrived: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Prints the daemon's answer; `now` (seconds since the Unix epoch) dates the last syncs.
+pub fn print(
+    response: &Response,
+    json: bool,
+    now: u64,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    let written = match response {
+        Response::Done { message } => writeln!(out, "{message}"),
+        Response::Status(status) if json => serde_json::to_string_pretty(status)
+            .map_err(io::Error::other)
+            .and_then(|text| writeln!(out, "{text}")),
+        Response::Status(status) => write_status(status, now, out),
+        Response::Logs { lines } => lines.iter().try_for_each(|line| writeln!(out, "{line}")),
+        Response::PairCode { code } => writeln!(
+            out,
+            "Approve this device on one already signed in:\n  oxidrive approve {code}"
+        ),
+        Response::Error { message } => {
+            let _ = writeln!(err, "error: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match written {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(err, "error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn write_status(status: &Status, now: u64, out: &mut dyn Write) -> io::Result<()> {
+    match &status.server {
+        Some(origin) => {
+            let link = if status.connected {
+                "connected"
+            } else {
+                "offline"
+            };
+            writeln!(out, "server: {origin} ({link})")?;
+        }
+        None => writeln!(out, "server: not signed in")?,
+    }
+    if status.folders.is_empty() {
+        return writeln!(out, "folders: none (oxidrive folder add <path>)");
+    }
+    writeln!(out, "folders:")?;
+    for folder in &status.folders {
+        let state = match &folder.state {
+            FolderState::Idle => "idle".to_owned(),
+            FolderState::Syncing => "syncing".to_owned(),
+            FolderState::Retrying { in_secs, error } => {
+                format!("retrying in {in_secs} s: {error}")
+            }
+            FolderState::BlockedMassDelete { deletes } => format!(
+                "blocked: mass delete of {deletes} files (oxidrive sync --allow-mass-delete {})",
+                folder.path.display()
+            ),
+        };
+        let last = folder.last_sync.map_or_else(
+            || "never synced".to_owned(),
+            |at| format!("last sync {}", ago(now.saturating_sub(at))),
+        );
+        writeln!(out, "  {}  {state}, {last}", folder.path.display())?;
+    }
+    Ok(())
+}
+
+fn ago(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s ago"),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86_400 => format!("{} h ago", secs / 3600),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::FolderStatus;
+
+    fn parse(args: &[&str]) -> Command {
+        Cli::try_parse_from(std::iter::once("oxidrive").chain(args.iter().copied()))
+            .unwrap()
+            .command
+    }
+
+    fn request(args: &[&str]) -> Request {
+        parse(args).to_request(Path::new("/home/me"))
+    }
+
+    fn printed(response: &Response, json: bool) -> (ExitCode, String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = print(response, json, 10_000, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[test]
+    fn commands_become_requests() {
+        assert_eq!(
+            request(&["signup", "https://d.example", "--invite", "abc"]),
+            Request::Signup {
+                origin: "https://d.example".to_owned(),
+                invite: "abc".to_owned(),
+                pin: None,
+            }
+        );
+        assert_eq!(
+            request(&["pair", "https://d.example", "--pin", "ff"]),
+            Request::Pair {
+                origin: "https://d.example".to_owned(),
+                pin: Some("ff".to_owned()),
+            }
+        );
+        assert_eq!(
+            request(&["approve", "K7Q2"]),
+            Request::Approve {
+                code: "K7Q2".to_owned()
+            }
+        );
+        assert_eq!(
+            request(&["folder", "add", "Docs", "--name", "work"]),
+            Request::FolderAdd {
+                path: PathBuf::from("/home/me/Docs"),
+                name: Some("work".to_owned()),
+            }
+        );
+        assert_eq!(
+            request(&["folder", "remove", "/srv/photos"]),
+            Request::FolderRemove {
+                path: PathBuf::from("/srv/photos"),
+            }
+        );
+        assert_eq!(request(&["status", "--json"]), Request::Status);
+        assert_eq!(
+            request(&["sync"]),
+            Request::Sync {
+                folder: None,
+                allow_mass_delete: false,
+            }
+        );
+        assert_eq!(
+            request(&["sync", "Docs", "--allow-mass-delete"]),
+            Request::Sync {
+                folder: Some(PathBuf::from("/home/me/Docs")),
+                allow_mass_delete: true,
+            }
+        );
+        assert_eq!(request(&["logs"]), Request::Logs { lines: 100 });
+        assert_eq!(request(&["logs", "-n", "5"]), Request::Logs { lines: 5 });
+    }
+
+    #[test]
+    fn usage_errors_exit_2_and_help_exits_0() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run(["oxidrive", "signup", "https://d"], &mut out, &mut err),
+            ExitCode::from(2)
+        );
+        assert!(String::from_utf8(err).unwrap().contains("--invite"));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run(["oxidrive", "--help"], &mut out, &mut err),
+            ExitCode::SUCCESS
+        );
+        assert!(String::from_utf8(out).unwrap().contains("folder"));
+    }
+
+    #[test]
+    fn answers_are_printed() {
+        let done = Response::Done {
+            message: "added /home/me/Docs".to_owned(),
+        };
+        assert_eq!(
+            printed(&done, false),
+            (
+                ExitCode::SUCCESS,
+                "added /home/me/Docs\n".to_owned(),
+                String::new()
+            )
+        );
+        let error = Response::Error {
+            message: "not signed in".to_owned(),
+        };
+        assert_eq!(
+            printed(&error, false),
+            (
+                ExitCode::FAILURE,
+                String::new(),
+                "error: not signed in\n".to_owned()
+            )
+        );
+        let logs = Response::Logs {
+            lines: vec!["a".to_owned(), "b".to_owned()],
+        };
+        assert_eq!(printed(&logs, false).1, "a\nb\n");
+        let code = Response::PairCode {
+            code: "K7Q2".to_owned(),
+        };
+        assert!(printed(&code, false).1.contains("oxidrive approve K7Q2"));
+    }
+
+    #[test]
+    fn status_is_readable_and_json() {
+        let folder = |path: &str, state, last_sync| FolderStatus {
+            path: PathBuf::from(path),
+            collection: "00".repeat(16),
+            state,
+            last_sync,
+        };
+        let status = Status {
+            server: Some("https://d.example".to_owned()),
+            connected: true,
+            folders: vec![
+                folder("/a", FolderState::Idle, Some(9_990)),
+                folder("/b", FolderState::Syncing, Some(10_000 - 7200)),
+                folder(
+                    "/c",
+                    FolderState::Retrying {
+                        in_secs: 30,
+                        error: "offline".to_owned(),
+                    },
+                    None,
+                ),
+                folder(
+                    "/d",
+                    FolderState::BlockedMassDelete { deletes: 42 },
+                    Some(0),
+                ),
+            ],
+        };
+        let (code, text, _) = printed(&Response::Status(status.clone()), false);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            text,
+            "server: https://d.example (connected)\nfolders:\n  /a  idle, last sync 10 s ago\n  \
+             /b  syncing, last sync 2 h ago\n  /c  retrying in 30 s: offline, never synced\n  \
+             /d  blocked: mass delete of 42 files (oxidrive sync --allow-mass-delete /d), last \
+             sync 2 h ago\n"
+        );
+        let (_, json, _) = printed(&Response::Status(status.clone()), true);
+        assert_eq!(serde_json::from_str::<Status>(&json).unwrap(), status);
+        let (_, empty, _) = printed(&Response::Status(Status::default()), false);
+        assert_eq!(
+            empty,
+            "server: not signed in\nfolders: none (oxidrive folder add <path>)\n"
+        );
+    }
+
+    #[test]
+    fn ages_round_down() {
+        assert_eq!(ago(59), "59 s ago");
+        assert_eq!(ago(60), "1 min ago");
+        assert_eq!(ago(3599), "59 min ago");
+        assert_eq!(ago(3600), "1 h ago");
+        assert_eq!(ago(86_399), "23 h ago");
+        assert_eq!(ago(86_400), "1 days ago");
+    }
+
+    #[tokio::test]
+    async fn no_daemon_is_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("none.sock");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = send(
+            &Command::Logs { lines: 1 },
+            &socket,
+            dir.path(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("oxidrived is not running")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_round_trips_through_the_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("run").join("daemon.sock");
+        let mut listener = socket::Listener::bind(&socket).unwrap();
+        let daemon = async {
+            let stream = listener.accept().await.unwrap();
+            ipc::serve_one(stream, |request| async move {
+                Response::Done {
+                    message: format!("{request:?}"),
+                }
+            })
+            .await
+            .unwrap();
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let command = parse(&["sync", "Docs"]);
+        let client = send(&command, &socket, Path::new("/home/me"), &mut out, &mut err);
+        let ((), code) = tokio::join!(daemon, client);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Sync { folder: Some(\"/home/me/Docs\"), allow_mass_delete: false }\n"
+        );
+    }
+}
