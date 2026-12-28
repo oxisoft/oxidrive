@@ -4,14 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use oxisoft_drive_core::{ServerApi, ServerError};
-use oxisoft_drive_proto::api::{AppendResult, Commits, Head, Missing};
-use oxisoft_drive_proto::{ChunkId, CollectionId, Commit, LeaseId, Seq};
+use oxisoft_drive_core::{InboxClaimApi, ServerApi, ServerError};
+use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, InboxListing, Missing};
+use oxisoft_drive_proto::{ChunkId, CollectionId, Commit, InboxItemId, LeaseId, ProtoError, Seq};
 
 #[derive(Debug, Default)]
 struct Collection {
     commits: Vec<Commit>,
     chunks: BTreeMap<[u8; 32], Vec<u8>>,
+    /// Complete photo inbox items (DR-123), by `(created_ms, item)`: listing order.
+    inbox: BTreeMap<(u64, InboxItemId), InboxListing>,
 }
 
 #[derive(Debug, Default)]
@@ -65,6 +67,38 @@ impl MemServer {
             .collections
             .get(&collection)
             .map_or(0, |c| c.chunks.len())
+    }
+
+    /// Puts a complete photo inbox item (DR-123) as a locked device's upload would leave it:
+    /// `chunks` are its chunk objects, `listing` the item with its grant. Nothing is checked,
+    /// like a server that stores whatever it is given; the claimer must verify.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtoError::Decode`] if the listed item doesn't decode (nothing is stored).
+    pub fn put_inbox_item(
+        &self,
+        collection: CollectionId,
+        listing: InboxListing,
+        chunks: Vec<(ChunkId, Vec<u8>)>,
+    ) -> Result<(), ProtoError> {
+        let item = listing.item.decode_unverified()?.item;
+        let mut inner = self.lock();
+        let stored = inner.collections.entry(collection).or_default();
+        for (id, object) in chunks {
+            stored.chunks.insert(*id.0.as_bytes(), object);
+        }
+        stored.inbox.insert((listing.created_ms, item), listing);
+        Ok(())
+    }
+
+    /// How many items a collection's inbox holds.
+    #[must_use]
+    pub fn inbox_count(&self, collection: CollectionId) -> usize {
+        self.lock()
+            .collections
+            .get(&collection)
+            .map_or(0, |c| c.inbox.len())
     }
 
     fn head_of(collection: &Collection) -> Option<Head> {
@@ -212,5 +246,41 @@ impl MemServer {
             .get(&collection)
             .and_then(|c| c.chunks.get(id.0.as_bytes()).cloned())
             .ok_or(ServerError::NotFound)
+    }
+}
+
+impl InboxClaimApi for MemServer {
+    fn inbox_items(
+        &self,
+        collection: CollectionId,
+        after: Option<(u64, InboxItemId)>,
+        limit: u32,
+    ) -> impl Future<Output = Result<InboxItems, ServerError>> + Send {
+        let items = self
+            .lock()
+            .collections
+            .get(&collection)
+            .map_or_default(|c| {
+                c.inbox
+                    .iter()
+                    .filter(|(key, _)| after.is_none_or(|after| **key > after))
+                    .take(limit as usize)
+                    .map(|(_, listing)| listing.clone())
+                    .collect()
+            });
+        std::future::ready(Ok(InboxItems { items }))
+    }
+
+    fn delete_inbox_item(
+        &self,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send {
+        let mut inner = self.lock();
+        let removed = inner.collections.get_mut(&collection).and_then(|c| {
+            let key = *c.inbox.keys().find(|(_, id)| *id == item)?;
+            c.inbox.remove(&key)
+        });
+        std::future::ready(removed.map(|_| ()).ok_or(ServerError::NotFound))
     }
 }

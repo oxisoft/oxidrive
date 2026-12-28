@@ -5,9 +5,9 @@
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use oxisoft_drive_core::{ServerApi, ServerError};
-use oxisoft_drive_proto::api::{AppendResult, Commits, Head, Missing};
-use oxisoft_drive_proto::{ChunkId, CollectionId, Commit, LeaseId, Seq};
+use oxisoft_drive_core::{InboxClaimApi, ServerApi, ServerError};
+use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, Missing};
+use oxisoft_drive_proto::{ChunkId, CollectionId, Commit, InboxItemId, LeaseId, Seq};
 
 /// A server operation, for failure injection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,10 @@ pub enum ServerOp {
     PutChunk,
     /// `get_chunk`.
     GetChunk,
+    /// `inbox_items` (DR-123).
+    InboxItems,
+    /// `delete_inbox_item` (DR-123).
+    DeleteInboxItem,
 }
 
 /// How an injected failure behaves.
@@ -57,7 +61,7 @@ impl std::fmt::Debug for PendingHook {
 struct State {
     failures: Vec<(ServerOp, ServerFailure)>,
     operations: usize,
-    calls: [usize; 6],
+    calls: [usize; 8],
     fail_at: Option<(usize, ServerFailure)>,
     hook_at: Option<(usize, PendingHook)>,
 }
@@ -266,6 +270,41 @@ impl<S: ServerApi> ServerApi for Flaky<S> {
                 return Err(unavailable());
             }
             self.inner.get_chunk(collection, id).await
+        }
+    }
+}
+
+impl<S: InboxClaimApi> InboxClaimApi for Flaky<S> {
+    fn inbox_items(
+        &self,
+        collection: CollectionId,
+        after: Option<(u64, InboxItemId)>,
+        limit: u32,
+    ) -> impl Future<Output = Result<InboxItems, ServerError>> + Send {
+        let failed = self.failure(ServerOp::InboxItems).is_some();
+        async move {
+            if failed {
+                return Err(unavailable());
+            }
+            self.inner.inbox_items(collection, after, limit).await
+        }
+    }
+
+    fn delete_inbox_item(
+        &self,
+        collection: CollectionId,
+        item: InboxItemId,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send {
+        let failure = self.failure(ServerOp::DeleteInboxItem);
+        async move {
+            match failure {
+                Some(ServerFailure::LostResponse) => {
+                    self.inner.delete_inbox_item(collection, item).await?;
+                    Err(unavailable())
+                }
+                Some(_) => Err(unavailable()),
+                None => self.inner.delete_inbox_item(collection, item).await,
+            }
         }
     }
 }
