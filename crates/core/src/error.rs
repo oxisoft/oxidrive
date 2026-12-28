@@ -43,6 +43,9 @@ pub enum EngineError {
     /// A downloaded file doesn't match its content hash.
     #[error("downloaded content doesn't match its hash")]
     ContentMismatch,
+    /// A photo without content: the server takes no inbox item without chunks.
+    #[error("an empty photo can't go into the inbox")]
+    EmptyPhoto,
     /// Other devices kept committing first; try again later.
     #[error("gave up after repeated commit conflicts")]
     TooManyRetries,

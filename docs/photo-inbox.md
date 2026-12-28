@@ -258,4 +258,21 @@ break).
    whose chunks the collection already holds completes on its first chunk put (later puts get
    404); a replay of a claimed and deleted item is recognised by its node (`already_claimed`,
    no commit) and deleted again.
+   Session 11: the uploader in core, `crates/core/src/inbox/upload.rs`. New trait
+   `InboxUploadApi` (`create_inbox_item`, `put_inbox_chunk`, `inbox_quota`: the inbox
+   session's calls only, no `ServerApi`) and `InboxUploader::new(target, account KEM public
+   key, inbox key, chunk params)`. `upload(api, rng, Photo, now_ms) -> Uploaded { item,
+   chunks_sent }`: fresh `FileKey` per photo (wiped on return), content-defined chunks at the
+   target's chunk epoch, chunk IDs declared in the signed header first, then each distinct
+   chunk sealed just before it is sent (one sealed chunk in memory at a time). Never resumed:
+   resuming would need the file key kept on the device; the open item expires and the next
+   attempt makes a new one. Empty content is refused before the server is asked
+   (`EngineError::EmptyPhoto`); an item the server doesn't call complete after its last chunk
+   is an error. Thumbnails are not uploaded yet (no thumbnail chunk sealing under `ThumbKey`
+   exists, and the claim doesn't reference them). Tests: payload opens only with the account
+   key and the chunks reassemble the content, a repeated chunk is sent once, two uploads of
+   the same photo share no chunk ID, a refused create sends nothing.
+   Still open: client and testkit `InboxUploadApi` adapters (the end-to-end test then uses
+   the uploader), large videos past the server's batch limit, re-chunking of epoch-moved
+   items, the unlock check of uploaded item IDs.
 6. sim, threat-model update, mutants, PR green on 3 OSes, merge.

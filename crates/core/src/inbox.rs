@@ -23,6 +23,10 @@ use crate::names::conflict_name;
 use crate::remote::{CollectionKeys, RemoteState};
 use crate::traits::ServerApi;
 
+mod upload;
+
+pub use upload::{InboxUploader, Photo, Uploaded};
+
 /// Tag for a photo whose name is already taken in the library folder: `IMG_1.jpg` becomes
 /// `IMG_1 (photo).jpg`, then `IMG_1 (photo 2).jpg`.
 const NAME_TAG: &str = "photo";
