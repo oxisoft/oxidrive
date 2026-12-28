@@ -2,7 +2,8 @@
 //! phone's photos land in the collection, the inbox empties, other devices download them; a
 //! replayed item is never imported twice; an untrusted device's item stays put; a taken name
 //! gets a `(photo)` suffix; a lost delete answer is harmless; an item of an older collection
-//! epoch is re-chunked under the current one.
+//! epoch is re-chunked under the current one, and one whose content disagrees with its payload
+//! is refused and kept.
 
 use std::collections::BTreeMap;
 
@@ -98,13 +99,26 @@ impl Phone {
     }
 
     /// Seals `content` as a photo named `name` and leaves it complete in the inbox.
-    #[expect(clippy::unwrap_used, reason = "test helper: fixed valid inputs")]
     fn upload(
         &mut self,
         world: &World,
         name: &str,
         content: &[u8],
         created_ms: u64,
+    ) -> InboxListing {
+        self.upload_tampered(world, name, content, created_ms, |_| {})
+    }
+
+    /// As [`Phone::upload`], but `tamper` edits the payload after the chunks are declared and
+    /// before it is sealed: a buggy or hostile uploader whose payload disagrees with its chunks.
+    #[expect(clippy::unwrap_used, reason = "test helper: fixed valid inputs")]
+    fn upload_tampered(
+        &mut self,
+        world: &World,
+        name: &str,
+        content: &[u8],
+        created_ms: u64,
+        tamper: impl FnOnce(&mut InboxPayload),
     ) -> InboxListing {
         let file_key = FileKey::generate(&mut self.rng);
         // The world's collection key is epoch 0.
@@ -132,6 +146,7 @@ impl Phone {
             });
             chunks.push((id, sealed.object));
         }
+        tamper(&mut payload);
         let target = InboxTarget {
             account: self.account,
             collection: world.collection,
@@ -316,5 +331,53 @@ fn an_item_of_an_older_epoch_is_rechunked_under_the_current_one() {
         .unwrap();
     let report = block_on(desktop.engine.claim_inbox(&authority)).unwrap();
     assert_eq!(report.already_claimed.len(), 1);
+    assert_eq!(report.commits, 0);
+}
+
+#[test]
+fn an_older_epoch_item_whose_content_disagrees_is_refused_and_kept() {
+    let world = World::new(FsRules::default(), 1).with_epochs(2);
+    let mut laptop = world.device(0).unwrap();
+    let mut phone = Phone::new(8);
+    let authority = phone.authority(true);
+    let photo: Vec<u8> = (0..=255).cycle().take(1000).collect();
+    let good = phone.upload(&world, "IMG_6.jpg", &photo, 10);
+    // The payload claims one byte more than its chunks hold.
+    let long = phone.upload_tampered(&world, "IMG_7.jpg", &photo, 20, |payload| {
+        payload.size += 1;
+    });
+    // A declared chunk length that doesn't match the chunk (the total still adds up).
+    let short = phone.upload_tampered(&world, "IMG_8.jpg", &photo, 30, |payload| {
+        payload.chunks[0].len -= 1;
+        payload.chunks[1].len += 1;
+    });
+    let id = |listing: &InboxListing| listing.item.decode_unverified().unwrap().item;
+    let chunks_before = world.server.inner().chunk_count(world.collection);
+
+    let report = block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+    assert_eq!(report.imported.len(), 1);
+    assert_eq!(report.imported[0].0, id(&good));
+    assert_eq!(report.rechunked, vec![id(&good)]);
+    let mut refused = report.refused.clone();
+    refused.sort();
+    let mut expected = vec![id(&long), id(&short)];
+    expected.sort();
+    assert_eq!(refused, expected);
+    assert_eq!(report.commits, 1);
+    // The bad items stay for the user to look at; only the good one was re-uploaded.
+    assert_eq!(world.server.inner().inbox_count(world.collection), 2);
+    let good_chunks = good.item.decode_unverified().unwrap().chunks.len();
+    assert!(world.server.inner().chunk_count(world.collection) <= chunks_before + good_chunks + 1);
+
+    laptop.sync().unwrap();
+    let tree = laptop.tree();
+    assert_eq!(tree.get(&path("IMG_6.jpg")), Some(&Some(photo.clone())));
+    assert_eq!(tree.get(&path("IMG_7.jpg")), None);
+    assert_eq!(tree.get(&path("IMG_8.jpg")), None);
+
+    // The next pass refuses them again and imports nothing.
+    let report = block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+    assert_eq!(report.refused.len(), 2);
+    assert_eq!(report.imported, vec![]);
     assert_eq!(report.commits, 0);
 }
