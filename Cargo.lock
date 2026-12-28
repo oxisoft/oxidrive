@@ -1891,6 +1891,8 @@ dependencies = [
  "oxisoft-drive-core",
  "oxisoft-drive-crypto",
  "oxisoft-drive-proto",
+ "rand_chacha 0.10.1",
+ "rand_core 0.10.1",
  "serde",
  "serde_json",
  "tempfile",
@@ -1899,6 +1901,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

@@ -30,8 +30,11 @@ tokio = { workspace = true, features = [
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
+rand_chacha.workspace = true
+rand_core.workspace = true
 # test-util: paused time for the scheduling tests.
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util", "time"] }
 
