@@ -8,6 +8,7 @@
 
 mod engine;
 mod error;
+mod inbox;
 mod model;
 mod names;
 mod path;
@@ -19,6 +20,7 @@ mod traits;
 
 pub use engine::{ConflictTag, Engine, EngineConfig, IgnoreRule, SyncReport};
 pub use error::EngineError;
+pub use inbox::{Claim, check_item, claim_item, item_node};
 pub use model::{
     Base, BaseEntry, BaseKind, LocalEntry, LocalTree, RemoteKind, RemoteNode, RemoteTree, Stat,
     TreeError, remote_paths,

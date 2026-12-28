@@ -28,6 +28,12 @@ pub enum EngineError {
         /// The epoch.
         epoch: u32,
     },
+    /// An inbox item is sealed to an account KEM key epoch this device doesn't have.
+    #[error("missing account KEM key for epoch {epoch}")]
+    MissingAccountKey {
+        /// The epoch.
+        epoch: u32,
+    },
     /// A record names a parent folder whose key this device doesn't know (DR-121).
     #[error("no key for parent folder {node:?}")]
     MissingNodeKey {

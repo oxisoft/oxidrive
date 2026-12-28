@@ -223,4 +223,16 @@ break).
    create_inbox_item, put_inbox_chunk, inbox_quota, inbox_items, delete_inbox_item}` and
    `Session::inbox(api, device, inbox_key)` (`Scope::Inbox`: signs `InboxAuth` and uses
    `/v1/inbox/session`; renewal as for full sessions); test `inbox_calls_reach_the_server`.
+   Core claim decision done in session 7 (`crates/core/src/inbox.rs`): `check_item` (grant
+   against the certificate and current device list, then the item against the grant),
+   `item_node` (node ID from the IdKey of the item's chunk epoch, so it survives a later
+   rotation), `claim_item` -> `Claim::{AlreadyClaimed, EpochMoved, Import}`. As built, the
+   content hash question is settled differently from above: the claimer downloads and opens
+   every content chunk during the claim (epoch, declared lengths and size checked), so the
+   record gets its collection content hash at once and content that doesn't open under the
+   item's file key is never imported; nothing is uploaded again. The replay check runs before
+   the payload is opened. Names taken in the library folder get a `(photo n)` suffix.
+   Thumbnail chunks are not referenced by the record yet (no thumbnail field in `NodePayload`).
+   Still open: the `ServerApi` inbox calls + engine wiring (one claim commit, then DELETE),
+   the uploader side, testkit fakes.
 6. sim, threat-model update, mutants, PR green on 3 OSes, merge.
