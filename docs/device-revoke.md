@@ -33,8 +33,9 @@ sign in, and the key rotation that makes revoke mean "learns nothing new".
 
 ## 1. The wipe command
 
-New proto type `DeviceWipe` (CBOR map, `Signable`, new frozen context
-`SignContext::DeviceWipe` = `"oxidrive device wipe v1"`):
+New proto type `DeviceWipe` (`crates/proto/src/wipe.rs`; CBOR map, `Signable`, new frozen
+context `SignContext::DeviceWipe` = `"oxidrive 2026-12-28 sign device wipe"`; frozen vectors in
+`crates/proto/tests/wipe_vectors.rs`):
 
 - `format` (u8, 1)
 - `account` (AccountId)
@@ -51,12 +52,17 @@ log can tell which device pressed the button.
 **Valid** only if all hold, checked by the server on upload and again by the target before it
 acts:
 
-1. the hybrid signature verifies under the issuer's certificate, and that certificate verifies
-   under the account signing key;
+1. the hybrid signature verifies under the issuer's certificate, that certificate verifies
+   under the account signing key, and its hash is the one the list holds for the issuer;
 2. the device list with `list_version` is signed by the account signing key, trusts `issuer`
    and lists `target` in `revoked`;
 3. `account` matches the list and both certificates;
 4. `issuer != target`.
+
+`DeviceWipe::verify` takes the raw signed wipe, issuer certificate and device list plus the
+account signing key and checks all of it itself, so neither the server nor a client can skip a
+step by passing in an object it verified the wrong way. `DeviceWipe::new` refuses to build a
+wipe that could never verify.
 
 Consequences:
 

@@ -69,6 +69,8 @@ pub enum SignContext {
     InboxAuth,
     /// An inbox key signing one uploaded inbox item.
     InboxItem,
+    /// A device ordering a revoked device of the account to erase itself (DR-124).
+    DeviceWipe,
 }
 
 impl SignContext {
@@ -83,6 +85,7 @@ impl SignContext {
             Self::InboxGrant => context::SIGN_INBOX_GRANT,
             Self::InboxAuth => context::SIGN_INBOX_AUTH,
             Self::InboxItem => context::SIGN_INBOX_ITEM,
+            Self::DeviceWipe => context::SIGN_DEVICE_WIPE,
         }
     }
 
@@ -489,6 +492,7 @@ mod tests {
             SignContext::InboxGrant,
             SignContext::InboxAuth,
             SignContext::InboxItem,
+            SignContext::DeviceWipe,
         ];
         for signed in all {
             let signature = key.sign(signed, b"message");

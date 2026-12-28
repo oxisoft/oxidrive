@@ -32,6 +32,9 @@ pub(crate) const SIGN_INBOX_GRANT: &str = "oxidrive 2026-12-28 sign inbox grant"
 pub(crate) const SIGN_INBOX_AUTH: &str = "oxidrive 2026-12-28 sign inbox auth challenge";
 pub(crate) const SIGN_INBOX_ITEM: &str = "oxidrive 2026-12-28 sign inbox item";
 
+/// Remote wipe (DR-124, docs/device-revoke.md).
+pub(crate) const SIGN_DEVICE_WIPE: &str = "oxidrive 2026-12-28 sign device wipe";
+
 /// Label in front of every hybrid (Ed25519 + ML-DSA-65) signed message (DR-120).
 pub(crate) const SIGN_HYBRID: &str = "oxidrive 2026-12-27 hybrid signature ed25519 ml-dsa-65";
 /// Derive each half's private key from the one signing seed (DR-120).
@@ -52,7 +55,7 @@ mod tests {
 
     #[test]
     fn contexts_are_distinct_and_contain_no_nul() {
-        let all: [&[u8]; 27] = [
+        let all: [&[u8]; 28] = [
             COLLECTION_META.as_bytes(),
             COLLECTION_ROOT_NODE.as_bytes(),
             NODE_HINT.as_bytes(),
@@ -73,6 +76,7 @@ mod tests {
             SIGN_INBOX_GRANT.as_bytes(),
             SIGN_INBOX_AUTH.as_bytes(),
             SIGN_INBOX_ITEM.as_bytes(),
+            SIGN_DEVICE_WIPE.as_bytes(),
             SIGN_HYBRID.as_bytes(),
             SIGN_SEED_ED25519.as_bytes(),
             SIGN_SEED_ML_DSA_65.as_bytes(),
