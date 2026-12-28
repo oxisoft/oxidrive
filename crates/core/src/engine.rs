@@ -34,6 +34,10 @@ use crate::traits::{
     Clock, FileSystem, FsEntry, FsError, IndexState, IndexStore, IndexTxn, ServerApi,
 };
 
+mod claim;
+
+pub use claim::{ClaimReport, InboxAuthority};
+
 /// How often a sync attempt fetches and plans again after losing a commit race.
 const MAX_ATTEMPTS: usize = 8;
 /// Largest number of records per commit (decision X2).

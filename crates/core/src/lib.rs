@@ -18,7 +18,9 @@ mod remote;
 mod scan;
 mod traits;
 
-pub use engine::{ConflictTag, Engine, EngineConfig, IgnoreRule, SyncReport};
+pub use engine::{
+    ClaimReport, ConflictTag, Engine, EngineConfig, IgnoreRule, InboxAuthority, SyncReport,
+};
 pub use error::EngineError;
 pub use inbox::{Claim, check_item, claim_item, item_node};
 pub use model::{

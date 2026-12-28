@@ -1,0 +1,275 @@
+//! The engine's photo inbox claim pass (DR-123) end to end on the in-memory server: a locked
+//! phone's photos land in the collection, the inbox empties, other devices download them; a
+//! replayed item is never imported twice; an untrusted device's item stays put; a taken name
+//! gets a `(photo)` suffix; a lost delete answer is harmless.
+
+use std::collections::BTreeMap;
+
+use oxisoft_drive_chunking::{ChunkKeys, seal_chunk};
+use oxisoft_drive_core::{FsRules, InboxAuthority, RelPath};
+use oxisoft_drive_crypto::hash;
+use oxisoft_drive_crypto::keys::{AccountKemKey, AccountKey, DeviceIdentity, FileKey};
+use oxisoft_drive_crypto::sign::SigningKey;
+use oxisoft_drive_proto::api::InboxListing;
+use oxisoft_drive_proto::{
+    AccountId, CertificateHash, ChunkId, ChunkRef, DEVICE_FORMAT, DeviceCertificate, DeviceEntry,
+    DeviceList, INBOX_FORMAT, InboxGrant, InboxItem, InboxKind, InboxPayload, InboxTarget, Name,
+    Signed,
+};
+use oxisoft_drive_testkit::{ServerFailure, ServerOp, World, block_on};
+use rand_chacha::ChaCha20Rng;
+use rand_core::SeedableRng;
+
+/// A locked phone with a write-only inbox grant.
+struct Phone {
+    rng: ChaCha20Rng,
+    account: AccountId,
+    kem: Option<AccountKemKey>,
+    certificate: DeviceCertificate,
+    inbox_key: SigningKey,
+    grant: Signed<InboxGrant>,
+}
+
+impl Phone {
+    #[expect(clippy::unwrap_used, reason = "test helper: fixed valid inputs")]
+    fn new(seed: u8) -> Self {
+        let mut rng = ChaCha20Rng::from_seed([seed; 32]);
+        let account = AccountId::from_bytes([1; 16]);
+        let kem = AccountKemKey::generate(&mut ChaCha20Rng::from_seed([0xaa; 32]));
+        let identity = DeviceIdentity::generate(&mut rng);
+        let certificate = DeviceCertificate::new(
+            account,
+            (identity.verifying_key(), identity.kem_public_key()),
+            "phone",
+            &AccountKey::generate(&mut rng, 0).meta(),
+            &mut rng,
+            1,
+        )
+        .unwrap();
+        let inbox_key = SigningKey::generate(&mut rng);
+        let grant = Signed::sign(
+            identity.signing_key(),
+            &InboxGrant {
+                format: INBOX_FORMAT,
+                account,
+                device: certificate.device,
+                inbox_key: inbox_key.verifying_key(),
+                collection: oxisoft_drive_testkit::COLLECTION,
+                issued_ms: 1,
+            },
+        );
+        Self {
+            rng,
+            account,
+            kem: Some(kem),
+            certificate,
+            inbox_key,
+            grant,
+        }
+    }
+
+    /// The claimer's view: this phone trusted (or not) in the device list.
+    fn authority(&mut self, trusted: bool) -> InboxAuthority {
+        let devices = DeviceList {
+            format: DEVICE_FORMAT,
+            account: self.account,
+            version: 1,
+            devices: if trusted {
+                vec![DeviceEntry {
+                    device: self.certificate.device,
+                    certificate: CertificateHash(hash::hash(b"cert")),
+                }]
+            } else {
+                vec![]
+            },
+            revoked: vec![],
+        };
+        InboxAuthority {
+            account: self.account,
+            certificates: BTreeMap::from([(self.certificate.device, self.certificate.clone())]),
+            devices,
+            account_kem: BTreeMap::from([(
+                0,
+                AccountKemKey::generate(&mut ChaCha20Rng::from_seed([0xaa; 32])),
+            )]),
+            library: None,
+        }
+    }
+
+    /// Seals `content` as a photo named `name` and leaves it complete in the inbox.
+    #[expect(clippy::unwrap_used, reason = "test helper: fixed valid inputs")]
+    fn upload(
+        &mut self,
+        world: &World,
+        name: &str,
+        content: &[u8],
+        created_ms: u64,
+    ) -> InboxListing {
+        let file_key = FileKey::generate(&mut self.rng);
+        // The world's collection key is epoch 0.
+        let chunk_keys = ChunkKeys::new(&file_key, 0);
+        let mut payload = InboxPayload::new(
+            &file_key,
+            Name::new(name).unwrap(),
+            InboxKind::Photo,
+            content.len() as u64,
+            1_790_000_000_000,
+        );
+        let mut chunks = Vec::new();
+        for part in content.chunks(100) {
+            let sealed = seal_chunk(
+                &chunk_keys,
+                &mut self.rng,
+                world.collection.as_bytes(),
+                part,
+            )
+            .unwrap();
+            let id = ChunkId(sealed.id);
+            payload.chunks.push(ChunkRef {
+                id,
+                len: u32::try_from(part.len()).unwrap(),
+            });
+            chunks.push((id, sealed.object));
+        }
+        let target = InboxTarget {
+            account: self.account,
+            collection: world.collection,
+            device: self.certificate.device,
+            kem_epoch: 0,
+            chunk_epoch: 0,
+        };
+        let kem = self.kem.as_ref().unwrap();
+        let item = InboxItem::seal(
+            &target,
+            &kem.public_key(),
+            &payload,
+            &mut self.rng,
+            created_ms,
+        )
+        .unwrap();
+        let listing = InboxListing {
+            created_ms,
+            item: Signed::sign(&self.inbox_key, &item),
+            grant: self.grant.clone(),
+        };
+        world
+            .server
+            .inner()
+            .put_inbox_item(world.collection, listing.clone(), chunks)
+            .unwrap();
+        listing
+    }
+}
+
+#[expect(clippy::unwrap_used, reason = "test helper: fixed valid paths")]
+fn path(text: &str) -> RelPath {
+    RelPath::parse(text).unwrap()
+}
+
+#[test]
+fn photos_are_claimed_once_and_reach_every_device() {
+    let world = World::new(FsRules::default(), 1);
+    let mut laptop = world.device(0).unwrap();
+    let mut desktop = world.device(1).unwrap();
+    let mut phone = Phone::new(3);
+    let authority = phone.authority(true);
+    let photo: Vec<u8> = (0..=255).cycle().take(450).collect();
+    let first = phone.upload(&world, "IMG_1.jpg", &photo, 10);
+    phone.upload(&world, "IMG_1.jpg", b"second photo, same name", 20);
+
+    let report = block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+    assert_eq!(report.imported.len(), 2);
+    assert_eq!(report.commits, 1);
+    assert!(report.refused.is_empty() && report.already_claimed.is_empty());
+    assert_eq!(world.server.inner().inbox_count(world.collection), 0);
+
+    desktop.sync().unwrap();
+    laptop.sync().unwrap();
+    for device in [&laptop, &desktop] {
+        let tree = device.tree();
+        assert_eq!(tree.get(&path("IMG_1.jpg")), Some(&Some(photo.clone())));
+        assert_eq!(
+            tree.get(&path("IMG_1 (photo).jpg")),
+            Some(&Some(b"second photo, same name".to_vec()))
+        );
+    }
+
+    // The server replays the first item: it is recognised and only deleted.
+    world
+        .server
+        .inner()
+        .put_inbox_item(world.collection, first, vec![])
+        .unwrap();
+    let commits = world.server.inner().commits(world.collection).len();
+    let report = block_on(desktop.engine.claim_inbox(&authority)).unwrap();
+    assert_eq!(report.already_claimed.len(), 1);
+    assert_eq!(report.imported, vec![]);
+    assert_eq!(report.commits, 0);
+    assert_eq!(
+        world.server.inner().commits(world.collection).len(),
+        commits
+    );
+    assert_eq!(world.server.inner().inbox_count(world.collection), 0);
+}
+
+#[test]
+fn a_deleted_photo_is_not_resurrected_by_a_replay() {
+    let world = World::new(FsRules::default(), 1);
+    let mut laptop = world.device(0).unwrap();
+    let mut phone = Phone::new(4);
+    let authority = phone.authority(true);
+    let listing = phone.upload(&world, "IMG_2.jpg", b"delete me", 10);
+    block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+    laptop.sync().unwrap();
+    laptop.fs.remove(&path("IMG_2.jpg"));
+    laptop.sync().unwrap();
+    assert_eq!(laptop.tree().get(&path("IMG_2.jpg")), None);
+
+    world
+        .server
+        .inner()
+        .put_inbox_item(world.collection, listing, vec![])
+        .unwrap();
+    let report = block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+    assert_eq!(report.already_claimed.len(), 1);
+    laptop.sync().unwrap();
+    assert_eq!(laptop.tree().get(&path("IMG_2.jpg")), None);
+}
+
+#[test]
+fn an_untrusted_phone_is_refused_and_its_photo_stays_in_the_inbox() {
+    let world = World::new(FsRules::default(), 1);
+    let mut laptop = world.device(0).unwrap();
+    let mut phone = Phone::new(5);
+    let authority = phone.authority(false);
+    phone.upload(&world, "IMG_3.jpg", b"from a revoked phone", 10);
+    let report = block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+    assert_eq!(report.refused.len(), 1);
+    assert_eq!(report.imported, vec![]);
+    assert_eq!(report.commits, 0);
+    assert_eq!(world.server.inner().inbox_count(world.collection), 1);
+}
+
+#[test]
+fn a_lost_delete_answer_or_failed_delete_is_finished_by_the_next_pass() {
+    let world = World::new(FsRules::default(), 1);
+    let mut laptop = world.device(0).unwrap();
+    let mut phone = Phone::new(6);
+    let authority = phone.authority(true);
+    phone.upload(&world, "IMG_4.jpg", b"one", 10);
+    world
+        .server
+        .fail_next(ServerOp::DeleteInboxItem, ServerFailure::Unavailable);
+    assert!(block_on(laptop.engine.claim_inbox(&authority)).is_err());
+    // The commit landed, the item is still listed: the next pass only deletes it.
+    assert_eq!(world.server.inner().inbox_count(world.collection), 1);
+    let report = block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+    assert_eq!(report.already_claimed.len(), 1);
+    assert_eq!(report.commits, 0);
+    assert_eq!(world.server.inner().inbox_count(world.collection), 0);
+    laptop.sync().unwrap();
+    assert_eq!(
+        laptop.tree().get(&path("IMG_4.jpg")),
+        Some(&Some(b"one".to_vec()))
+    );
+}
