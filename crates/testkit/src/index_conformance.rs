@@ -98,6 +98,9 @@ fn remote(n: u8, kind: RemoteKind) -> RemoteEntry {
         mtime_ms: 1_790_000_000_000,
         executable: false,
         epoch: 2,
+        // A record rewritten by a key rotation keeps the old chunks' key (DR-124).
+        content_key: (n % 2 == 0)
+            .then(|| RecordKey::file(&FileKey::from_record_bytes([n + 100; 32]))),
     });
     RemoteEntry {
         node: RemoteNode {

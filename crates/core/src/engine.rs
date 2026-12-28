@@ -735,9 +735,10 @@ where
         };
 
         let key = self.config.keys.get(meta.epoch)?;
-        let file_key = remote
-            .key
+        let file_key = meta
+            .content_key
             .as_ref()
+            .or(remote.key.as_ref())
             .map(RecordKey::to_file_key)
             .ok_or(EngineError::MissingNodeKey { node })?;
         let chunk_keys = ChunkKeys::new(&file_key, meta.epoch);
@@ -939,7 +940,9 @@ where
         } else {
             RecordKey::new_file(&mut self.rng)
         };
-        (key, 0)
+        // A key made now is as new as the current epoch: a node created after a rotation is
+        // not stale (DR-124, `node_rotation_pending`).
+        (key, self.config.keys.current().epoch())
     }
 
     /// The tombstone record for a node deleted locally.
@@ -1020,6 +1023,7 @@ where
         }
         Ok(Some((
             FileInfo {
+                sealed: None,
                 size: stat.size,
                 mtime_ms: stat.mtime_ms,
                 executable: stat.executable,

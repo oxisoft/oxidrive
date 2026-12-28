@@ -11,6 +11,7 @@ mod error;
 mod inbox;
 mod model;
 mod names;
+mod node_rotation;
 mod path;
 mod plan;
 mod reconcile;
@@ -31,6 +32,7 @@ pub use model::{
     TreeError, remote_paths,
 };
 pub use names::{conflict_name, windows_allows};
+pub use node_rotation::{RotatedNode, node_rotation_pending, rotate_node_keys};
 pub use path::RelPath;
 pub use plan::{Conflict, Pause, Plan, SkipReason, Skipped, Step};
 pub use reconcile::{FsRules, MassDeleteBrake, Options, reconcile};

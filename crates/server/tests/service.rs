@@ -206,6 +206,7 @@ impl Fixture {
                     parent: None,
                     name: Name::new(&format!("file {node}")).unwrap(),
                     kind: NodeKind::File(FileInfo {
+                        sealed: None,
                         size: 1,
                         mtime_ms: 1,
                         executable: false,

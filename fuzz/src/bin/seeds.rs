@@ -76,6 +76,7 @@ fn main() -> Result<(), Error> {
         parent: None,
         name: name.clone(),
         kind: NodeKind::File(FileInfo {
+            sealed: None,
             size: 1234,
             mtime_ms: 1_790_000_000_000,
             executable: false,

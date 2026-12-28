@@ -179,6 +179,7 @@ pub async fn claim_item<S: ServerApi>(
             parent: library,
             name,
             kind: NodeKind::File(FileInfo {
+                sealed: None,
                 size,
                 mtime_ms: payload.mtime_ms,
                 executable: false,

@@ -197,6 +197,24 @@ pub struct FileInfo {
     /// The chunks, in order, with their plaintext lengths.
     #[n(4)]
     pub chunks: Vec<ChunkRef>,
+    /// How the chunks are sealed when that differs from this record: set when a key rotation
+    /// rewrites the record under a new file key and epoch while the existing chunks stay as
+    /// they are (docs/device-revoke.md §4), cleared by the next upload. `None` = the chunks
+    /// use the record's own key and epoch.
+    #[n(5)]
+    pub sealed: Option<ContentSeal>,
+}
+
+/// The file key and key epoch an older version's chunks were sealed under.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct ContentSeal {
+    /// The collection key epoch of the chunks (their keyed IDs and content hash).
+    #[n(0)]
+    pub epoch: u32,
+    /// The file key the chunks were sealed under.
+    #[n(1)]
+    pub key: RecordKey,
 }
 
 /// One chunk of a file.
@@ -411,6 +429,7 @@ pub(crate) mod tests {
             parent: Some(PARENT),
             name: Name::new(name).unwrap(),
             kind: NodeKind::File(FileInfo {
+                sealed: None,
                 size: 42,
                 mtime_ms: 1_790_000_000_000,
                 executable: false,

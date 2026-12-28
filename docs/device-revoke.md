@@ -189,6 +189,18 @@ Rotating them means a new pinned account key on every device and a new `KemKeyPu
 threat model update (s10) must state this, or the rotation gains these two steps. `for_list` is
 returned by `rotate_keys` but not yet signed into the batch: `PutKeys` has no signature today.
 
+Step 5 is `oxisoft_drive_core::rotate_node_keys` (`crates/core/src/node_rotation.rs`): the next
+batch of rewritten records, each with a fresh key, `key_gen` = the new epoch and the committed
+version as base, walked **top-down** (breadth-first from the root). A child record is sealed
+under its parent folder's key, so a node is taken only when its parent is the root, is rotated
+already, or comes earlier in the same batch: a batch cut at any limit never seals a new key under
+a key the revoked device holds. Tombstones and nodes under a deleted folder are left alone.
+Files keep their chunks through `FileInfo.sealed` (`docs/node-keys.md`, "Rotation"). Tests
+(`crates/core/src/node_rotation/tests.rs`): full rotation, every limit 1..6 resumes to completion,
+already-rotated nodes skipped, chunk seal kept across two rotations, the old root and folder keys
+open none of the rewritten records, random trees (proptest). Wiring it into the engine's sync
+pass (pending check, batches, `KeyEpochMoved` retry) is the next step (s8b).
+
 **Resumable.** Any trusted device can finish a rotation another one began (the issuer may
 crash or go offline). A rotation is pending while the newest device list revoking someone has
 a higher `version` than the `for_list` value of the newest account epoch (a new field in the
@@ -228,4 +240,4 @@ after the trust check and before the head check (`Service::append`, test
 1. This note. 2. proto `DeviceWipe` + context + vectors. 3. server store (revoked certificates,
 `device_wipes`) + conformance. 4. service + routes (store wipe, challenge-signed fetch, epoch gate).
 5. client HTTP calls. 6. core `apply_wipe` + `Wiper`. 7. core rotation (account + collection epochs).
-8. core node-key rotation, resumable. 9. sim. 10. threat model update, mutants, CI, merge.
+8. core node-key rotation (8a planner + `FileInfo.sealed`, 8b engine sync pass), resumable. 9. sim. 10. threat model update, mutants, CI, merge.

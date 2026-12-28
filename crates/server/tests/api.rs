@@ -395,6 +395,7 @@ fn commit(
                 parent: None,
                 name: Name::new(&format!("f{node}")).unwrap(),
                 kind: NodeKind::File(FileInfo {
+                    sealed: None,
                     size: 1,
                     mtime_ms: 1,
                     executable: false,

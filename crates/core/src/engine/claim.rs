@@ -312,6 +312,7 @@ where
             epoch,
             key,
             info: FileInfo {
+                sealed: None,
                 size,
                 mtime_ms: payload.mtime_ms,
                 executable: false,

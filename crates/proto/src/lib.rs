@@ -38,7 +38,8 @@ pub use inbox::{
 };
 pub use name::{MAX_NAME_LEN, Name};
 pub use node::{
-    ChunkRef, FileInfo, NODE_FORMAT, NodeKind, NodePayload, NodeRecord, RecordContext, RecordKey,
+    ChunkRef, ContentSeal, FileInfo, NODE_FORMAT, NodeKind, NodePayload, NodeRecord, RecordContext,
+    RecordKey,
 };
 pub use pairing::{PAIRING_FORMAT, PairingCode, approval_mac_data, auth_message, keys_hash};
 pub use signed::{Signable, Signed};
