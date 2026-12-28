@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO inbox_grants\n                 (account, device, collection, inbox_key, signed, created_ms, active)\n             VALUES (?, ?, ?, ?, ?, ?, 1) RETURNING serial AS \"serial!: i64\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "serial!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "inbox_grants",
+            "name": "serial"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f8d0b8fe7db5bb6ae245364d0f79a9a1eb97df60be67ab20304db26c87903de9"
+}

@@ -1,0 +1,91 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT i.item, i.grant_serial, i.device, i.signed, i.created_ms,\n                    g.signed AS grant_signed\n             FROM inbox_items i JOIN inbox_grants g ON g.serial = i.grant_serial\n             WHERE i.collection = $1 AND i.expires_ms IS NULL\n               AND (i.created_ms > $2 OR (i.created_ms = $2 AND i.item > $3))\n             ORDER BY i.created_ms, i.item LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "item",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "item"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "grant_serial",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "grant_serial"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "device",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "device"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "signed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "signed"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "created_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "inbox_items",
+            "name": "created_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "grant_signed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "inbox_grants",
+            "name": "signed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Int8",
+        "Bytea",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "517f7e12bd6158438c89094942605568fcb517b67b5f6f371be380311e1ed1e2"
+}

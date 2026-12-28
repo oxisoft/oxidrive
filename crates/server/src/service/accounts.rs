@@ -13,8 +13,8 @@ use oxisoft_drive_proto::{
     PairingId, Signed, auth_message,
 };
 use oxisoft_drive_server_store::{
-    MetaStore, NewAccount, PairingRow, SessionRow, StoreError, StoredCertificate, StoredDeviceList,
-    StoredEnvelope,
+    MetaStore, NewAccount, PairingRow, SessionRow, SessionScope, StoreError, StoredCertificate,
+    StoredDeviceList, StoredEnvelope,
 };
 use rand_core::Rng;
 
@@ -289,6 +289,7 @@ where
                     account,
                     device,
                     expires_ms,
+                    scope: SessionScope::Full,
                 },
             )
             .await?;
@@ -299,14 +300,17 @@ where
     ///
     /// # Errors
     ///
-    /// [`ServiceError::Unauthorized`] for an unknown or expired token;
-    /// [`ServiceError::Disabled`] for a disabled account.
+    /// [`ServiceError::Unauthorized`] for an unknown or expired token, or an inbox session's
+    /// (those only write to the photo inbox); [`ServiceError::Disabled`] for a disabled
+    /// account.
     pub async fn authenticate(&self, token: &str) -> Result<Caller, ServiceError> {
         let session = self
             .meta
             .session(secret_hash(token))
             .await?
-            .filter(|session| self.clock.now_ms() < session.expires_ms)
+            .filter(|session| {
+                session.scope == SessionScope::Full && self.clock.now_ms() < session.expires_ms
+            })
             .ok_or(ServiceError::Unauthorized)?;
         self.active_account(session.account).await?;
         Ok(Caller {

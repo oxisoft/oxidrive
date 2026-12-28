@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM inbox_items WHERE collection = ? AND item = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "69763ec8b3c00d4278337d64eba173213e6d39931f23127cc4b517f1858fa2b1"
+}

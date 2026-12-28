@@ -181,7 +181,14 @@ break).
    size, mtime, optional taken time, content chunks and thumbnail chunks (header `chunks` =
    content then thumbnails, checked on open); no content hash; `InboxGrant::verify` takes the
    device's certificate and the current device list, so a revoked device's grant fails there.
-3. server-store: tables, traits, SQLite + PostgreSQL, conformance.
+3. server-store: tables, traits, SQLite + PostgreSQL, conformance. Done in session 4 (migration
+   `0004_inbox.sql` in both backends, 5 new conformance cases). As built: `sessions.scope`
+   (`full` | `inbox`), and `Service::authenticate` refuses inbox sessions on every route today;
+   grants get a server `serial` and an `active` flag instead of `revoked_ms` (a new grant of the
+   device or revoking the device clears it; old grants stay so their items still verify); items
+   name their grant, are open while `expires_ms` is set and complete once every declared chunk
+   is stored; inbox chunk references count as live for garbage marking, listing and forgetting;
+   purging a collection drops its grants and items.
 4. server: scoped sessions, inbox routes, quota, lease, events.
 5. client + core: uploader (locked side) and claimer, deterministic node IDs.
 6. sim, threat-model update, mutants, PR green on 3 OSes, merge.

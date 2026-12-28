@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE inbox_grants SET active = FALSE WHERE account = $1 AND device = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b97026ba4b1237ef519a4ef522f16ed57d366f710ef57f6353627c9178503ee4"
+}

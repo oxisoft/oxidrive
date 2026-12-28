@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT chunk FROM inbox_chunks WHERE collection = ? AND item = ? ORDER BY chunk",
+  "describe": {
+    "columns": [
+      {
+        "name": "chunk",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "inbox_chunks",
+            "name": "chunk"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f812ccda363e0eb73250b060117d12c318f804b0ac1ba755a0a3759be19b86dc"
+}

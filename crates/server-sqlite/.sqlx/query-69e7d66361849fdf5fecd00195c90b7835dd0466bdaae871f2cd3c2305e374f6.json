@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO sessions (hash, account, device, expires_ms, scope) VALUES (?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "69e7d66361849fdf5fecd00195c90b7835dd0466bdaae871f2cd3c2305e374f6"
+}

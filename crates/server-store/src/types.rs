@@ -2,8 +2,8 @@
 
 use oxisoft_drive_proto::api::Head;
 use oxisoft_drive_proto::{
-    AccountId, ChunkId, CollectionId, CommitHash, DeviceId, LeaseId, NodeId, PairingId, RecordHash,
-    Seq,
+    AccountId, ChunkId, CollectionId, CommitHash, DeviceId, InboxItemId, LeaseId, NodeId,
+    PairingId, RecordHash, Seq,
 };
 
 /// Whether an account may be used.
@@ -254,6 +254,15 @@ pub struct StoredEnvelope {
     pub encoded: Vec<u8>,
 }
 
+/// What a session may do (photo inbox, `docs/photo-inbox.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionScope {
+    /// Everything the device may do: every route.
+    Full,
+    /// Only writes to the photo inbox, signed in with the device's inbox key.
+    Inbox,
+}
+
 /// A signed-in device's session. The token itself is never stored, only its hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionRow {
@@ -263,6 +272,88 @@ pub struct SessionRow {
     pub device: DeviceId,
     /// When it expires, milliseconds since the Unix epoch.
     pub expires_ms: u64,
+    /// What it may do.
+    pub scope: SessionScope,
+}
+
+/// A new inbox grant: a device's statement that its inbox key may write to an inbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewInboxGrant {
+    /// The account.
+    pub account: AccountId,
+    /// The granting device.
+    pub device: DeviceId,
+    /// The collection the inbox feeds.
+    pub collection: CollectionId,
+    /// The encoded inbox verifying key (inside the signed bytes too).
+    pub inbox_key: Vec<u8>,
+    /// The encoded `Signed<InboxGrant>`.
+    pub signed: Vec<u8>,
+    /// Milliseconds since the Unix epoch, when the server took it.
+    pub created_ms: u64,
+}
+
+/// A stored inbox grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxGrantRow {
+    /// Its number, unique on the server; items name the grant they were made under.
+    pub serial: u64,
+    /// The grant as taken.
+    pub grant: NewInboxGrant,
+    /// Whether its key may still sign in: `false` once replaced by a newer grant of the
+    /// same device or once the device was revoked. Items made under it stay claimable.
+    pub active: bool,
+}
+
+/// A new inbox item, open until all its chunks are uploaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewInboxItem {
+    /// The collection.
+    pub collection: CollectionId,
+    /// The item's ID, chosen by the uploading device.
+    pub item: InboxItemId,
+    /// The grant it was made under ([`InboxGrantRow::serial`]).
+    pub grant: u64,
+    /// The uploading device.
+    pub device: DeviceId,
+    /// The encoded `Signed<InboxItem>`.
+    pub signed: Vec<u8>,
+    /// The chunks it declares (content, then thumbnails).
+    pub chunks: Vec<ChunkId>,
+    /// Milliseconds since the Unix epoch, when the server took it.
+    pub created_ms: u64,
+    /// When it is dropped with its chunks unless complete, milliseconds since the Unix epoch.
+    pub expires_ms: u64,
+}
+
+/// A stored inbox item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxItemRow {
+    /// The collection.
+    pub collection: CollectionId,
+    /// Its ID.
+    pub item: InboxItemId,
+    /// The grant it was made under.
+    pub grant: u64,
+    /// The uploading device.
+    pub device: DeviceId,
+    /// The encoded `Signed<InboxItem>`.
+    pub signed: Vec<u8>,
+    /// The chunks it declares, in ID order, each once.
+    pub chunks: Vec<ChunkId>,
+    /// Milliseconds since the Unix epoch.
+    pub created_ms: u64,
+    /// While open, when it expires; `None` once complete.
+    pub expires_ms: Option<u64>,
+}
+
+/// A complete inbox item with the grant it was made under, for a claiming device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedInboxItem {
+    /// The item.
+    pub item: InboxItemRow,
+    /// The grant's encoded `Signed<InboxGrant>`.
+    pub grant: Vec<u8>,
 }
 
 /// A pending or approved device pairing.

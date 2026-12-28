@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM chunks\n                 WHERE collection = ? AND chunk = ? AND garbage_ms <= ?\n                   AND NOT EXISTS (SELECT 1 FROM record_chunks rc\n                                   WHERE rc.collection = chunks.collection\n                                     AND rc.chunk = chunks.chunk)\n                   AND NOT EXISTS (SELECT 1 FROM inbox_chunks ic\n                                   WHERE ic.collection = chunks.collection\n                                     AND ic.chunk = chunks.chunk)\n                   AND NOT EXISTS (SELECT 1 FROM lease_chunks lc JOIN leases l ON l.id = lc.lease\n                                   WHERE l.collection = chunks.collection\n                                     AND lc.chunk = chunks.chunk AND l.expires_ms > ?)\n                 RETURNING size",
+  "describe": {
+    "columns": [
+      {
+        "name": "size",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "chunks",
+            "name": "size"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d4ede3c6d44c88ec0cb35239307dbfa0959c80d1335f7eda3b7180245e2cb42a"
+}

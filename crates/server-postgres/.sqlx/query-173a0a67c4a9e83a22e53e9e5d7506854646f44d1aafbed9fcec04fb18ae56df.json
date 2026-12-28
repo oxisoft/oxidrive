@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM inbox_items WHERE expires_ms <= $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "173a0a67c4a9e83a22e53e9e5d7506854646f44d1aafbed9fcec04fb18ae56df"
+}

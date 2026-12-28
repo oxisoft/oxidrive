@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM inbox_items WHERE collection = $1 AND item = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a42f4c417b05edf499bf8f423a4cb692c3443b7e5d8614bb3485ebbda9ba31a5"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE chunks ch SET garbage_ms = NULL\n             WHERE ch.garbage_ms IS NOT NULL\n               AND (EXISTS (SELECT 1 FROM record_chunks rc\n                            WHERE rc.collection = ch.collection AND rc.chunk = ch.chunk)\n                    OR EXISTS (SELECT 1 FROM inbox_chunks ic\n                               WHERE ic.collection = ch.collection AND ic.chunk = ch.chunk)\n                    OR EXISTS (SELECT 1 FROM lease_chunks lc JOIN leases l ON l.id = lc.lease\n                               WHERE l.collection = ch.collection AND lc.chunk = ch.chunk\n                                 AND l.expires_ms > $1))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "50698654a31c435c32e656520fd7a52fa45ce97befabc352929cfdaaba949a61"
+}

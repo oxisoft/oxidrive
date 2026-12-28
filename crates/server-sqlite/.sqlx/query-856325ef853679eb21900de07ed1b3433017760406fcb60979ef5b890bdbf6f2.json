@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE inbox_items SET expires_ms = NULL WHERE collection = ? AND item = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "856325ef853679eb21900de07ed1b3433017760406fcb60979ef5b890bdbf6f2"
+}

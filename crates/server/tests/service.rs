@@ -724,7 +724,7 @@ async fn limits_and_quota_hold_exactly_at_their_edge() {
 #[tokio::test]
 async fn garbage_collection_counts_expired_sessions_and_pairings() {
     use oxisoft_drive_proto::{DeviceId, PairingId};
-    use oxisoft_drive_server_store::{PairingRow, SessionRow};
+    use oxisoft_drive_server_store::{PairingRow, SessionRow, SessionScope};
     let f = Fixture::new().await;
     let now = f.clock.now_ms();
     let device = DeviceId::from_key(&f.devices[0].verifying_key());
@@ -737,6 +737,7 @@ async fn garbage_collection_counts_expired_sessions_and_pairings() {
                     account: f.account,
                     device,
                     expires_ms: now + 1,
+                    scope: SessionScope::Full,
                 },
             )
             .await
@@ -1065,4 +1066,39 @@ async fn a_restore_forgets_garbage_and_reports_real_damage() {
             .await,
         Err(ServiceError::NotFound)
     );
+}
+
+/// An inbox session (photo inbox, DR-123) never passes for a full one: its token gets
+/// `Unauthorized` on every route that authenticates.
+#[tokio::test]
+async fn inbox_sessions_do_not_authenticate_full_routes() {
+    use oxisoft_drive_proto::DeviceId;
+    use oxisoft_drive_server_store::{SessionRow, SessionScope};
+    let f = Fixture::new().await;
+    let now = f.clock.now_ms();
+    let device = DeviceId::from_key(&f.devices[0].verifying_key());
+    for (token, scope) in [
+        ("inbox-token", SessionScope::Inbox),
+        ("full-token", SessionScope::Full),
+    ] {
+        f.service
+            .meta()
+            .create_session(
+                *hash::hash(token.as_bytes()).as_bytes(),
+                &SessionRow {
+                    account: f.account,
+                    device,
+                    expires_ms: now + 1000,
+                    scope,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        f.service.authenticate("inbox-token").await,
+        Err(ServiceError::Unauthorized)
+    ));
+    let caller = f.service.authenticate("full-token").await.unwrap();
+    assert_eq!((caller.account, caller.device), (f.account, device));
 }

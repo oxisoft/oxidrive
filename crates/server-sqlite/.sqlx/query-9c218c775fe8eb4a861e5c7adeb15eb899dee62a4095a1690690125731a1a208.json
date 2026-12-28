@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO inbox_chunks (collection, item, chunk) VALUES (?, ?, ?)\n                 ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "9c218c775fe8eb4a861e5c7adeb15eb899dee62a4095a1690690125731a1a208"
+}

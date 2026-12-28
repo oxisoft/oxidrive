@@ -15,14 +15,15 @@ use std::sync::Arc;
 use oxisoft_drive_crypto::hash::Digest;
 use oxisoft_drive_proto::api::Head;
 use oxisoft_drive_proto::{
-    AccountId, ChunkId, CollectionId, CommitHash, DeviceId, LeaseId, NodeId, PairingId, RecordHash,
-    Seq,
+    AccountId, ChunkId, CollectionId, CommitHash, DeviceId, InboxItemId, LeaseId, NodeId,
+    PairingId, RecordHash, Seq,
 };
 
 use crate::{
-    AccountStatus, AppendOutcome, MetaStore, NewAccount, NewChunk, NewCollection, NewLease,
-    PairingRow, PreparedAppend, PreparedRecord, RecordRef, SessionRow, StoreError,
-    StoredAttestation, StoredCertificate, StoredDeviceList, StoredEnvelope, StoredSlot,
+    AccountStatus, AppendOutcome, InboxGrantRow, InboxItemRow, MetaStore, NewAccount, NewChunk,
+    NewCollection, NewInboxGrant, NewInboxItem, NewLease, PairingRow, PreparedAppend,
+    PreparedRecord, RecordRef, SessionRow, SessionScope, StoreError, StoredAttestation,
+    StoredCertificate, StoredDeviceList, StoredEnvelope, StoredSlot,
 };
 
 /// Generates one `#[tokio::test]` per conformance case, each on a fresh store made by
@@ -37,7 +38,8 @@ macro_rules! conformance_tests {
             invites_create_accounts, sign_in_state, envelopes_and_epochs, collection_lifecycle,
             pairings, attestations, account_admin, heartbeats,
             superseding_and_pruning, chunks_and_usage, leases, garbage, garbage_marks,
-            all_chunks_in_order);
+            all_chunks_in_order, inbox_grants, inbox_items, inbox_paging, inbox_garbage,
+            inbox_purge);
         #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn racing_appends() {
             let (store, _guard) = $fresh.await;
@@ -725,6 +727,7 @@ pub async fn account_admin<S: MetaStore>(store: &S) {
         account: account_id(1),
         device: device_id(1),
         expires_ms: u64::MAX,
+        scope: SessionScope::Full,
     };
     store.create_session([1; 32], &session).await.unwrap();
     let status =
@@ -1044,6 +1047,7 @@ pub async fn sign_in_state<S: MetaStore>(store: &S) {
         account: account_id(1),
         device,
         expires_ms,
+        scope: SessionScope::Full,
     };
     store
         .create_session([7; 32], &session(device, 100))
@@ -1065,7 +1069,18 @@ pub async fn sign_in_state<S: MetaStore>(store: &S) {
     assert_eq!(store.drop_expired_sessions(100).await.unwrap(), 2);
     assert_eq!(store.session([7; 32]).await.unwrap(), None);
     assert_eq!(store.take_challenge(other).await.unwrap(), None);
-    // Revoking a device ends its sessions with the new list.
+    // The scope comes back as stored.
+    let inbox = SessionRow {
+        scope: SessionScope::Inbox,
+        ..session(other, 300)
+    };
+    store.create_session([9; 32], &inbox).await.unwrap();
+    assert_eq!(store.session([9; 32]).await.unwrap(), Some(inbox));
+    assert_eq!(
+        store.session([8; 32]).await.unwrap().map(|row| row.scope),
+        Some(SessionScope::Full)
+    );
+    // Revoking a device ends its sessions, inbox ones too, with the new list.
     let list = StoredDeviceList {
         version: 1,
         signed: vec![1],
@@ -1075,6 +1090,7 @@ pub async fn sign_in_state<S: MetaStore>(store: &S) {
         .await
         .unwrap();
     assert_eq!(store.session([8; 32]).await.unwrap(), None);
+    assert_eq!(store.session([9; 32]).await.unwrap(), None);
 }
 
 /// Envelopes by account; a new epoch follows the newest; new devices' envelopes arrive with
@@ -1284,5 +1300,478 @@ pub async fn attestations<S: MetaStore>(store: &S) {
     assert_eq!(
         store.put_attestation(collection_id(9), &attest(3, 1)).await,
         Err(StoreError::NotFound)
+    );
+}
+
+fn inbox_item_id(n: u8) -> InboxItemId {
+    InboxItemId::from_bytes([n; 16])
+}
+
+fn inbox_grant(account: u8, device: u8, collection: u8, key: u8) -> NewInboxGrant {
+    NewInboxGrant {
+        account: account_id(account),
+        device: device_id(device),
+        collection: collection_id(collection),
+        inbox_key: vec![key; 4],
+        signed: vec![key, device, collection],
+        created_ms: u64::from(key),
+    }
+}
+
+fn inbox_item(collection: u8, item: u8, grant: u64, device: u8, chunks: &[u8]) -> NewInboxItem {
+    NewInboxItem {
+        collection: collection_id(collection),
+        item: inbox_item_id(item),
+        grant,
+        device: device_id(device),
+        signed: vec![item; 5],
+        chunks: chunks.iter().copied().map(chunk_id).collect(),
+        created_ms: u64::from(item) * 10,
+        expires_ms: 1000,
+    }
+}
+
+/// Inbox grants: only for the account's own live collection; a new grant of a device
+/// replaces its active one; revoking the device deactivates it.
+pub async fn inbox_grants<S: MetaStore>(store: &S) {
+    with_collection(store, 1, 1).await;
+    with_collection(store, 2, 2).await;
+    let (account, device) = (account_id(1), device_id(3));
+    assert_eq!(store.inbox_grant(account, device).await.unwrap(), None);
+    // Another account's collection, or one that doesn't exist.
+    assert_eq!(
+        store.put_inbox_grant(&inbox_grant(1, 3, 2, 7)).await,
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        store.put_inbox_grant(&inbox_grant(1, 3, 9, 7)).await,
+        Err(StoreError::NotFound)
+    );
+    let first = store
+        .put_inbox_grant(&inbox_grant(1, 3, 1, 7))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.inbox_grant(account, device).await.unwrap(),
+        Some(InboxGrantRow {
+            serial: first,
+            grant: inbox_grant(1, 3, 1, 7),
+            active: true,
+        })
+    );
+    let second = store
+        .put_inbox_grant(&inbox_grant(1, 3, 1, 8))
+        .await
+        .unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        store
+            .inbox_grant(account, device)
+            .await
+            .unwrap()
+            .map(|row| (row.serial, row.grant.inbox_key)),
+        Some((second, vec![8; 4]))
+    );
+    // Items can't be made under the replaced grant.
+    assert_eq!(
+        store
+            .create_inbox_item(&inbox_item(1, 1, first, 3, &[1]))
+            .await,
+        Err(StoreError::NotFound)
+    );
+    // Another device's grant is its own.
+    let other = store
+        .put_inbox_grant(&inbox_grant(1, 4, 1, 9))
+        .await
+        .unwrap();
+    // Revoking device 3 deactivates its grant and nothing else.
+    store
+        .put_device_list(
+            account,
+            None,
+            &StoredDeviceList {
+                version: 1,
+                signed: vec![1],
+            },
+            &[],
+            &[],
+            &[device],
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.inbox_grant(account, device).await.unwrap(), None);
+    assert_eq!(
+        store
+            .create_inbox_item(&inbox_item(1, 1, second, 3, &[1]))
+            .await,
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        store
+            .inbox_grant(account, device_id(4))
+            .await
+            .unwrap()
+            .map(|row| row.serial),
+        Some(other)
+    );
+    // A collection in the trash takes no grant.
+    store.delete_collection(collection_id(1), 50).await.unwrap();
+    assert_eq!(
+        store.put_inbox_grant(&inbox_grant(1, 4, 1, 10)).await,
+        Err(StoreError::NotFound)
+    );
+}
+
+/// Inbox items: open with their declared chunks, complete once every chunk is stored,
+/// listed only when complete, deleted once, dropped when they expire open.
+pub async fn inbox_items<S: MetaStore>(store: &S) {
+    with_collection(store, 1, 1).await;
+    with_collection(store, 1, 2).await;
+    let grant = store
+        .put_inbox_grant(&inbox_grant(1, 3, 1, 7))
+        .await
+        .unwrap();
+    let (collection, item) = (collection_id(1), inbox_item_id(1));
+    // The grant must match the item's device and collection.
+    assert_eq!(
+        store
+            .create_inbox_item(&inbox_item(1, 1, grant, 4, &[1]))
+            .await,
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        store
+            .create_inbox_item(&inbox_item(2, 1, grant, 3, &[1]))
+            .await,
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        store
+            .create_inbox_item(&inbox_item(1, 1, grant + 100, 3, &[1]))
+            .await,
+        Err(StoreError::NotFound)
+    );
+    store
+        .create_inbox_item(&inbox_item(1, 1, grant, 3, &[2, 1, 2]))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .create_inbox_item(&inbox_item(1, 1, grant, 3, &[5]))
+            .await,
+        Err(StoreError::Duplicate)
+    );
+    let open = InboxItemRow {
+        collection,
+        item,
+        grant,
+        device: device_id(3),
+        signed: vec![1; 5],
+        chunks: vec![chunk_id(1), chunk_id(2)],
+        created_ms: 10,
+        expires_ms: Some(1000),
+    };
+    assert_eq!(
+        store.inbox_item(collection, item).await.unwrap(),
+        Some(open.clone())
+    );
+    assert_eq!(
+        store.inbox_item(collection_id(2), item).await.unwrap(),
+        None
+    );
+    // Open items aren't listed, and complete only once all chunks are there.
+    assert_eq!(
+        store.inbox_items(collection, None, 10).await.unwrap(),
+        [] as [crate::ListedInboxItem; 0]
+    );
+    assert_eq!(
+        store.complete_inbox_item(collection, item).await.unwrap(),
+        [chunk_id(1), chunk_id(2)]
+    );
+    store_chunk(store, 1, 2, 10).await;
+    // A chunk of another collection doesn't count.
+    store_chunk(store, 2, 1, 10).await;
+    assert_eq!(
+        store.complete_inbox_item(collection, item).await.unwrap(),
+        [chunk_id(1)]
+    );
+    assert_eq!(
+        store.inbox_item(collection, item).await.unwrap(),
+        Some(open.clone())
+    );
+    store_chunk(store, 1, 1, 10).await;
+    assert_eq!(
+        store.complete_inbox_item(collection, item).await.unwrap(),
+        [] as [ChunkId; 0]
+    );
+    assert_eq!(
+        store.complete_inbox_item(collection, item).await.unwrap(),
+        [] as [ChunkId; 0]
+    );
+    let complete = InboxItemRow {
+        expires_ms: None,
+        ..open
+    };
+    assert_eq!(
+        store.inbox_item(collection, item).await.unwrap(),
+        Some(complete.clone())
+    );
+    let listed = store.inbox_items(collection, None, 10).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].item, complete);
+    assert_eq!(listed[0].grant, vec![7, 3, 1]);
+    assert_eq!(
+        store.inbox_items(collection_id(2), None, 10).await.unwrap(),
+        [] as [crate::ListedInboxItem; 0]
+    );
+    assert_eq!(
+        store
+            .complete_inbox_item(collection, inbox_item_id(9))
+            .await,
+        Err(StoreError::NotFound)
+    );
+    // Replacing the grant keeps the item listed with the grant it was made under.
+    store
+        .put_inbox_grant(&inbox_grant(1, 3, 1, 8))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.inbox_items(collection, None, 10).await.unwrap()[0].grant,
+        vec![7, 3, 1]
+    );
+
+    // Expiry drops open items only, at or after their expiry.
+    store
+        .create_inbox_item(&inbox_item(
+            1,
+            2,
+            store
+                .inbox_grant(account_id(1), device_id(3))
+                .await
+                .unwrap()
+                .unwrap()
+                .serial,
+            3,
+            &[3],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(store.drop_expired_inbox_items(999).await.unwrap(), 0);
+    assert_eq!(store.drop_expired_inbox_items(1000).await.unwrap(), 1);
+    assert_eq!(
+        store
+            .inbox_item(collection, inbox_item_id(2))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(store.inbox_item(collection, item).await.unwrap().is_some());
+
+    assert!(store.delete_inbox_item(collection, item).await.unwrap());
+    assert!(!store.delete_inbox_item(collection, item).await.unwrap());
+    assert_eq!(store.inbox_item(collection, item).await.unwrap(), None);
+    assert_eq!(
+        store.inbox_items(collection, None, 10).await.unwrap(),
+        [] as [crate::ListedInboxItem; 0]
+    );
+}
+
+/// Complete items come oldest first (created time, then ID), `limit` at a time.
+pub async fn inbox_paging<S: MetaStore>(store: &S) {
+    with_collection(store, 1, 1).await;
+    let grant = store
+        .put_inbox_grant(&inbox_grant(1, 3, 1, 7))
+        .await
+        .unwrap();
+    let collection = collection_id(1);
+    // Items 4 and 5 share a created time; item 2 is the oldest.
+    for (item, created_ms) in [(5, 30), (2, 10), (4, 30), (3, 20)] {
+        store
+            .create_inbox_item(&NewInboxItem {
+                created_ms,
+                ..inbox_item(1, item, grant, 3, &[])
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .complete_inbox_item(collection, inbox_item_id(item))
+                .await
+                .unwrap(),
+            [] as [ChunkId; 0]
+        );
+    }
+    let page = |after, limit| async move {
+        store
+            .inbox_items(collection, after, limit)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|listed| (listed.item.created_ms, listed.item.item))
+            .collect::<Vec<_>>()
+    };
+    let all = page(None, 10).await;
+    assert_eq!(
+        all,
+        [
+            (10, inbox_item_id(2)),
+            (20, inbox_item_id(3)),
+            (30, inbox_item_id(4)),
+            (30, inbox_item_id(5)),
+        ]
+    );
+    assert_eq!(page(None, 2).await, all[..2]);
+    assert_eq!(page(Some(all[1]), 1).await, all[2..3]);
+    assert_eq!(page(Some(all[2]), 10).await, all[3..]);
+    assert_eq!(page(Some(all[3]), 10).await, []);
+}
+
+/// An inbox item keeps its chunks out of garbage collection until it is deleted or
+/// expires; a claim commit referencing them keeps them after the delete.
+pub async fn inbox_garbage<S: MetaStore>(store: &S) {
+    with_collection(store, 1, 1).await;
+    let grant = store
+        .put_inbox_grant(&inbox_grant(1, 3, 1, 7))
+        .await
+        .unwrap();
+    let collection = collection_id(1);
+    for chunk in 1..=3 {
+        store_chunk(store, 1, chunk, 10).await;
+    }
+    // Chunk 3 is marked before an item declares it; the item clears the mark.
+    assert_eq!(store.mark_garbage(5).await.unwrap(), 3);
+    store
+        .create_inbox_item(&inbox_item(1, 1, grant, 3, &[1, 2, 3]))
+        .await
+        .unwrap();
+    for chunk in 1..=3 {
+        let row = store
+            .chunk(collection, chunk_id(chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.garbage_ms, None);
+    }
+    store
+        .create_inbox_item(&inbox_item(1, 2, grant, 3, &[4]))
+        .await
+        .unwrap();
+    store_chunk(store, 1, 4, 10).await;
+    assert_eq!(store.mark_garbage(10).await.unwrap(), 0);
+    assert_eq!(
+        store.garbage(10, u64::MAX, 10).await.unwrap(),
+        [] as [crate::ChunkRow; 0]
+    );
+    // Forgetting a chunk an item holds keeps it, even if it was marked before.
+    let row = store.chunk(collection, chunk_id(1)).await.unwrap().unwrap();
+    let marked = crate::ChunkRow {
+        garbage_ms: Some(5),
+        ..row
+    };
+    assert_eq!(
+        store
+            .forget_chunks(std::slice::from_ref(&marked), 10, u64::MAX)
+            .await
+            .unwrap(),
+        [] as [crate::ChunkRow; 0]
+    );
+    // Claimed: a commit references chunks 1 and 2, then the item goes.
+    assert_eq!(
+        store
+            .complete_inbox_item(collection, inbox_item_id(1))
+            .await
+            .unwrap(),
+        [] as [ChunkId; 0]
+    );
+    append_ok(store, &commit(1, 1, 1, vec![record(1, 11, &[1, 2])])).await;
+    assert!(
+        store
+            .delete_inbox_item(collection, inbox_item_id(1))
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.mark_garbage(20).await.unwrap(), 1);
+    let found = store.garbage(20, 20, 10).await.unwrap();
+    assert_eq!(
+        found.iter().map(|row| row.chunk).collect::<Vec<_>>(),
+        [chunk_id(3)]
+    );
+    // The open item 2 expires: its chunk becomes garbage.
+    assert_eq!(store.drop_expired_inbox_items(1000).await.unwrap(), 1);
+    assert_eq!(store.mark_garbage(30).await.unwrap(), 1);
+    let found = store.garbage(30, 30, 10).await.unwrap();
+    assert_eq!(
+        found.iter().map(|row| row.chunk).collect::<Vec<_>>(),
+        [chunk_id(3), chunk_id(4)]
+    );
+    assert_eq!(store.forget_chunks(&found, 30, 30).await.unwrap().len(), 2);
+    assert_eq!(
+        store
+            .account(account_id(1))
+            .await
+            .unwrap()
+            .unwrap()
+            .used_bytes,
+        20
+    );
+}
+
+/// Purging a collection drops its inbox: grants, items and their chunk references.
+pub async fn inbox_purge<S: MetaStore>(store: &S) {
+    with_collection(store, 1, 1).await;
+    with_collection(store, 1, 2).await;
+    let grant = store
+        .put_inbox_grant(&inbox_grant(1, 3, 1, 7))
+        .await
+        .unwrap();
+    let kept = store
+        .put_inbox_grant(&inbox_grant(1, 4, 2, 8))
+        .await
+        .unwrap();
+    store_chunk(store, 1, 1, 10).await;
+    store
+        .create_inbox_item(&inbox_item(1, 1, grant, 3, &[1]))
+        .await
+        .unwrap();
+    store
+        .complete_inbox_item(collection_id(1), inbox_item_id(1))
+        .await
+        .unwrap();
+    store
+        .create_inbox_item(&inbox_item(2, 1, kept, 4, &[]))
+        .await
+        .unwrap();
+    store.delete_collection(collection_id(1), 50).await.unwrap();
+    store.purge_collection(collection_id(1)).await.unwrap();
+    assert_eq!(
+        store
+            .inbox_item(collection_id(1), inbox_item_id(1))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .inbox_grant(account_id(1), device_id(3))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.mark_garbage(60).await.unwrap(), 1);
+    // The other collection's inbox is untouched.
+    assert!(
+        store
+            .inbox_item(collection_id(2), inbox_item_id(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .inbox_grant(account_id(1), device_id(4))
+            .await
+            .unwrap()
+            .map(|row| row.serial),
+        Some(kept)
     );
 }

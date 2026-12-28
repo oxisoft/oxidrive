@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO inbox_chunks (collection, item, chunk)\n             SELECT $1, $2, chunk FROM UNNEST($3::BYTEA[]) AS chunk\n             ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea",
+        "ByteaArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "191845fa2afe3e7af86dcbc3941225780bda44c1a15481add8d62dc92f61577f"
+}
