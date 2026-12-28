@@ -30,7 +30,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+# test-util: paused time for the scheduling tests.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util", "time"] }
 
 [lints]
 workspace = true
