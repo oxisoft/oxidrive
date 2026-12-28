@@ -11,6 +11,8 @@ categories.workspace = true
 
 [dependencies]
 clap.workspace = true
+oxisoft-drive-core.workspace = true
+oxisoft-drive-crypto.workspace = true
 oxisoft-drive-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true

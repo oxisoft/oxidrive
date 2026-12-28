@@ -69,7 +69,7 @@ pub struct Options<'a> {
     /// Inserted into conflict names, e.g. `conflict 2026-09-28 14.30 laptop`.
     pub conflict_tag: &'a str,
     /// Ignore rules: path and whether it is a folder.
-    pub is_ignored: &'a dyn Fn(&RelPath, bool) -> bool,
+    pub is_ignored: &'a (dyn Fn(&RelPath, bool) -> bool + Sync),
 }
 
 impl fmt::Debug for Options<'_> {

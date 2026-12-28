@@ -267,6 +267,7 @@ mod tests {
 
     use super::*;
     use crate::config::{Folder, Server};
+    #[cfg(unix)]
     use crate::socket;
 
     fn daemon_with(dir: &Path, config: &Config) -> Daemon {
