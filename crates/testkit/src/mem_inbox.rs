@@ -35,6 +35,8 @@ pub struct MemInbox {
     collection: CollectionId,
     grant: Signed<InboxGrant>,
     open: Mutex<BTreeMap<InboxItemId, Open>>,
+    /// Chunk puts that still go through before the connection breaks (`None` = never).
+    interrupt: Mutex<Option<usize>>,
 }
 
 impl MemInbox {
@@ -50,7 +52,27 @@ impl MemInbox {
             collection,
             grant,
             open: Mutex::new(BTreeMap::new()),
+            interrupt: Mutex::new(None),
         }
+    }
+
+    /// Breaks the connection after `puts` more chunk puts: the next one fails with
+    /// [`ServerError::Unavailable`] and the item it belonged to stays open (an upload the
+    /// phone gave up on: locked again, killed, out of network). Once only.
+    pub fn interrupt_after(&self, puts: usize) {
+        *self
+            .interrupt
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(puts);
+    }
+
+    /// The server's lease on every open item runs out: they are dropped with the chunks they
+    /// received, never listed (server `drop_expired_inbox_items`). Returns how many.
+    pub fn expire_open(&self) -> usize {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let expired = open.len();
+        open.clear();
+        expired
     }
 
     /// Items created but not complete yet (an interrupted upload leaves one).
@@ -86,6 +108,20 @@ impl MemInbox {
     }
 
     fn put(&self, item: InboxItemId, chunk: ChunkId, object: Vec<u8>) -> Result<bool, ServerError> {
+        {
+            let mut interrupt = self
+                .interrupt
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match *interrupt {
+                Some(0) => {
+                    *interrupt = None;
+                    return Err(ServerError::Unavailable("connection lost".into()));
+                }
+                Some(left) => *interrupt = Some(left - 1),
+                None => {}
+            }
+        }
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = open.get_mut(&item).ok_or(ServerError::NotFound)?;
         let key = *chunk.0.as_bytes();

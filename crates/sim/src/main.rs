@@ -9,14 +9,16 @@
 //! `--server sqlite` or `--server postgres` runs on the real server's rules and stores
 //! (PostgreSQL at `OXIDRIVE_TEST_POSTGRES_URL`) instead of the in-memory server;
 //! `--server http` on the real server started in process, over HTTP through the client.
+//! `--scenario inbox` runs the photo inbox simulation (DR-123, `docs/photo-inbox.md`)
+//! instead of the sync one; it runs on the in-memory server only.
 
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oxisoft_drive_sim::{Backend, Config, run_on};
+use oxisoft_drive_sim::{Backend, Config, run_inbox, run_on};
 
 const USAGE: &str = "usage: oxidrive-sim [--seed N | --runs K [--from S]] [--epochs E] \
-                     [--ticks T] [--server memory|sqlite|postgres|http]";
+                     [--ticks T] [--server memory|sqlite|postgres|http] [--scenario sync|inbox]";
 
 /// Which server to run on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +29,13 @@ enum Server {
     Http,
 }
 
+/// Which simulation to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Sync,
+    Inbox,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
     seed: Option<u64>,
@@ -34,6 +43,7 @@ struct Args {
     from: Option<u64>,
     config: Config,
     server: Server,
+    scenario: Scenario,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -43,6 +53,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         from: None,
         config: Config::default(),
         server: Server::Memory,
+        scenario: Scenario::Sync,
     };
     while let Some(flag) = args.next() {
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -53,6 +64,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 "postgres" => Server::Postgres,
                 "http" => Server::Http,
                 other => return Err(format!("--server: unknown server {other}")),
+            };
+            continue;
+        }
+        if flag == "--scenario" {
+            parsed.scenario = match value.as_str() {
+                "sync" => Scenario::Sync,
+                "inbox" => Scenario::Inbox,
+                other => return Err(format!("--scenario: unknown scenario {other}")),
             };
             continue;
         }
@@ -68,6 +87,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--ticks" => parsed.config.ticks = size()?,
             _ => return Err(format!("unknown option {flag}")),
         }
+    }
+    if parsed.scenario == Scenario::Inbox && parsed.server != Server::Memory {
+        return Err("--scenario inbox runs on the in-memory server only".into());
     }
     Ok(parsed)
 }
@@ -104,7 +126,11 @@ fn main() -> ExitCode {
         Server::Http => Backend::Http,
     };
     for seed in first..first.saturating_add(runs) {
-        match run_on(seed, args.config, backend) {
+        let result = match args.scenario {
+            Scenario::Sync => run_on(seed, args.config, backend).map(|s| s.to_string()),
+            Scenario::Inbox => run_inbox(seed, args.config).map(|s| s.to_string()),
+        };
+        match result {
             Ok(summary) if runs == 1 => say(&format!("seed {seed}: {summary}")),
             Ok(_) => {}
             Err(failure) => {
@@ -168,6 +194,17 @@ mod tests {
             Server::Memory
         );
         assert_eq!(parse_all(&[]).unwrap().config, Config::default());
+        assert_eq!(parse_all(&[]).unwrap().scenario, Scenario::Sync);
+        assert_eq!(
+            parse_all(&["--scenario", "inbox"]).unwrap().scenario,
+            Scenario::Inbox
+        );
+        assert_eq!(
+            parse_all(&["--scenario", "sync", "--server", "http"])
+                .unwrap()
+                .scenario,
+            Scenario::Sync
+        );
     }
 
     #[test]
@@ -184,6 +221,14 @@ mod tests {
         assert_eq!(
             parse_all(&["--server", "oracle"]).unwrap_err(),
             "--server: unknown server oracle"
+        );
+        assert_eq!(
+            parse_all(&["--scenario", "chaos"]).unwrap_err(),
+            "--scenario: unknown scenario chaos"
+        );
+        assert_eq!(
+            parse_all(&["--scenario", "inbox", "--server", "sqlite"]).unwrap_err(),
+            "--scenario inbox runs on the in-memory server only"
         );
     }
 

@@ -49,7 +49,16 @@ Cannot (by design):
   secret the server never sees (`crates/crypto/src/pairing.rs:1`);
 - un-revoke a device in a list update it accepts (`crates/proto/src/device.rs:175`);
 - roll a device back below the head it already verified: the client replays only commits after
-  its stored head and checks the hash link (`crates/core/src/remote.rs:152`).
+  its stored head and checks the hash link (`crates/core/src/remote.rs:152`);
+- inject, alter or redirect a photo inbox item (DR-123, `docs/photo-inbox.md`): an item header
+  is signed by an inbox key that a trusted device granted with its own identity signature, and
+  claimers check grant and item against the device certificate and the current device list
+  (`crates/core/src/inbox.rs:72`); the payload is sealed to the account's X-Wing key with AAD
+  binding account, collection, device, item and epochs (`crates/proto/src/inbox.rs:247`);
+- make a claimed or user-deleted photo come back by replaying its inbox item: the node ID is
+  derived from the item ID under the collection's ID key (`crates/proto/src/inbox.rs:362`), so
+  the claimer finds the node (live or tombstone) and only deletes the item
+  (`crates/core/src/inbox.rs:115`).
 
 Can today (gaps):
 
@@ -68,6 +77,10 @@ Can today (gaps):
   `crates/chunking/src/object.rs:109`, records `crates/proto/src/node.rs:145`), object and
   commit counts, timing and access patterns. Accepted: inherent to a sync server. The section
   "What the server stores" lists each field.
+- drop, withhold or delay photo inbox items, or let an interrupted upload expire. Not hidden:
+  the phone keeps the IDs it uploaded and on unlock `Engine::check_uploads` reports each as
+  claimed, waiting or missing (`crates/core/src/engine/claim.rs`); the app must show waiting
+  and missing ones. A server can list an item forever, which shows as waiting, never claimed.
 
 ### A2. Network attacker (MITM, passive or active)
 
@@ -82,6 +95,12 @@ leaked database does not yield usable sessions.
 
 - **Locked, disk encrypted by the OS**: protected by the OS. The device identity is meant for the
   OS keystore (`crates/crypto/src/keys.rs:425`); keystore design is DR-116.
+- **Locked, with the photo inbox on** (DR-123): the phone keeps only the inbox signing key, the
+  account's X-Wing public key and the IDs it uploaded. An attacker who extracts them can upload
+  junk into the inbox (quota; the user revokes the device, which ends the grant and every inbox
+  session at once, `crates/server/src/service/inbox.rs:190`) but reads nothing: an inbox session
+  has no list, read or delete route, and the inbox key opens nothing. A photo whose upload was
+  under way is lost with the phone; its file key is wiped after each upload.
 - **Unlocked or with the disk readable**: the attacker holds the device's keys and the synced
   files. Nothing can protect data already on the device. What we must guarantee: once the user
   revokes the device from another one, it learns nothing **new**. That needs a key rotation on
@@ -224,6 +243,13 @@ tells a server operator:
 - **attestations** (`0002_api.sql:49`): signed head attestations per device and collection, which
   show how far each device has synced.
 - **heartbeats** (`0003_admin.sql:13`): server process liveness only.
+- **sessions.scope, inbox_grants, inbox_items, inbox_chunks** (`0004_inbox.sql:5`, `:10`, `:25`,
+  `:41`; DR-123): whether a session is a full or a write-only inbox one; per device its signed
+  inbox grant (public inbox key, collection, issue time); per uploaded photo the signed item
+  header (item ID, device, epochs, the declared chunk IDs and so the padded size, creation time),
+  the sealed payload and whether it is complete. The server learns that a device uploads in the
+  background, when, how much, and when an item is claimed (deleted); names, dates, places and
+  images are inside the sealed payload and the chunks.
 
 The server keeps no request log: the only per-request use of the client address is rate
 limiting (`crates/server/src/api/wire.rs:196`), and the server writes no access log lines

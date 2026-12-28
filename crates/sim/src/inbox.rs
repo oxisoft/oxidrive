@@ -1,7 +1,7 @@
 //! The photo inbox simulator (DR-123, docs/photo-inbox.md): a locked phone uploads photos
 //! through core's [`InboxUploader`] over a write-only session while two unlocked devices
 //! claim them at random, sync, and delete some of them; the server replays claimed items,
-//! drops listed ones and fails inbox calls and commits. Reproducible from its seed alone, on
+//! drops listed ones, fails inbox calls and commits, and breaks uploads half way. Reproducible from its seed alone, on
 //! the in-memory server.
 //!
 //! Invariants once everything is quiet:
@@ -10,7 +10,8 @@
 //!    collection exactly once on every device, unless a user deleted it.
 //! 2. **No resurrection:** a deleted photo stays deleted, however often the server replays it.
 //! 3. **Nothing foreign:** every photo file holds content the phone uploaded.
-//! 4. **Inbox drained:** no item is left in the inbox.
+//! 4. **Inbox drained:** no item is left in the inbox, and once the server's leases run
+//!    out no interrupted upload is left open either; an interrupted photo never shows up.
 //! 5. **Unlock check:** the phone's `Engine::check_uploads` calls every upload claimed or
 //!    missing, never waiting; claimed ones are held exactly once (or were deleted), and only
 //!    an item the server dropped may be missing, held nowhere.
@@ -61,6 +62,8 @@ pub struct InboxSummary {
     pub faults: usize,
     /// Uploads the unlock check found missing at the last settle (dropped, never claimed).
     pub lost: usize,
+    /// Uploads broken off half way (left open until the server's lease ran out).
+    pub interrupted: usize,
 }
 
 impl std::fmt::Display for InboxSummary {
@@ -68,7 +71,7 @@ impl std::fmt::Display for InboxSummary {
         write!(
             f,
             "{} uploads, {} claims, {} imported, {} replays ({} recognised), {} drops, \
-             {} deletes, {} faults, {} lost",
+             {} deletes, {} faults, {} lost, {} interrupted",
             self.uploads,
             self.claims,
             self.imported,
@@ -77,7 +80,8 @@ impl std::fmt::Display for InboxSummary {
             self.drops,
             self.deletes,
             self.faults,
-            self.lost
+            self.lost,
+            self.interrupted
         )
     }
 }
@@ -240,7 +244,8 @@ impl Run {
 
     fn step(&mut self) -> Result<(), Failure> {
         match self.below(100) {
-            0..30 => self.upload(),
+            0..25 => self.upload(),
+            25..30 => self.interrupted_upload(),
             30..55 => self.claim(false),
             55..65 => self.claim(true),
             65..80 => self.sync(),
@@ -285,6 +290,61 @@ impl Run {
         self.uploads.push((uploaded, content));
         self.summary.uploads += 1;
         Ok(())
+    }
+
+    /// The phone loses the connection after some chunks: the upload fails, the item stays
+    /// open and is never listed. The phone keeps nothing to resume with (the file key is
+    /// gone), so the photo waits for the normal sync on unlock; here it is simply never
+    /// uploaded again, and invariant 3 makes sure no device ever holds it.
+    fn interrupted_upload(&mut self) -> Result<(), Failure> {
+        self.counter += 1;
+        let len = 300 + self.below_usize(900);
+        let mut content = format!("photo {} ", self.counter).into_bytes();
+        while content.len() < len {
+            content.push(u8::try_from(self.below(256)).unwrap_or(0));
+        }
+        let name = Name::new(NAMES[0]).map_err(|error| self.fail(format!("name: {error}")))?;
+        let now = oxisoft_drive_core::Clock::now_ms(&*self.world.clock);
+        let photo = Photo {
+            name: &name,
+            kind: InboxKind::Photo,
+            mtime_ms: 1_790_000_000_000,
+            taken_ms: None,
+            content: &content,
+        };
+        let puts = self.below_usize(2);
+        self.inbox.interrupt_after(puts);
+        let listed_before = self.listing()?.len();
+        let result = block_on(self.uploader.upload(&self.inbox, &mut self.rng, photo, now));
+        // A photo with fewer chunks than the break point uploads whole: disarm the break.
+        self.inbox.interrupt_after(usize::MAX);
+        match result {
+            Err(error) => {
+                self.log(format_args!(
+                    "phone upload broken after {puts} chunks: {error}"
+                ));
+                if self.listing()?.len() != listed_before {
+                    return Err(self.fail("an interrupted upload was listed"));
+                }
+                if self.inbox.open_items() == 0 {
+                    return Err(self.fail("an interrupted upload left no open item"));
+                }
+                self.summary.interrupted += 1;
+                Ok(())
+            }
+            Ok(uploaded) => {
+                let listing = self.listed(uploaded.item)?;
+                self.log(format_args!(
+                    "phone uploads {name:?} ({} bytes, {} chunks, before the break)",
+                    content.len(),
+                    uploaded.chunks_sent
+                ));
+                self.completed.push(listing);
+                self.uploads.push((uploaded, content));
+                self.summary.uploads += 1;
+                Ok(())
+            }
+        }
     }
 
     /// The listing of a complete item, as a claimer sees it.
@@ -453,6 +513,11 @@ impl Run {
         if left != 0 {
             return Err(self.fail(format!("{left} items left in the inbox")));
         }
+        let expired = self.inbox.expire_open();
+        self.log(format_args!("server: {expired} open items expire"));
+        if self.inbox.open_items() != 0 {
+            return Err(self.fail("open items left after expiry"));
+        }
         let first = self.devices[0].tree();
         for d in 1..self.devices.len() {
             if self.devices[d].tree() != first {
@@ -531,9 +596,14 @@ mod tests {
             );
             total.lost += summary.lost;
             total.already_claimed += summary.already_claimed;
+            total.interrupted += summary.interrupted;
         }
-        // The runs reach the interesting cases: lost items and recognised replays.
-        assert!(total.lost > 0 && total.already_claimed > 0, "{total}");
+        // The runs reach the interesting cases: lost items, recognised replays and broken
+        // uploads.
+        assert!(
+            total.lost > 0 && total.already_claimed > 0 && total.interrupted > 0,
+            "{total}"
+        );
     }
 
     #[test]

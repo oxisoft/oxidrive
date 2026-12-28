@@ -327,3 +327,12 @@ break).
    recognised replays. The first run caught a wrong expectation in the sim itself: a dropped item
    the server later replays is legitimately imported, and a pass can commit and still fail before
    its report, so the collection (via the unlock check), not the reports, says what was claimed.
+   Session 17: interrupted uploads in the sim (testkit `MemInbox::interrupt_after(n)` breaks the
+   connection after n chunk puts, `expire_open()` is the server's lease running out): the item
+   stays open and unlisted, the phone keeps nothing to resume with, at each settle the open items
+   expire and none may be left; invariant 3 makes sure an interrupted photo never shows up. The
+   unit test also asserts the runs reach interrupted uploads. `oxidrive-sim --scenario inbox`
+   (and `cargo xtask sim --scenario inbox ...`) replays or searches inbox seeds, memory server
+   only. Searches green: 300 seeds x 4 epochs x 60 ticks, 100 seeds x 6 epochs x 150 ticks.
+   docs/threat-model.md updated (A1 can / cannot, A3 locked phone with the inbox on, the inbox
+   tables in "What the server stores").
