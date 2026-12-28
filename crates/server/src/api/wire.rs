@@ -53,7 +53,7 @@ impl ApiError {
             ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
             ErrorCode::Forbidden => StatusCode::FORBIDDEN,
             ErrorCode::NotFound => StatusCode::NOT_FOUND,
-            ErrorCode::Conflict => StatusCode::CONFLICT,
+            ErrorCode::Conflict | ErrorCode::KeyEpochMoved => StatusCode::CONFLICT,
             ErrorCode::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::QuotaExceeded => StatusCode::INSUFFICIENT_STORAGE,
@@ -75,6 +75,7 @@ impl From<ServiceError> for ApiError {
                 ErrorCode::BadRequest
             }
             ServiceError::Conflict(_) => ErrorCode::Conflict,
+            ServiceError::KeyEpochMoved(_) => ErrorCode::KeyEpochMoved,
             ServiceError::TooLarge => ErrorCode::TooLarge,
             ServiceError::QuotaExceeded => ErrorCode::QuotaExceeded,
             ServiceError::Store(_) | ServiceError::Blob(_) => ErrorCode::Internal,
@@ -330,6 +331,15 @@ mod tests {
         assert_eq!(error.code, ErrorCode::TooLarge);
         assert_eq!(error.message, ServiceError::TooLarge.to_string());
         assert_ne!(error.message, "internal error");
+    }
+
+    #[test]
+    fn a_moved_key_epoch_is_a_409_of_its_own() {
+        let error = ApiError::from(ServiceError::KeyEpochMoved(3));
+        assert_eq!(error.code, ErrorCode::KeyEpochMoved);
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+        assert_eq!(error.head, None);
+        assert!(error.message.contains('3'));
     }
 
     #[test]

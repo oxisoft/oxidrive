@@ -574,6 +574,11 @@ pub enum ErrorCode {
     /// Server-side failure.
     #[n(9)]
     Internal,
+    /// The collection has a newer key epoch than the commit declares (a device was revoked
+    /// and the keys rotated, DR-124): fetch the new keys, re-encrypt and retry. Never retry
+    /// the same commit.
+    #[n(10)]
+    KeyEpochMoved,
 }
 
 /// The body of every error response.
@@ -847,6 +852,7 @@ mod tests {
             ErrorCode::QuotaExceeded,
             ErrorCode::Unsupported,
             ErrorCode::Internal,
+            ErrorCode::KeyEpochMoved,
         ] {
             round_trip(&ErrorBody {
                 code,

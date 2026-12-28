@@ -180,11 +180,22 @@ impl Fixture {
         previous: Option<Head>,
         records: &[(u8, Vec<ChunkId>)],
     ) -> Commit {
+        self.commit_at(device, previous, records, 0)
+    }
+
+    /// [`Fixture::commit`] declaring key epoch `epoch`.
+    fn commit_at(
+        &mut self,
+        device: usize,
+        previous: Option<Head>,
+        records: &[(u8, Vec<ChunkId>)],
+        epoch: u32,
+    ) -> Commit {
         let seq = previous.map_or(1, |head| head.seq + 1);
         let context = RecordContext {
             collection: self.collection,
             seq,
-            epoch: 0,
+            epoch,
         };
         let identity = &self.devices[device];
         let sealed: Vec<NodeRecord> = records
@@ -229,7 +240,7 @@ impl Fixture {
                 collection: self.collection,
                 seq,
                 prev: previous.map(|head| head.hash),
-                epoch: 0,
+                epoch,
                 time_ms: 1,
             },
             &sealed,
@@ -1668,4 +1679,88 @@ async fn remote_wipe_store_and_fetch() {
         verify(fetch_wipe(&f, 1, lost, origin, answer).await.unwrap()),
         reissued
     );
+}
+
+/// The key epoch gate (DR-124, docs/device-revoke.md §4): once a collection has a newer key
+/// epoch, commits declaring an older one are refused with their own error (not a head
+/// conflict, which a client would just retry); the newest epoch is accepted.
+#[tokio::test]
+async fn commits_under_an_older_key_epoch_are_refused_after_rotation() {
+    use oxisoft_drive_proto::api::{CreateCollection, PutKeys};
+    use oxisoft_drive_proto::{DeviceId, Envelope, EnvelopeKind};
+    let mut f = Fixture::new().await;
+    let envelope = |kind, epoch, device: Option<DeviceId>, collection| Envelope {
+        kind,
+        epoch,
+        device,
+        collection,
+        wrapped: vec![7; 40],
+    };
+    // A collection created without a key has no gate (older servers' collections).
+    let plain = f.commit_at(0, None, &[(1, Vec::new())], 0);
+    f.append(None, &plain).await.unwrap();
+
+    let keyed = CollectionId::random(&mut f.rng);
+    f.service
+        .create_collection_with_key(
+            f.account,
+            &CreateCollection {
+                id: keyed,
+                key: envelope(EnvelopeKind::CollectionKey, 0, None, Some(keyed)),
+                config: vec![1],
+            },
+        )
+        .await
+        .unwrap();
+    f.collection = keyed;
+    let first = f.commit_at(0, None, &[(1, Vec::new())], 0);
+    let head = f.append(None, &first).await.unwrap();
+
+    // Rotation: account epoch 1 with the collection's key of epoch 1.
+    let devices: Vec<DeviceId> = (0..2)
+        .map(|device| DeviceId::from_key(&f.devices[device].verifying_key()))
+        .collect();
+    let caller = oxisoft_drive_server::Caller {
+        account: f.account,
+        device: devices[0],
+    };
+    let mut batch: Vec<Envelope> = devices
+        .iter()
+        .map(|device| envelope(EnvelopeKind::AccountKeyToDevice, 1, Some(*device), None))
+        .collect();
+    batch.push(envelope(EnvelopeKind::AccountKeyToRecovery, 1, None, None));
+    batch.push(envelope(EnvelopeKind::OlderAccountKey, 1, None, None));
+    batch.push(envelope(EnvelopeKind::CollectionKey, 1, None, Some(keyed)));
+    f.service
+        .put_keys(
+            caller,
+            &PutKeys {
+                epoch: 1,
+                envelopes: batch,
+            },
+        )
+        .await
+        .unwrap();
+
+    let stale = f.commit_at(1, Some(head), &[(2, Vec::new())], 0);
+    assert_eq!(
+        f.append(Some(head), &stale).await,
+        Err(ServiceError::KeyEpochMoved(1))
+    );
+    // Even with a stale head the epoch answer comes first: retrying the same commit is wrong.
+    assert_eq!(
+        f.append(None, &stale).await,
+        Err(ServiceError::KeyEpochMoved(1))
+    );
+    let fresh = f.commit_at(1, Some(head), &[(2, Vec::new())], 1);
+    let head = f.append(Some(head), &fresh).await.unwrap();
+    assert_eq!(head.seq, 2);
+    // The other collection, without a key, is not affected.
+    f.collection = plain.header.decode_unverified().unwrap().collection;
+    let plain_head = Head {
+        seq: 1,
+        hash: plain.hash(),
+    };
+    let next = f.commit_at(0, Some(plain_head), &[(3, Vec::new())], 0);
+    f.append(Some(plain_head), &next).await.unwrap();
 }

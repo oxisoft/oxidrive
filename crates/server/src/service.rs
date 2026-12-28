@@ -121,6 +121,11 @@ pub enum ServiceError {
     /// The expected head or version is stale; the current head, if any.
     #[error("conflict")]
     Conflict(Option<Head>),
+    /// The commit declares an older key epoch than the collection's newest (DR-124): after a
+    /// revoke the keys rotated, and nothing new may be written under keys the revoked device
+    /// holds. The newest epoch.
+    #[error("key epoch moved: the collection's newest is {0}")]
+    KeyEpochMoved(u32),
     /// A commit references chunks the collection doesn't store.
     #[error("{} chunks missing", .0.len())]
     MissingChunks(Vec<ChunkId>),
@@ -497,6 +502,8 @@ where
     /// # Errors
     ///
     /// [`ServiceError::Conflict`] with the current head if `expected` is stale;
+    /// [`ServiceError::KeyEpochMoved`] if the collection has a newer key epoch than the
+    /// commit;
     /// [`ServiceError::Untrusted`], [`ServiceError::Invalid`], [`ServiceError::TooLarge`] or
     /// [`ServiceError::MissingChunks`] otherwise.
     pub async fn append(
@@ -529,6 +536,13 @@ where
         let claimed = commit.header.decode_unverified().map_err(invalid)?;
         if !list.is_trusted(&claimed.device) {
             return Err(ServiceError::Untrusted);
+        }
+        // The key epoch gate (DR-124, docs/device-revoke.md §4): once the collection has a
+        // newer key, nothing new is written under an older one.
+        if let Some(newest) = self.newest_collection_epoch(account, collection).await?
+            && claimed.epoch < newest
+        {
+            return Err(ServiceError::KeyEpochMoved(newest));
         }
         let certificate = self
             .meta
@@ -594,6 +608,24 @@ where
             AppendOutcome::Conflict(current) => Err(ServiceError::Conflict(current)),
             AppendOutcome::MissingChunks(missing) => Err(ServiceError::MissingChunks(missing)),
         }
+    }
+
+    /// The newest key epoch the collection has an envelope for; `None` for a collection
+    /// created without a key.
+    async fn newest_collection_epoch(
+        &self,
+        account: AccountId,
+        collection: CollectionId,
+    ) -> Result<Option<u32>, ServiceError> {
+        let code = accounts::kind_code(oxisoft_drive_proto::EnvelopeKind::CollectionKey);
+        Ok(self
+            .meta
+            .envelopes(account)
+            .await?
+            .iter()
+            .filter(|stored| stored.kind == code && stored.collection == Some(collection))
+            .map(|stored| stored.epoch)
+            .max())
     }
 
     // ── chunks ──────────────────────────────────────────────────────────────────────

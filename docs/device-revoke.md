@@ -160,9 +160,13 @@ epoch batch, signed inside the account-key link), or while any live record of a 
 and continues from where the records stand; every step is idempotent.
 
 **Server gate.** Once a collection has a newer key epoch, the server refuses commits that declare
-an older one (`409`, "key epoch moved"), so a trusted device that has not heard of the rotation
-yet cannot add new data under keys the revoked device holds. The device fetches the new
-envelopes and retries.
+an older one (`409` with its own code `ErrorCode::KeyEpochMoved`, not `Conflict`, so a client
+never mistakes it for a stale head and retries the same commit), so a trusted device that has not
+heard of the rotation yet cannot add new data under keys the revoked device holds. The device
+fetches the new envelopes and retries. The newest epoch is the highest `CollectionKey` envelope
+the server holds for that collection; a collection created without a key has no gate. Checked
+after the trust check and before the head check (`Service::append`, test
+`commits_under_an_older_key_epoch_are_refused_after_rotation`).
 
 ## Tests (Done = all green)
 
