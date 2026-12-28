@@ -291,5 +291,17 @@ break).
    unit test `an_item_at_the_batch_limit_fits_the_body_limit` encodes real sealed items of 1 to
    40 000 chunks. Core test: one chunk over the limit is refused with nothing sent, exactly at
    the limit uploads.
-   Still open: re-chunking of epoch-moved items, the unlock check of uploaded item IDs.
+   Session 14: re-chunking of epoch-moved items (`crates/core/src/engine/claim.rs`). An item
+   whose `chunk_epoch` is not the current collection epoch is downloaded and opened under its
+   own file key and epoch with the same checks as a current claim (object epoch, declared
+   lengths, size), cut again with the content-defined chunker under a fresh `FileKey` and the
+   current epoch, and the chunks the server lacks are uploaded (batched like a normal upload);
+   the record references only the new chunks, the inbox-held ones are left for the server's
+   collection. The node ID still comes from the item's own epoch, so a replay after the
+   rotation is recognised. Re-chunked content is kept across lost commit races of the same pass
+   as long as the epoch stayed. Content that doesn't match is refused and kept like any other
+   bad item. `ClaimReport::epoch_moved` became `rechunked` (imported items that needed it).
+   The library folder check now runs before the epoch decision. Testkit `World::with_epochs(n)`
+   (devices hold epochs `0..n`); test `an_item_of_an_older_epoch_is_rechunked_under_the_current_one`.
+   Still open: the unlock check of uploaded item IDs.
 6. sim, threat-model update, mutants, PR green on 3 OSes, merge.

@@ -38,6 +38,8 @@ pub struct World<S = MemServer> {
     pub rules: FsRules,
     /// How many devices are trusted (device numbers `0..=trusted`).
     pub trusted: usize,
+    /// Collection key epochs every device holds (`0..epochs`, the last one current).
+    epochs: u32,
     /// Engines opened so far: every engine gets its own random stream, as real ones draw from
     /// the operating system, so a restarted engine never repeats node IDs.
     opened: std::sync::atomic::AtomicU64,
@@ -77,8 +79,17 @@ impl<S: ServerApi> World<S> {
             collection: COLLECTION,
             rules,
             trusted,
+            epochs: 1,
             opened: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The same world after `epochs - 1` key rotations: every device holds the collection
+    /// keys of epochs `0..epochs` and writes under the last one. Set before opening devices.
+    #[must_use]
+    pub const fn with_epochs(mut self, epochs: u32) -> Self {
+        self.epochs = if epochs == 0 { 1 } else { epochs };
+        self
     }
 
     /// The signing key of device `number` (the same in every world).
@@ -100,15 +111,23 @@ impl<S: ServerApi> World<S> {
                 (DeviceId::from_key(&key), key)
             })
             .collect();
+        // Every device unwraps the same collection keys; seeded RNGs stand in for that.
+        let mut keys = CollectionKeys::new(CollectionKey::generate(
+            &mut ChaCha20Rng::from_seed([77; 32]),
+            0,
+        ));
+        for epoch in 1..self.epochs {
+            let seed = 77_u8.wrapping_add(u8::try_from(epoch).unwrap_or(u8::MAX));
+            keys.add(CollectionKey::generate(
+                &mut ChaCha20Rng::from_seed([seed; 32]),
+                epoch,
+            ));
+        }
         let label = format!("d{number}");
         let config = EngineConfig {
             collection: self.collection,
             signing_key: Self::signing_key(number),
-            // Every device unwraps the same collection key; a seeded RNG stands in for that.
-            keys: CollectionKeys::new(CollectionKey::generate(
-                &mut ChaCha20Rng::from_seed([77; 32]),
-                0,
-            )),
+            keys,
             trusted,
             // Small chunks, so small test files span several.
             chunk_params: ChunkParams::new(64, 256, 1024).unwrap_or(ChunkParams::DEFAULT),

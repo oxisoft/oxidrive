@@ -206,7 +206,7 @@ fn a_locked_phones_photo_reaches_every_device_through_the_real_service() {
     let report = block_on(laptop.engine.claim_inbox(&authority)).unwrap();
     assert_eq!(report.imported.len(), 2, "{report:?}");
     assert_eq!(report.commits, 1);
-    assert!(report.refused.is_empty() && report.epoch_moved.is_empty());
+    assert!(report.refused.is_empty() && report.rechunked.is_empty());
     let left = server.run(server.service().inbox_items(
         Caller {
             account: ACCOUNT,

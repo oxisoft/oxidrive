@@ -136,12 +136,6 @@ pub async fn claim_item<S: ServerApi>(
             epoch: item.kem_epoch,
         })?;
     let payload = item.open(kem.secret_key())?;
-    if item.chunk_epoch != keys.current().epoch() {
-        return Ok(Claim::EpochMoved {
-            node,
-            payload: Box::new(payload),
-        });
-    }
     if let Some(folder) = library
         && !matches!(
             remote.entries.get(&folder).map(|entry| &entry.node.kind),
@@ -149,6 +143,12 @@ pub async fn claim_item<S: ServerApi>(
         )
     {
         return Err(EngineError::MissingNodeKey { node: folder });
+    }
+    if item.chunk_epoch != keys.current().epoch() {
+        return Ok(Claim::EpochMoved {
+            node,
+            payload: Box::new(payload),
+        });
     }
 
     let key = keys.current();
@@ -195,7 +195,7 @@ pub async fn claim_item<S: ServerApi>(
 
 /// `name`, or its first `(photo n)` variant not used by a live entry of `parent` or in
 /// `taken`.
-fn unique_name(
+pub(crate) fn unique_name(
     remote: &RemoteState,
     parent: Option<NodeId>,
     taken: &BTreeSet<Name>,

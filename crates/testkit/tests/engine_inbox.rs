@@ -1,7 +1,8 @@
 //! The engine's photo inbox claim pass (DR-123) end to end on the in-memory server: a locked
 //! phone's photos land in the collection, the inbox empties, other devices download them; a
 //! replayed item is never imported twice; an untrusted device's item stays put; a taken name
-//! gets a `(photo)` suffix; a lost delete answer is harmless.
+//! gets a `(photo)` suffix; a lost delete answer is harmless; an item of an older collection
+//! epoch is re-chunked under the current one.
 
 use std::collections::BTreeMap;
 
@@ -272,4 +273,48 @@ fn a_lost_delete_answer_or_failed_delete_is_finished_by_the_next_pass() {
         laptop.tree().get(&path("IMG_4.jpg")),
         Some(&Some(b"one".to_vec()))
     );
+}
+
+#[test]
+fn an_item_of_an_older_epoch_is_rechunked_under_the_current_one() {
+    // A rotation happened after the phone uploaded: devices write under epoch 1, the item's
+    // chunks are sealed under epoch 0.
+    let world = World::new(FsRules::default(), 1).with_epochs(2);
+    let mut laptop = world.device(0).unwrap();
+    let mut desktop = world.device(1).unwrap();
+    let mut phone = Phone::new(7);
+    let authority = phone.authority(true);
+    let photo: Vec<u8> = (0..=255).cycle().take(3000).collect();
+    let listing = phone.upload(&world, "IMG_5.jpg", &photo, 10);
+    let old_chunks = listing.item.decode_unverified().unwrap().chunks;
+    assert_eq!(
+        world.server.inner().chunk_count(world.collection),
+        old_chunks.len()
+    );
+
+    let report = block_on(laptop.engine.claim_inbox(&authority)).unwrap();
+    assert_eq!(report.imported.len(), 1);
+    assert_eq!(report.rechunked, vec![report.imported[0].0]);
+    assert_eq!(report.commits, 1);
+    assert_eq!(report.refused, vec![]);
+    assert_eq!(world.server.inner().inbox_count(world.collection), 0);
+
+    // The content was uploaded again under the new key: the server holds both copies.
+    assert!(world.server.inner().chunk_count(world.collection) > old_chunks.len());
+
+    desktop.sync().unwrap();
+    assert_eq!(
+        desktop.tree().get(&path("IMG_5.jpg")),
+        Some(&Some(photo.clone()))
+    );
+
+    // A replay is still recognised: the node comes from the item's own epoch.
+    world
+        .server
+        .inner()
+        .put_inbox_item(world.collection, listing, vec![])
+        .unwrap();
+    let report = block_on(desktop.engine.claim_inbox(&authority)).unwrap();
+    assert_eq!(report.already_claimed.len(), 1);
+    assert_eq!(report.commits, 0);
 }
