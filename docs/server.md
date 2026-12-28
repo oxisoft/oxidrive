@@ -138,6 +138,11 @@ Every `interval` it removes old file versions past their retention, empties the 
 marks data nothing uses any more. Marked data is deleted one `garbage_grace` later (see
 [Backup](#backup)). `oxidrive-server gc` runs one such round at once.
 
+At start it turns off core dumps and, on Linux, marks itself non-dumpable and locks its
+memory against swap when the memory-lock limit allows; the first log line says what took
+effect. A hardened systemd unit ships in `contrib/systemd/oxidrive-server.service`
+(`systemd-analyze security` rates it 1.2).
+
 ## Accounts
 
 There is no web admin interface: accounts are managed with the command line, on the server

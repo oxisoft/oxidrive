@@ -179,6 +179,9 @@ pub enum Outcome {
 
 /// The program: runs the command line of this process.
 pub fn main() -> ExitCode {
+    // Before the config, the TLS key or the database password is read: no core dumps, no
+    // swap (DR-118). Only here: `run` is also driven in-process by the tests.
+    oxisoft_drive_harden::apply();
     run(
         std::env::args_os(),
         &mut std::io::stdin().lock(),
@@ -217,6 +220,7 @@ pub fn run(
         .with_env_filter(log_filter(&config.log_level))
         .with_writer(std::io::stderr)
         .try_init();
+    oxisoft_drive_harden::log_applied();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -134,6 +134,54 @@ fn a_config_error_exits_with_2_and_the_line() {
     assert!(String::from_utf8_lossy(&version.stdout).contains(env!("CARGO_PKG_VERSION")));
 }
 
+/// DR-118: `serve` turns off core dumps and marks itself non-dumpable before it reads a key.
+#[cfg(target_os = "linux")]
+#[test]
+fn serve_runs_without_core_dumps() {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), "");
+    let output = Command::new(BINARY)
+        .args(["--config", config.to_str().unwrap(), "serve"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = output.id();
+    let mut child = Server(output);
+    let stderr = child.0.stderr.take().unwrap();
+    let (lines, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = lines.send(line);
+        }
+    });
+    expect_log(
+        &receive,
+        "process hardening: core dumps off: on; non-dumpable: on;",
+    );
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let core = limits
+        .lines()
+        .find(|line| line.starts_with("Max core file size"))
+        .unwrap();
+    let fields: Vec<&str> = core.split_whitespace().collect();
+    assert_eq!(fields[4..6], ["0", "0"], "{core}");
+    // A non-dumpable process hides its memory and environment from its own user (proc(5)).
+    let mine = std::fs::metadata("/proc/self").unwrap().uid();
+    if mine != 0 {
+        let environ = std::fs::read(format!("/proc/{pid}/environ"));
+        assert_eq!(
+            environ.map_err(|error| error.kind()).err(),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+    }
+    // TERM only once the signal handlers are up.
+    expect_log(&receive, "address=");
+    signal(&child, "TERM");
+    assert_eq!(wait(child).code(), Some(0));
+}
+
 #[test]
 fn sigterm_lets_a_long_poll_finish_and_exits_0() {
     let dir = tempfile::tempdir().unwrap();

@@ -71,6 +71,8 @@ rustls = { version = "0.23.45", default-features = false, features = [
 ] }
 rustls-pki-types = { version = "1.15.1", features = ["std"] }
 rustls-platform-verifier = "0.7.1"
+# Safe setrlimit/prctl/mlockall for process hardening (DR-118); already in the tree via tempfile.
+rustix = { version = "1.1.7", default-features = false, features = ["std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
@@ -106,6 +108,7 @@ oxisoft-drive-chunking = { version = "0.2.3", path = "crates/chunking" }
 oxisoft-drive-client = { version = "0.2.3", path = "crates/client" }
 oxisoft-drive-core = { version = "0.2.3", path = "crates/core" }
 oxisoft-drive-crypto = { version = "0.2.3", path = "crates/crypto" }
+oxisoft-drive-harden = { version = "0.2.3", path = "crates/harden" }
 oxisoft-drive-proto = { version = "0.2.3", path = "crates/proto" }
 oxisoft-drive-server = { version = "0.2.3", path = "crates/server" }
 oxisoft-drive-server-postgres = { version = "0.2.3", path = "crates/server-postgres" }

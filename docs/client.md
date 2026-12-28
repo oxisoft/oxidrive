@@ -124,7 +124,9 @@ oxidrive logs [-n 100]
 ```
 
 **Running it.** Sample service files ship in `contrib/`: a systemd user unit
-(`systemctl --user enable --now oxidrived`) and a launchd agent plist. On Windows the
+(`contrib/systemd/oxidrived.service`, `systemctl --user enable --now oxidrived`, sandboxed and
+kept out of swap with `MemorySwapMax=0`) and, later, a launchd agent plist. The daemon turns
+off its own core dumps at start (`crates/harden`, DR-118). On Windows the
 daemon runs as a normal user process for now (a service wrapper later, if wanted).
 
 **Tests.** Unit tests for the config file, the local protocol and the trigger and backoff
