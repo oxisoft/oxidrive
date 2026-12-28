@@ -70,7 +70,8 @@ This protocol is private to the two binaries and carries no stability promise.
 has `server.toml`): the server origin, an optional certificate pin (`Trust`), and the
 synced folders (path + collection ID). The daemon writes it, atomically (temp file +
 rename); the CLI changes it only through requests, so a hand edit is picked up on the next
-start and never half-read. Each folder's index is a `SqliteIndex` file per collection under `<data dir>/oxidrive/`. Directories come
+start and never half-read. Each folder's index is a `SqliteIndex` file per collection
+under `<data dir>/oxidrive/`. Directories come
 from the platform conventions (XDG on Linux, `~/Library` on macOS, `%APPDATA%` on Windows),
 overridable with `--config` / `OXIDRIVE_CONFIG` for tests and headless setups.
 
