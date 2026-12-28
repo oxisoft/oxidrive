@@ -10,6 +10,7 @@ use crate::device::{DeviceCertificate, DeviceList, KemKeyPublication};
 use crate::envelope::Envelope;
 use crate::inbox::{InboxGrant, InboxItem};
 use crate::signed::Signed;
+use crate::wipe::DeviceWipe;
 use crate::{
     AccountId, ChunkId, CollectionId, Commit, CommitHash, DeviceId, LeaseId, PairingId, Seq,
 };
@@ -272,6 +273,58 @@ pub struct Recovery {
     /// The account signing key's public half.
     #[cbor(n(2), with = "cbor::verifying_key")]
     pub signing_public: VerifyingKey,
+}
+
+/// `PUT /v1/devices/{device}/wipe`: a trusted device stores a wipe of a revoked one
+/// (DR-124, `docs/device-revoke.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct PutWipe {
+    /// The wipe, signed by the issuing device; bound to the account's current device list.
+    #[n(0)]
+    pub wipe: Signed<DeviceWipe>,
+}
+
+/// `POST /v1/devices/{device}/wipe`: the revoked device asks for its wipe, proving it is
+/// that device with a normal sign-in challenge (no session is created).
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct WipeRequest {
+    /// The nonce from [`Challenge`].
+    #[cbor(n(0), with = "minicbor::bytes")]
+    pub nonce: [u8; 32],
+    /// Signature over [`auth_message`](crate::auth_message), as for a sign-in.
+    #[cbor(n(1), with = "cbor::signature")]
+    pub signature: Signature,
+}
+
+/// The answer to [`WipeRequest`], and what the server stores: everything the target needs to
+/// verify the wipe with [`DeviceWipe::verify`] and its pinned account key. `list` is the
+/// device list at the wipe's `list_version`, which may be older than the current one.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct WipeOrder {
+    /// The signed wipe.
+    #[n(0)]
+    pub wipe: Signed<DeviceWipe>,
+    /// The issuing device's certificate.
+    #[n(1)]
+    pub issuer: Signed<DeviceCertificate>,
+    /// The account-signed device list that revokes the target.
+    #[n(2)]
+    pub list: Signed<DeviceList>,
+}
+
+/// The answer to [`WipeRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub enum WipeAnswer {
+    /// A wipe was stored: verify it, then erase.
+    #[n(0)]
+    Wipe(#[n(0)] Box<WipeOrder>),
+    /// Revoked without a wipe: the current account-signed list, which revokes the device.
+    /// Verify it, then stop syncing and keep the files.
+    #[n(1)]
+    Revoked(#[n(0)] Box<Signed<DeviceList>>),
 }
 
 /// `POST /v1/collections`.

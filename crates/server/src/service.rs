@@ -25,6 +25,7 @@ mod accounts;
 mod admin;
 mod collections;
 mod inbox;
+mod wipes;
 
 pub use accounts::Caller;
 pub use admin::{AccountSummary, RestoreReport};

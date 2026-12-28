@@ -79,7 +79,8 @@ pub struct StoredWipe {
     pub target: DeviceId,
     /// The version of the device list that revokes the target (inside the signed bytes too).
     pub list_version: u64,
-    /// The encoded `Signed<DeviceWipe>`.
+    /// The encoded wipe order (the server keeps `api::WipeOrder`: the signed wipe, the
+    /// issuer's certificate and the list it is bound to); opaque to the store.
     pub signed: Vec<u8>,
 }
 

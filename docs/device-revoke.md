@@ -81,13 +81,23 @@ Consequences:
 
 New routes:
 
-- `PUT /v1/devices/{device}/wipe` (full session of a trusted device of the same account): stores
-  one signed `DeviceWipe` after the checks above. A newer one replaces an older one.
-- `POST /v1/devices/{device}/wipe` with `{nonce, signature}`: the revoked device answers a normal
-  `POST /v1/auth/challenge` nonce, signed with `SignContext::AuthChallenge` for this origin,
-  exactly like `sign_in`. If the signature verifies under that device's certificate and the
-  current list revokes it, the answer is the signed `DeviceWipe` plus the signed device list
-  (or `404` when the device is revoked without a wipe). No session is created.
+- `PUT /v1/devices/{device}/wipe` (`PutWipe`, full session of a trusted device of the same
+  account; `204`): stores one signed `DeviceWipe` after the checks above, run with
+  `DeviceWipe::verify` against the CURRENT list. The caller must be the issuer (`403`
+  otherwise, also for another account's wipe); path and body must name the same device. What
+  is stored is a `WipeOrder` (the wipe, the issuer's certificate and that list), so the
+  target can verify it even after newer lists (a device added later). A newer one replaces an
+  older one; a wipe bound to an older list than the current one no longer verifies (`400`).
+- `POST /v1/devices/{device}/wipe` with `WipeRequest {nonce, signature}`: the revoked device
+  answers a normal `POST /v1/auth/challenge` nonce, signed with `SignContext::AuthChallenge`
+  for this origin, exactly like `sign_in`, and the challenge is used up the same way (no
+  replay; same rate-limit class as sign-in). If the signature verifies under that device's
+  certificate and the current list revokes it, the answer is `WipeAnswer::Wipe(WipeOrder)`, or
+  `WipeAnswer::Revoked(current signed list)` when the device is revoked without a wipe. No
+  session is created. The signature is checked before the list, so only the device itself
+  learns its state. (Implemented in `crates/server/src/service/wipes.rs`, tests in
+  `crates/server/tests/service.rs` `remote_wipe_store_and_fetch` and `tests/api.rs`
+  `remote_wipe` on SQLite and PostgreSQL.)
 
 Why challenge-signed and not a plain GET: a GET would let anyone who learns a device ID ask
 "was this device wiped?". With the challenge, only the device itself learns it, and an
@@ -102,7 +112,7 @@ refuses one bound to an older list (`Conflict`, a replay cannot undo a newer wip
 target is `NotFound`. Conformance case `device_wipes` runs on SQLite and PostgreSQL.
 
 Client flow: `sign_in` gets `401` -> the client asks for its wipe with the same identity. On a
-valid wipe it erases (3). On `404` with a verified list that revokes it, it stops syncing and
+valid wipe it erases (3). On `Revoked` with a verified list that revokes it, it stops syncing and
 reports "this device was removed from the account". Anything else (network, invalid
 signature, list not signed by the account) changes nothing: a server must not be able to make a
 device erase itself, or to stop it syncing, without the account's signature.
