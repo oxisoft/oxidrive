@@ -2017,6 +2017,7 @@ dependencies = [
  "oxisoft-drive-core",
  "oxisoft-drive-crypto",
  "oxisoft-drive-proto",
+ "oxisoft-drive-server-store",
  "oxisoft-drive-testkit",
  "rand_chacha 0.10.1",
  "rand_core 0.10.1",

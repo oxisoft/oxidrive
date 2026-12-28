@@ -157,14 +157,22 @@ fn seeds_rotate_keys_under_faults() {
     );
 }
 
-/// Seeds on the real server with SQLite (server storage H3).
+/// Seeds on the real server with SQLite (server storage H3). The server records every
+/// rotation, so lagging devices also meet its epoch gate (DR-124): a commit under the old
+/// keys is refused with `KeyEpochMoved`, the device fetches the new keys and retries.
 #[test]
 fn seeds_on_sqlite() {
+    let mut refusals = 0;
     for seed in 0..10 {
-        if let Err(failure) = run_on(seed, CONFIG, Backend::Sqlite) {
-            panic!("{failure}");
+        match run_on(seed, CONFIG, Backend::Sqlite) {
+            Ok(summary) => refusals += summary.epoch_refusals,
+            Err(failure) => panic!("{failure}"),
         }
     }
+    assert!(
+        refusals >= 1,
+        "the epoch gate never refused a commit in 10 seeds"
+    );
 }
 
 /// Seeds on the real server over HTTP, through the client (client foundation B5).

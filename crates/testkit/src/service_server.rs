@@ -10,10 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use oxisoft_drive_core::{InboxClaimApi, InboxUploadApi, ServerApi, ServerError};
 use oxisoft_drive_crypto::keys::{AccountKey, AccountSigningKey, DeviceIdentity};
 use oxisoft_drive_crypto::sign::{SignContext, SigningKey};
-use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, InboxListing, Missing};
+use oxisoft_drive_proto::api::{
+    AppendResult, Commits, CreateCollection, Head, InboxItems, InboxListing, Missing, PutKeys,
+};
 use oxisoft_drive_proto::{
     AccountId, CertificateHash, ChunkId, CollectionId, Commit, DEVICE_FORMAT, DeviceCertificate,
-    DeviceEntry, DeviceId, DeviceList, InboxItem, InboxItemId, LeaseId, Seq, Signed, auth_message,
+    DeviceEntry, DeviceId, DeviceList, Envelope, EnvelopeKind, InboxItem, InboxItemId, LeaseId,
+    Seq, Signed, auth_message,
 };
 use oxisoft_drive_server::{
     Caller, FsBlobStore, InboxCaller, Service, ServiceError, Settings, SystemClock,
@@ -232,8 +235,17 @@ impl<M: MetaStore> ServiceServer<M> {
                 service
                     .put_device_list(account, None, &list, &certificates)
                     .await?;
+                // With its key envelope of epoch 0, so the account has a key epoch to rotate
+                // from and the server's epoch gate (DR-124) is armed for this collection.
                 service
-                    .create_collection(account, COLLECTION, Vec::new(), 30)
+                    .create_collection_with_key(
+                        account,
+                        &CreateCollection {
+                            id: COLLECTION,
+                            key: placeholder_envelope(EnvelopeKind::CollectionKey, 0, None),
+                            config: Vec::new(),
+                        },
+                    )
                     .await
             })
             .map_err(setup)?;
@@ -242,6 +254,61 @@ impl<M: MetaStore> ServiceServer<M> {
             runtime,
             account,
             temporary: None,
+        })
+    }
+
+    /// Records a collection key rotation to `epoch` the way a device's `PUT /v1/keys` does
+    /// (DR-124): the account key for every device the current list trusts, recovery, the link
+    /// to the older key, and the collection's new key. From then on the server refuses
+    /// commits under an older epoch (`KeyEpochMoved`). The wrapped bytes are placeholders:
+    /// the server never opens envelopes.
+    ///
+    /// # Errors
+    ///
+    /// If the service refuses the batch, e.g. `epoch` doesn't follow the newest.
+    pub fn rotate_keys(&self, epoch: u32) -> Result<(), SetupError> {
+        self.runtime.block_on(async {
+            let devices = self.service.devices(self.account).await.map_err(setup)?;
+            let list = devices.list.decode_unverified().map_err(setup)?;
+            let caller = Caller {
+                account: self.account,
+                device: list
+                    .devices
+                    .first()
+                    .ok_or_else(|| setup("no trusted device"))?
+                    .device,
+            };
+            let mut envelopes: Vec<Envelope> = list
+                .devices
+                .iter()
+                .map(|entry| {
+                    placeholder_envelope(
+                        EnvelopeKind::AccountKeyToDevice,
+                        epoch,
+                        Some(entry.device),
+                    )
+                })
+                .collect();
+            envelopes.push(placeholder_envelope(
+                EnvelopeKind::AccountKeyToRecovery,
+                epoch,
+                None,
+            ));
+            envelopes.push(placeholder_envelope(
+                EnvelopeKind::OlderAccountKey,
+                epoch,
+                None,
+            ));
+            envelopes.push(placeholder_envelope(
+                EnvelopeKind::CollectionKey,
+                epoch,
+                None,
+            ));
+            self.service
+                .put_keys(caller, &PutKeys { epoch, envelopes })
+                .await
+                .map(|_| ())
+                .map_err(setup)
         })
     }
 
@@ -254,6 +321,18 @@ impl<M: MetaStore> ServiceServer<M> {
     /// Runs a service call to completion on this server's runtime.
     pub fn run<T>(&self, future: impl Future<Output = T>) -> T {
         self.runtime.block_on(future)
+    }
+}
+
+/// An envelope the server stores but never opens: the collection key ones are for
+/// [`COLLECTION`].
+fn placeholder_envelope(kind: EnvelopeKind, epoch: u32, device: Option<DeviceId>) -> Envelope {
+    Envelope {
+        kind,
+        epoch,
+        device,
+        collection: (kind == EnvelopeKind::CollectionKey).then_some(COLLECTION),
+        wrapped: vec![7; 40],
     }
 }
 

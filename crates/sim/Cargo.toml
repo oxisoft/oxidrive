@@ -18,6 +18,7 @@ oxisoft-drive-client.workspace = true
 oxisoft-drive-core.workspace = true
 oxisoft-drive-crypto.workspace = true
 oxisoft-drive-proto.workspace = true
+oxisoft-drive-server-store.workspace = true
 oxisoft-drive-testkit = { path = "../testkit" }
 rand_chacha.workspace = true
 rand_core.workspace = true

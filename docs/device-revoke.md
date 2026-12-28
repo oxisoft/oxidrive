@@ -255,9 +255,15 @@ after the trust check and before the head check (`Service::append`, test
   interleaved and faulty syncs and across crashes. New invariant at every settle: every live
   node on every device, the fresh one included, is at the current epoch's `key_gen`. Test
   `seeds_rotate_keys_under_faults` asserts the seeds really rotate, fetch and fail mid-way.
-  Open (s9b): a sim device actually revoked (server refuses it, its later commits never
-  land), records after the rotation unopenable with its keys, and the server epoch gate in
-  the sim (`Backend::Sqlite` stores no collection key envelopes yet).
+  Done (s9b-1): on the real server (SQLite, PostgreSQL) the testkit `ServiceServer` now
+  creates the collection with its epoch-0 key envelope and `ServiceServer::rotate_keys`
+  records each sim rotation as `PUT /v1/keys` does (account key for every listed device,
+  recovery, older-key link, the collection's new key), so the epoch gate refuses a lagging
+  device's commit (`KeyEpochMoved`), the device fetches the new keys and retries.
+  `seeds_on_sqlite` asserts the gate really refuses at least once in its 10 seeds (a no-op
+  rotation hook fails it). The in-memory and HTTP backends have no gate yet.
+  Open (s9b-2): a sim device actually revoked (server refuses it, its later commits never
+  land), records after the rotation unopenable with its keys.
 - mutants on the diff, as for DR-121/DR-123.
 
 ## Build order (sessions)

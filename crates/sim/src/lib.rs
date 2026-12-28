@@ -31,7 +31,10 @@
 //! syncs, injected failures and crashes half way. Once quiet, 5. **rotation complete:** every
 //! live node on every device, the fresh one included, carries the current epoch's key.
 //! Rotations draw from their own random stream, so the timeline of every older seed stays
-//! the same.
+//! the same. On the real server (SQLite, PostgreSQL) each rotation is also recorded as a new
+//! key epoch, as `PUT /v1/keys` does, so its epoch gate refuses a lagging device's commit
+//! under the old keys (`KeyEpochMoved`) and the device fetches the new ones and retries; the
+//! summary counts those refusals.
 
 mod http;
 mod inbox;
@@ -101,6 +104,9 @@ pub struct Summary {
     pub rotations: usize,
     /// Times a lagging device fetched the newer keys after a sync ran into them.
     pub key_fetches: usize,
+    /// Of those, fetches after the server's epoch gate refused a commit under the old keys
+    /// (real server only: the in-memory one has no gate).
+    pub epoch_refusals: usize,
 }
 
 impl fmt::Display for Summary {
@@ -108,7 +114,8 @@ impl fmt::Display for Summary {
         write!(
             f,
             "{} devices{}, {} edits, {} syncs, {} interleaved, {} faults, {} crashes, \
-             {} commits, {} retries, {} conflicts, {} rotations, {} key fetches",
+             {} commits, {} retries, {} conflicts, {} rotations, {} key fetches \
+             ({} after an epoch refusal)",
             self.devices,
             if self.case_insensitive {
                 " (case-insensitive)"
@@ -124,7 +131,8 @@ impl fmt::Display for Summary {
             self.retries,
             self.conflicts,
             self.rotations,
-            self.key_fetches
+            self.key_fetches,
+            self.epoch_refusals
         )
     }
 }
@@ -196,15 +204,42 @@ pub fn run(seed: u64, config: Config) -> Result<Summary, Failure> {
 /// As [`run`], and if the server can't be set up.
 pub fn run_on(seed: u64, config: Config, backend: Backend<'_>) -> Result<Summary, Failure> {
     match backend {
-        Backend::Memory => guarded(seed, config, |_| Ok(MemServer::new())),
-        Backend::Sqlite => guarded(seed, config, |trusted| {
-            ServiceServer::sqlite(trusted).map_err(|error| error.to_string())
-        }),
-        Backend::Postgres(url) => guarded(seed, config, |trusted| {
-            ServiceServer::postgres(url, trusted).map_err(|error| error.to_string())
-        }),
-        Backend::Http => guarded(seed, config, HttpBackend::start),
+        Backend::Memory => guarded(seed, config, |_| Ok(MemServer::new()), no_gate),
+        Backend::Sqlite => guarded(
+            seed,
+            config,
+            |trusted| ServiceServer::sqlite(trusted).map_err(|error| error.to_string()),
+            service_rotated,
+        ),
+        Backend::Postgres(url) => guarded(
+            seed,
+            config,
+            |trusted| ServiceServer::postgres(url, trusted).map_err(|error| error.to_string()),
+            service_rotated,
+        ),
+        Backend::Http => guarded(seed, config, HttpBackend::start, no_gate),
     }
+}
+
+/// Tells the server about a key rotation to an epoch, so its epoch gate refuses commits
+/// under older ones; servers without a gate need nothing.
+type Rotated<S> = fn(&S, u32) -> Result<(), String>;
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a Rotated hook: the in-memory and HTTP servers have no epoch gate yet"
+)]
+const fn no_gate<S>(_: &S, _: u32) -> Result<(), String> {
+    Ok(())
+}
+
+/// The real server records the new key epoch (DR-124): lagging devices now meet
+/// `KeyEpochMoved` on commit, not only a record they can't open.
+fn service_rotated<M: oxisoft_drive_server_store::MetaStore>(
+    server: &ServiceServer<M>,
+    epoch: u32,
+) -> Result<(), String> {
+    server.rotate_keys(epoch).map_err(|error| error.to_string())
 }
 
 /// Runs a simulation, turning a panic into a [`Failure`].
@@ -212,27 +247,29 @@ fn guarded<S: ServerApi + 'static>(
     seed: u64,
     config: Config,
     server: impl FnOnce(usize) -> Result<S, String>,
+    rotated: Rotated<S>,
 ) -> Result<Summary, Failure> {
-    panic::catch_unwind(AssertUnwindSafe(|| Sim::new(seed, config, server)?.run())).unwrap_or_else(
-        |payload| {
-            let message = payload
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| {
-                    payload
-                        .downcast_ref::<&str>()
-                        .map(|text| (*text).to_owned())
-                })
-                .unwrap_or_default();
-            Err(Failure {
-                seed,
-                config,
-                tick: 0,
-                message: format!("panicked: {message}"),
-                trace: Vec::new(),
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        Sim::new(seed, config, server, rotated)?.run()
+    }))
+    .unwrap_or_else(|payload| {
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| {
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
             })
-        },
-    )
+            .unwrap_or_default();
+        Err(Failure {
+            seed,
+            config,
+            tick: 0,
+            message: format!("panicked: {message}"),
+            trace: Vec::new(),
+        })
+    })
 }
 
 type Shared<S> = Arc<Mutex<Device<S>>>;
@@ -266,6 +303,8 @@ struct Sim<S> {
     rng: ChaCha20Rng,
     /// Draws the key rotations, apart from `rng` so older seeds keep their timelines.
     rotation_rng: ChaCha20Rng,
+    /// Records a rotation on the server.
+    rotated: Rotated<S>,
     devices: Vec<Shared<S>>,
     /// Devices still on the keys from before the last rotation.
     lagging: Vec<bool>,
@@ -290,6 +329,7 @@ impl<S: ServerApi + 'static> Sim<S> {
         seed: u64,
         config: Config,
         server: impl FnOnce(usize) -> Result<S, String>,
+        rotated: Rotated<S>,
     ) -> Result<Self, Failure> {
         let mut rng = ChaCha20Rng::seed_from_u64(seed);
         let count = 2 + usize::try_from(rng.next_u64() % 3).unwrap_or(0);
@@ -311,6 +351,7 @@ impl<S: ServerApi + 'static> Sim<S> {
             world: World::with_server(rules, count - 1, server),
             rng,
             rotation_rng: ChaCha20Rng::seed_from_u64(seed ^ 0x6b65_795f_726f_7461),
+            rotated,
             devices: Vec::new(),
             lagging: vec![false; count],
             offline_until: vec![0; count],
@@ -342,7 +383,7 @@ impl<S: ServerApi + 'static> Sim<S> {
                 .then(|| self.rotation_rng.next_u64() % ticks);
             for at in 0..ticks {
                 if rotate_at == Some(at) {
-                    self.rotate();
+                    self.rotate()?;
                 }
                 self.tick += 1;
                 self.step()?;
@@ -421,8 +462,10 @@ impl<S: ServerApi + 'static> Sim<S> {
 
     /// The collection key rotates (a device was revoked); each device takes the new keys now
     /// or lags behind.
-    fn rotate(&mut self) {
+    fn rotate(&mut self) -> Result<(), Failure> {
         let epochs = self.world.rotate();
+        (self.rotated)(self.world.server.inner(), epochs - 1)
+            .map_err(|error| self.fail(format!("the server refused the rotation: {error}")))?;
         self.summary.rotations += 1;
         let mut lagging = Vec::new();
         for d in 0..self.devices.len() {
@@ -444,6 +487,7 @@ impl<S: ServerApi + 'static> Sim<S> {
                 lagging.join(" ")
             }
         ));
+        Ok(())
     }
 
     /// Device `d` syncs; one that runs into newer keys fetches them and syncs again.
@@ -457,6 +501,9 @@ impl<S: ServerApi + 'static> Sim<S> {
     fn fetched(&mut self, d: usize, fetched: Option<String>) {
         if let Some(why) = fetched {
             self.summary.key_fetches += 1;
+            if why == EngineError::Server(ServerError::KeyEpochMoved).to_string() {
+                self.summary.epoch_refusals += 1;
+            }
             self.lagging[d] = false;
             self.log(format_args!("d{d} fetches the newer keys ({why})"));
         }
