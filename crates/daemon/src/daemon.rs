@@ -173,6 +173,8 @@ pub async fn serve(mut listener: Listener, daemon: Arc<Daemon>, stop: impl Futur
 
 /// Runs `oxidrived` with this process's arguments.
 pub fn main() -> ExitCode {
+    // Before any key is loaded: no core dumps, no swap (DR-118).
+    oxisoft_drive_harden::apply();
     let args = match Args::try_parse() {
         Ok(args) => args,
         Err(error) => {
@@ -193,6 +195,7 @@ pub fn main() -> ExitCode {
         .with_ansi(false)
         .with_writer(Tee::new(ring.clone()))
         .try_init();
+    oxisoft_drive_harden::log_applied();
     let paths = match Paths::from_env(args.config) {
         Ok(paths) => paths,
         Err(message) => {

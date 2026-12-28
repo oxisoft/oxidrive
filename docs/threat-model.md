@@ -91,9 +91,14 @@ leaked database does not yield usable sessions.
   (`crates/proto/src/envelope.rs:23`), but no client performs the rotation on revoke yet.
   Ticket DR-124 (revoke protocol; per-folder keys DR-121).
 - **Memory**: secret types wipe on drop and never print (`crates/crypto/src/secret.rs:1`,
-  `crates/crypto/src/keys.rs:55`). Nothing yet keeps secrets out of swap or core dumps (no
-  `mlock`, no `PR_SET_DUMPABLE`, no `RLIMIT_CORE`; a search of the workspace finds none). Ticket
-  DR-118.
+  `crates/crypto/src/keys.rs:55`). `oxidrived` and `oxidrive-server` harden themselves first
+  thing in `main` (`crates/harden`, DR-118): `RLIMIT_CORE` 0 on Unix, `PR_SET_DUMPABLE` 0 on
+  Linux (no core dump, and no same-user debugger or `/proc/<pid>/mem` read), and `mlockall` of
+  current and future pages on Linux/BSD when the memory-lock limit is unlimited. The sample
+  units in `contrib/systemd/` add `MemorySwapMax=0` and a sandbox (`systemd-analyze security`:
+  server 1.2, daemon 1.9). Left open: macOS has no `mlockall` and Windows no core-dump or
+  page-lock control without `unsafe` code, so there a secret can still reach swap (or a
+  hibernation file); full-disk encryption covers that case.
 
 ### A4. Coerced user
 
@@ -319,7 +324,7 @@ New from this review:
 
 Already filed, confirmed by this review:
 
-- DR-118: keep secrets out of swap and core dumps.
+- DR-118: keep secrets out of swap and core dumps. Done (crates/harden, contrib/systemd); macOS and Windows remain best effort.
 - DR-119: supply chain (cargo-vet, pinned actions, signed releases, SBOM).
 - DR-120: hybrid post-quantum signatures, Ed25519 + ML-DSA-65 (done, signature suite 2).
 - DR-121: per-folder and per-file keys (so revocation can rotate only what a device could read);

@@ -1890,6 +1890,7 @@ dependencies = [
  "clap",
  "oxisoft-drive-core",
  "oxisoft-drive-crypto",
+ "oxisoft-drive-harden",
  "oxisoft-drive-proto",
  "rand_chacha 0.10.1",
  "rand_core 0.10.1",
@@ -1902,6 +1903,15 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zeroize",
+]
+
+[[package]]
+name = "oxisoft-drive-harden"
+version = "0.2.3"
+dependencies = [
+ "rustix",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1938,6 +1948,7 @@ dependencies = [
  "minicbor",
  "oxisoft-drive-chunking",
  "oxisoft-drive-crypto",
+ "oxisoft-drive-harden",
  "oxisoft-drive-proto",
  "oxisoft-drive-server-postgres",
  "oxisoft-drive-server-sqlite",

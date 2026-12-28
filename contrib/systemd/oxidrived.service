@@ -1,0 +1,56 @@
+# oxidrive daemon, systemd user unit (DR-118). Install:
+#   cp oxidrived.service ~/.config/systemd/user/
+#   systemctl --user enable --now oxidrived
+# The binary is expected at ~/.cargo/bin/oxidrived (cargo install); adjust ExecStart if not.
+# Check the sandbox with
+#   systemd-analyze --user security oxidrived.service
+#
+# The daemon must read and write the folders you sync, which live in your home, so the
+# home directory stays writable. Everything else is read-only or hidden.
+
+[Unit]
+Description=oxidrive daemon (end-to-end encrypted file sync)
+Documentation=https://github.com/oxisoft/oxidrive/blob/main/docs/client.md
+
+[Service]
+Type=exec
+ExecStart=%h/.cargo/bin/oxidrived
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+
+# Secrets never reach swap or a core dump: the daemon turns dumps off itself
+# (crates/harden). A user manager cannot raise the memory-lock limit, so instead of locking
+# pages the cgroup keeps the whole daemon out of swap.
+LimitCORE=0
+MemorySwapMax=0
+
+# Sandbox (what a user manager can enforce).
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=%h
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallFilter=setrlimit prlimit64
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=default.target

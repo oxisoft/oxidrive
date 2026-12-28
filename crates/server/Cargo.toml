@@ -20,6 +20,7 @@ hyper-util.workspace = true
 minicbor.workspace = true
 oxisoft-drive-chunking.workspace = true
 oxisoft-drive-crypto.workspace = true
+oxisoft-drive-harden.workspace = true
 oxisoft-drive-proto.workspace = true
 oxisoft-drive-server-postgres.workspace = true
 oxisoft-drive-server-sqlite.workspace = true

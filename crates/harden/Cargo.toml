@@ -1,0 +1,26 @@
+[package]
+name = "oxisoft-drive-harden"
+description = "oxidrive process hardening: keeps secrets out of core dumps and swap."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tracing.workspace = true
+
+# Safe wrappers over setrlimit, prctl and mlockall (unsafe_code stays forbidden here).
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["mm", "process"] }
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+[lints]
+workspace = true

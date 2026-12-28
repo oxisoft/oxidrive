@@ -1,5 +1,5 @@
 # cargo-mutants settings (DR-57, DR-67). Runs (as in .github/workflows/daily.yml):
-#   cargo mutants -p oxisoft-drive-crypto -p oxisoft-drive-chunking
+#   cargo mutants -p oxisoft-drive-crypto -p oxisoft-drive-chunking -p oxisoft-drive-harden
 #   cargo mutants -p oxisoft-drive-proto
 #   cargo mutants -p oxisoft-drive-core \
 #     --test-package oxisoft-drive-core,oxisoft-drive-sim,oxisoft-drive-testkit --timeout 240 \
@@ -115,6 +115,12 @@ exclude_re = [
   # !missing) && !wrong` differs only when there are no orphans, no missing objects and no
   # wrong sizes: a clean report, which the `is_clean()` branch above already took.
   "cli\\.rs:.*replace && with \\|\\| in fsck",
+  # DR-118 (harden): the bodies for other OSes (not_dumpable off Linux, lock_memory where
+  # there is no mlockall, the whole cfg(not(unix)) module) are never compiled on the Linux
+  # Daily. Line-anchored: the Linux versions carry the same mutant names and are tested.
+  "harden/src/lib\\.rs:(137|179|188|192|196):9: ",
+  # DR-118 (harden): CURRENT and FUTURE are distinct bits, so `|` -> `^` gives the same flags.
+  "harden/src/lib\\.rs:.*replace \\| with \\^ in os::lock_flags",
 ]
 
 # Tests that seal 16 MiB chunks are slow in debug builds.
