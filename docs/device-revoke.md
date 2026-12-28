@@ -137,8 +137,24 @@ revokes itself (it may still hold a session for a moment): fetch the wipe, verif
   set. The app sets it by default for "lost or stolen", and offers "remove from account, keep
   files" for a retired computer (revoke only, no wipe).
 
-Implemented in core as `Engine::apply_wipe` behind a `Wiper` trait (keystore, index, cache,
-folders), so the daemon, the mobile bridge and the tests share one decision path.
+Implemented in core as `apply_wipe` behind a `Wiper` trait (keystore, index, cache,
+folders), so the daemon, the mobile bridge and the tests share one decision path
+(`crates/core/src/wipe.rs`):
+
+- `apply_wipe(answer, me, account, pinned account key, wiper)` verifies a `WipeAnswer::Wipe`
+  with `DeviceWipe::verify` and checks `target == me`; a `WipeAnswer::Revoked` list must verify
+  under the account key, have a known format, be for this account and revoke `me`, and returns
+  `WipeOutcome::Removed` (stop syncing, nothing erased). Anything else erases nothing.
+- Erase order: `Wiper::begin(scope)` records the decision durably (it needs no key), then keys,
+  index, cache, files (only with `erase_files`, or always when `Wiper::files_in_sandbox`), then
+  `finish` clears the record.
+- After a crash or failed step the device has no identity key left to ask again, so
+  `resume_wipe(wiper)` finishes the recorded wipe on the next start. Every step is idempotent.
+- Tests (`crates/core/src/wipe/tests.rs`): keys-first order, desktop vs sandbox files, wipe for
+  another device, forged wipes (server key, target's own key, unsigned list, wrong issuer
+  certificate, wrong pinned key, wrong account), revoked-only lists (unsigned, not revoking,
+  foreign account, unknown format), resume after a failure at every step. cargo-mutants on
+  `wipe.rs`: 9 caught, 2 unviable, 0 missed.
 
 ## 4. Rotation: the revoked device learns nothing new
 

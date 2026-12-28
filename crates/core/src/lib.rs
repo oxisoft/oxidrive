@@ -17,6 +17,7 @@ mod reconcile;
 mod remote;
 mod scan;
 mod traits;
+mod wipe;
 
 pub use engine::{
     ClaimReport, ConflictTag, Engine, EngineConfig, IgnoreRule, InboxAuthority, SyncReport,
@@ -38,3 +39,4 @@ pub use traits::{
     Clock, DirEntry, DirList, FileSystem, FsEntry, FsError, InboxClaimApi, InboxUploadApi,
     IndexError, IndexState, IndexStore, IndexTxn, ServerApi, ServerError, TempId,
 };
+pub use wipe::{WipeError, WipeOutcome, WipeScope, Wiper, apply_wipe, resume_wipe};
