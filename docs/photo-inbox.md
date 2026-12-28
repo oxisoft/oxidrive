@@ -176,6 +176,11 @@ break).
 
 1. This note.
 2. crypto + proto: contexts, `InboxGrant`, `InboxItem`, `InboxPayload`, seal/open, vectors.
+   Done in sessions 2 (crypto) and 3 (proto, `crates/proto/src/inbox.rs`, frozen vectors in
+   `crates/proto/tests/inbox_vectors.rs`). As built: the payload carries the file key, name, kind,
+   size, mtime, optional taken time, content chunks and thumbnail chunks (header `chunks` =
+   content then thumbnails, checked on open); no content hash; `InboxGrant::verify` takes the
+   device's certificate and the current device list, so a revoked device's grant fails there.
 3. server-store: tables, traits, SQLite + PostgreSQL, conformance.
 4. server: scoped sessions, inbox routes, quota, lease, events.
 5. client + core: uploader (locked side) and claimer, deterministic node IDs.

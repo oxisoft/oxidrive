@@ -16,6 +16,7 @@ mod device;
 mod envelope;
 mod error;
 mod ids;
+mod inbox;
 mod name;
 mod node;
 mod pairing;
@@ -29,7 +30,10 @@ pub use envelope::{Envelope, EnvelopeKind};
 pub use error::{ChainError, NameError, ProtoError};
 pub use ids::{
     AccountId, CertificateHash, ChunkId, CollectionId, CommitHash, ContentHash, DeviceId, ID_LEN,
-    KeysHash, LeaseId, NodeId, PairingId, RecordHash, Seq, Version,
+    InboxItemId, KeysHash, LeaseId, NodeId, PairingId, RecordHash, Seq, Version,
+};
+pub use inbox::{
+    INBOX_FORMAT, InboxGrant, InboxItem, InboxKind, InboxPayload, InboxTarget, inbox_node_id,
 };
 pub use name::{MAX_NAME_LEN, Name};
 pub use node::{
