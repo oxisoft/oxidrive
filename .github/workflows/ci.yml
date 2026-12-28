@@ -48,7 +48,7 @@ jobs:
         with:
           tool: >-
             cargo-nextest@0.9.154,cargo-llvm-cov@0.9.4,cargo-deny@0.22.3,
-            cargo-machete@0.10.1,taplo@0.10.0,zizmor@1.33.1
+            cargo-machete@0.10.1,taplo@0.10.0,zizmor@1.33.1,cargo-vet@0.10.5
       # install-action has no actionlint; Go's checksum database verifies the module.
       - run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       # install-action has no sqlx-cli; checks the committed query data. The rust cache

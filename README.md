@@ -34,12 +34,13 @@ restore.
 
 Requires the Rust toolchain pinned in `rust-toolchain.toml` (installed automatically by
 rustup) and these tools: `cargo-nextest`, `cargo-llvm-cov`, `cargo-deny`, `cargo-machete`,
-`taplo`, `actionlint`, `zizmor`.
+`cargo-vet`, `taplo`, `actionlint`, `zizmor`.
 
 ```sh
 cargo xtask ci     # exactly what CI runs; must pass with zero warnings
 cargo xtask test   # lints and tests only
 cargo xtask deny   # vulnerability, licence and source check
+cargo xtask vet    # every dependency version audited (supply-chain/)
 cargo xtask stress # long-running stress tests (#[ignore]), run nightly by CI
 ```
 

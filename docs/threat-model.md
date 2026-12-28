@@ -276,8 +276,14 @@ private-information-retrieval or client-driven garbage collection design becomes
   any of them could steal CI secrets or alter the binary. Mitigations: the lockfile, `cargo deny`
   advisories, CI jobs with `permissions: {}` by default and `contents: read` where needed
   (`.github/workflows/ci.yml:8`), third-party actions pinned by commit hash
-  (`.github/workflows/ci.yml:43`). Missing: reviewing new dependency versions (cargo-vet) and
-  signed, reproducible releases with an SBOM. Ticket DR-119.
+  (`.github/workflows/ci.yml:43`), and cargo-vet (`cargo xtask vet`, part of `cargo xtask ci`):
+  every dependency version needs an audit for `safe-to-deploy` (`safe-to-run` if dev-only),
+  ours in `supply-chain/audits.toml` or one imported from Mozilla, Google, Bytecode Alliance,
+  ISRG, Zcash or Embark (pinned in `supply-chain/imports.lock`). The versions locked when
+  cargo-vet was adopted are exempted in `supply-chain/config.toml`; a new crate or a bumped
+  version fails CI until it is reviewed. The exemptions are the remaining debt: shrink them,
+  never grow them without a review. Missing: signed, reproducible releases with an SBOM
+  (DR-119).
 - There is no release workflow yet; release signing is part of DR-119 and must land before the
   first public build.
 
