@@ -30,16 +30,52 @@ formats, the sync engine, the server and a headless daemon with a CLI. Nothing i
 See [docs/server.md](docs/server.md): configuration, TLS, PostgreSQL, accounts, backup and
 restore.
 
+## Verifying a release
+
+Every tag `vX.Y.Z` is built by GitHub Actions ([release.yml](.github/workflows/release.yml))
+from that tag alone, with no build cache. Each release carries, per platform, an archive, its
+CycloneDX SBOM (`.cdx.json`, every crate compiled into the binaries) and a `SHA256SUMS` file.
+Every file has a GitHub build provenance attestation and every archive an SBOM attestation,
+both signed with Sigstore and logged in its public transparency log. Before you run a
+download, check that it was built by this repository's release workflow from the tag:
+
+```sh
+gh attestation verify oxidrive-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
+  --repo oxisoft/oxidrive \
+  --signer-workflow oxisoft/oxidrive/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z
+gh attestation verify oxidrive-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz \
+  --repo oxisoft/oxidrive --predicate-type https://cyclonedx.org/bom
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+A file that fails either check did not come from this repository: do not run it.
+
+The Linux `oxidrive-server` build is reproducible: CI builds it twice, from two different
+directories with separate target dirs, and fails unless both binaries are byte-identical (every
+pull request that touches the release workflow). To rebuild it yourself, check out the tag and
+run, with the toolchain from `rust-toolchain.toml`, the release's own command (same package set,
+so features unify the same way):
+
+```sh
+cargo build --release --locked --target x86_64-unknown-linux-gnu \
+  --bins -p oxisoft-drive-daemon -p oxisoft-drive-server
+```
+
+On the runner's Ubuntu image the `oxidrive-server` inside the archive should match byte for
+byte; a different system linker or libc can change the bytes.
+
 ## Development
 
 Requires the Rust toolchain pinned in `rust-toolchain.toml` (installed automatically by
 rustup) and these tools: `cargo-nextest`, `cargo-llvm-cov`, `cargo-deny`, `cargo-machete`,
-`taplo`, `actionlint`, `zizmor`.
+`cargo-vet`, `taplo`, `actionlint`, `zizmor`.
 
 ```sh
 cargo xtask ci     # exactly what CI runs; must pass with zero warnings
 cargo xtask test   # lints and tests only
 cargo xtask deny   # vulnerability, licence and source check
+cargo xtask vet    # every dependency version audited (supply-chain/)
 cargo xtask stress # long-running stress tests (#[ignore]), run nightly by CI
 ```
 

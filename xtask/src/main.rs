@@ -7,6 +7,7 @@
 //! | `ci`   | every check, including the coverage gate (Linux CI job) |
 //! | `test` | lints and tests only (macOS and Windows CI jobs) |
 //! | `deny` | the dependency advisory, licence and source check (daily CI job) |
+//! | `vet`  | every dependency audited (cargo-vet, imported audits pinned in `supply-chain/`) |
 //! | `stress` | the long-running stress tests marked `#[ignore]` (daily CI job) |
 //! | `sim`  | the deterministic simulator, optimised: `--seed N` replays a run, `--runs K [--from S]` searches (options as `oxidrive-sim`) |
 //! | `sqlx-prepare` | rewrites the store crates' compile-time query data (`.sqlx/`) |
@@ -30,7 +31,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <ci | test | deny | stress | sim [options] | sqlx-prepare | rerun-capacity <run-id> [--dry-run]>";
+const USAGE: &str = "usage: cargo xtask <ci | test | deny | vet | stress | sim [options] | sqlx-prepare | rerun-capacity <run-id> [--dry-run]>";
 const COVERAGE_JSON: &str = "target/llvm-cov/summary.json";
 
 fn main() -> ExitCode {
@@ -40,6 +41,7 @@ fn main() -> ExitCode {
         Some("ci") => ci(&root),
         Some("test") => test(&root),
         Some("deny") => deny(&root),
+        Some("vet") => vet(&root),
         Some("stress") => stress(&root),
         Some("sim") => sim(&root, &env::args().skip(2).collect::<Vec<_>>()),
         Some("rerun-capacity") => {
@@ -90,6 +92,7 @@ fn ci(root: &Path) -> Result<(), Error> {
     drop(postgres);
     doctests(root)?;
     deny(root)?;
+    vet(root)?;
     run(root, "machete", "cargo-machete", &[], &[])?;
     let actionlint = find_tool("actionlint").ok_or(Error::ToolMissing("actionlint"))?;
     run(root, "actionlint", actionlint, &[], &[])?;
@@ -120,6 +123,17 @@ fn test(root: &Path) -> Result<(), Error> {
 
 fn deny(root: &Path) -> Result<(), Error> {
     cargo(root, "deny", &["deny", "--all-features", "check"], &[])
+}
+
+/// Every dependency version must be audited for `safe-to-deploy` (dev-only ones for
+/// `safe-to-run`), by us in `supply-chain/audits.toml`, by an organisation imported in
+/// `supply-chain/config.toml`, or exempted there. `--locked` uses the pinned
+/// `imports.lock`, so the check needs no network and an upstream change to an imported
+/// audit file cannot change the verdict until someone runs `cargo vet` and commits it.
+/// A new or bumped dependency fails here until it is audited (`cargo vet certify`) or,
+/// after review, exempted.
+fn vet(root: &Path) -> Result<(), Error> {
+    cargo(root, "vet", &["vet", "--locked"], &[])
 }
 
 /// Runs only the tests marked `#[ignore]` (long-running stress, e.g. the sync-engine model's
