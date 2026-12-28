@@ -51,7 +51,7 @@ jobs:
   # loops forever is detected too). ulimit keeps a mutant that allocates without end (an
   # endless chunk iterator) from taking the runner down: the test aborts instead.
   mutants:
-    name: cargo mutants (crypto, chunking)
+    name: cargo mutants (crypto, chunking, harden)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -67,7 +67,7 @@ jobs:
         run: |
           ulimit -v 6291456
           status=0
-          cargo mutants -p oxisoft-drive-crypto -p oxisoft-drive-chunking || status=$?
+          cargo mutants -p oxisoft-drive-crypto -p oxisoft-drive-chunking -p oxisoft-drive-harden || status=$?
           # Exit 3 also covers a run with timeouts AND missed mutants (DR-82): judge misses by
           # missed.txt, never by the exit code alone.
           if [ -s mutants.out/missed.txt ]; then

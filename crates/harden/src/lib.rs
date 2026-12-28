@@ -144,17 +144,29 @@ mod os {
         target_os = "openbsd"
     ))]
     pub(super) fn lock_memory() -> Step {
-        use rustix::mm::{MlockAllFlags, mlockall};
+        use rustix::mm::mlockall;
         use rustix::process::getrlimit;
         // `None` is RLIM_INFINITY. A finite limit plus MCL_FUTURE turns the first allocation
         // past it into an abort, so lock only when nothing can run out.
         if getrlimit(Resource::Memlock).current.is_some() {
             return Step::Skipped("memory-lock limit is finite; set LimitMEMLOCK=infinity");
         }
-        match mlockall(MlockAllFlags::CURRENT | MlockAllFlags::FUTURE) {
+        match mlockall(lock_flags()) {
             Ok(()) => Step::Done,
             Err(error) => Step::Failed(error.to_string()),
         }
+    }
+
+    /// The pages to lock: those mapped now and every page mapped later.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    pub(super) fn lock_flags() -> rustix::mm::MlockAllFlags {
+        use rustix::mm::MlockAllFlags;
+        MlockAllFlags::CURRENT | MlockAllFlags::FUTURE
     }
 
     #[cfg(not(any(
@@ -203,5 +215,19 @@ mod tests {
         assert!(report.core_limit_zero.is_done());
         assert!(!report.not_dumpable.is_done());
         assert!(!report.memory_locked.is_done());
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    #[test]
+    fn current_and_future_pages_are_locked() {
+        use rustix::mm::MlockAllFlags;
+        let flags = os::lock_flags();
+        assert!(flags.contains(MlockAllFlags::CURRENT), "{flags:?}");
+        assert!(flags.contains(MlockAllFlags::FUTURE), "{flags:?}");
     }
 }
