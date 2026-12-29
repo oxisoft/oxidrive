@@ -89,3 +89,18 @@ pub(crate) async fn forward(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accounts_lists_only_open_listeners() {
+        let events = Events::default();
+        let open = AccountId::from_bytes([1; 16]);
+        let closed = AccountId::from_bytes([2; 16]);
+        let _listener = events.subscribe(open);
+        drop(events.subscribe(closed));
+        assert_eq!(events.accounts(), vec![open]);
+    }
+}

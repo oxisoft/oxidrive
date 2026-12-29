@@ -2224,6 +2224,94 @@ async fn storage_events_over_a_real_socket() {
     );
 }
 
+/// DR-134: a server crossing found by one account's request reaches every open socket, and
+/// the caller's own socket gets it once (not once as the caller and again as a listener).
+#[tokio::test]
+async fn a_crossing_found_by_a_request_reaches_every_socket_once() {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = oxisoft_drive_server_sqlite::SqliteStore::open(&dir.path().join("meta.db"))
+        .await
+        .unwrap();
+    let mut f = Fixture::new(
+        store,
+        Box::new(()),
+        RateLimits::default(),
+        Settings::default(),
+    );
+    let mut listening = f.new_device();
+    let listener_account = f.create_account(&listening).await;
+    f.sign_in(&mut listening).await;
+    let other = f.new_device();
+    let other_account = f.create_account(&other).await;
+    let token = listening.token.clone().unwrap();
+    // 100 GiB volume, 2 GiB reserve: 98 GiB usable.
+    let gib = 1_u64 << 30;
+    let used = |used: u64| Space {
+        total: 100 * gib,
+        available: 100 * gib - used,
+    };
+    f.blobs.set_space(Some(used(10 * gib)));
+
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let router = f.api.router();
+    tokio::spawn(async move {
+        axum::serve(
+            tcp,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let mut request = format!("ws://{address}/v1/events")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let storage = |server: u8| Event::Storage {
+        account_percent: None,
+        server_percent: Some(server),
+    };
+    let quiet = std::time::Duration::from_millis(300);
+    // Under 80%: no greeting, and a check finds no crossing.
+    f.api.check_storage(Some(listener_account.id)).await;
+    assert!(
+        tokio::time::timeout(quiet, socket.next()).await.is_err(),
+        "no event under 80%"
+    );
+    let mut next = async || {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Binary(bytes) = frame else {
+            panic!("not a binary frame: {frame:?}");
+        };
+        uncbor::<Event>(&bytes)
+    };
+    // The other account's upload finds 85%: the listening socket hears it too.
+    f.blobs.set_space(Some(used(84 * gib)));
+    f.advance(10_000);
+    f.api.check_storage(Some(other_account.id)).await;
+    assert_eq!(next().await, storage(85));
+    // The listener's own upload finds 96%: one event, not two.
+    f.blobs.set_space(Some(used(95 * gib)));
+    f.advance(10_000);
+    f.api.check_storage(Some(listener_account.id)).await;
+    assert_eq!(next().await, storage(96));
+    assert!(
+        tokio::time::timeout(quiet, socket.next()).await.is_err(),
+        "the caller's socket got the crossing twice"
+    );
+}
+
 /// Sign-in, an append, its event over the WebSocket, and a long poll answered by an
 /// approval, through `reqwest` and `tokio-tungstenite` against a listening server.
 #[tokio::test]

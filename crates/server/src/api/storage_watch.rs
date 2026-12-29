@@ -70,28 +70,48 @@ impl StorageWatch {
     }
 }
 
-/// Logs a server crossing once: `warn` up to 80 and 90, `error` up to 95 and 100, `info` on
-/// the way down.
+/// How a server crossing is logged (DR-134, `docs/storage-usage.md` §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CrossingLog {
+    /// On the way down.
+    Info,
+    /// Up to 80 or 90.
+    Warn,
+    /// Up to 95 or 100.
+    Error,
+}
+
+/// The log level of a crossing: `warn` up to 80 and 90, `error` up to 95 and 100, `info`
+/// on the way down.
+pub(crate) fn crossing_log(crossing: Crossing) -> CrossingLog {
+    if crossing.to < crossing.from {
+        CrossingLog::Info
+    } else if crossing.to >= 95 {
+        CrossingLog::Error
+    } else {
+        CrossingLog::Warn
+    }
+}
+
+/// Logs a server crossing once, at the level [`crossing_log`] picks.
 pub(crate) fn log_server_crossing(crossing: Crossing, percent: Option<u8>) {
     let percent = percent.unwrap_or(0);
-    if crossing.to < crossing.from {
-        tracing::info!(
+    match crossing_log(crossing) {
+        CrossingLog::Info => tracing::info!(
             percent,
             below = crossing.from,
             "server storage use went down"
-        );
-    } else if crossing.to >= 95 {
-        tracing::error!(
+        ),
+        CrossingLog::Error => tracing::error!(
             percent,
             threshold = crossing.to,
             "server storage almost full: uploads are refused at 100%"
-        );
-    } else {
-        tracing::warn!(
+        ),
+        CrossingLog::Warn => tracing::warn!(
             percent,
             threshold = crossing.to,
             "server storage filling up"
-        );
+        ),
     }
 }
 
@@ -119,6 +139,28 @@ mod tests {
             (Some(255), 100),
         ] {
             assert_eq!(band(percent), expected, "{percent:?}");
+        }
+    }
+
+    #[test]
+    fn crossings_log_warn_then_error_going_up_and_info_going_down() {
+        for (from, to, expected) in [
+            (0, 80, CrossingLog::Warn),
+            (80, 90, CrossingLog::Warn),
+            (0, 90, CrossingLog::Warn),
+            (90, 95, CrossingLog::Error),
+            (0, 95, CrossingLog::Error),
+            (95, 100, CrossingLog::Error),
+            (0, 100, CrossingLog::Error),
+            (100, 95, CrossingLog::Info),
+            (95, 90, CrossingLog::Info),
+            (80, 0, CrossingLog::Info),
+        ] {
+            assert_eq!(
+                crossing_log(Crossing { from, to }),
+                expected,
+                "{from} -> {to}"
+            );
         }
     }
 

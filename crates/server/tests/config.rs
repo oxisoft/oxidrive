@@ -261,6 +261,14 @@ fn mistakes_are_refused_at_their_line() {
             "1 GiB",
         ),
     ];
+    // The bound itself is allowed.
+    let settings = parse(&MINIMAL.replace(
+        "database = \"sqlite\"",
+        "database = \"sqlite\"\nreserve_percent = 50",
+    ))
+    .unwrap()
+    .settings;
+    assert_eq!(settings.reserve_percent, 50);
     for (from, to, line, needle) in cases {
         let (found, message) = refusal(&MINIMAL.replace(from, to));
         assert_eq!(found, *line, "{to}: {message}");
