@@ -57,6 +57,16 @@ hyper-util = { version = "0.1.21", default-features = false, features = [
   "service",
   "tokio",
 ] }
+# The OS keyring for desktop device secrets (DR-116, Alex 2026-12-27): keyring-core's API with
+# one native store per platform (the stores `keyring` 4 bundles), picked by target in the daemon.
+keyring-core = "1.1.1"
+apple-native-keyring-store = { version = "1.0.3", default-features = false, features = ["keychain"] }
+windows-native-keyring-store = "1.1.0"
+# Secret Service over zbus (pure Rust, no libdbus); its session transport crypto in Rust.
+zbus-secret-service-keyring-store = { version = "2.1.0", default-features = false, features = [
+  "crypto-rust",
+  "rt-default",
+] }
 # Folder watching: inotify (Linux), FSEvents (macOS), ReadDirectoryChangesW (Windows) (DR-112).
 # 8.x: 9.x adds xxhash-rust (BSL-1.0), not on the license allow list.
 notify = "8.2.0"

@@ -349,6 +349,106 @@ impl SecretStore for FileStore {
     }
 }
 
+/// Secrets in an OS keyring entry (desktops): Secret Service on Linux and FreeBSD, the
+/// Keychain on macOS, the Credential Manager on Windows. One entry per server, service
+/// [`KEYRING_SERVICE`], user = the server's origin; the value is the same 80-byte record
+/// the keystore file holds (account id, then device identity). Nothing on disk.
+///
+/// The calls block (a D-Bus round trip on Linux): async callers run them on a blocking
+/// thread.
+pub struct KeyringStore {
+    entry: keyring_core::Entry,
+}
+
+/// The keyring service name of every oxidrive entry.
+pub const KEYRING_SERVICE: &str = "io.oxisoft.oxidrive";
+
+impl std::fmt::Debug for KeyringStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyringStore").finish_non_exhaustive()
+    }
+}
+
+fn keyring_error(error: keyring_core::Error) -> SecretError {
+    match error {
+        keyring_core::Error::BadEncoding(_) | keyring_core::Error::BadDataFormat(..) => {
+            SecretError::Invalid
+        }
+        // Display of these variants names the store and the reason, never the secret.
+        other => SecretError::Store(format!("OS keyring: {other}")),
+    }
+}
+
+impl KeyringStore {
+    /// The entry for `origin` in `store` (from [`os_keyring`], or a mock in tests).
+    ///
+    /// # Errors
+    ///
+    /// [`SecretError::Store`] if the keyring refuses the entry's name.
+    pub fn new(
+        store: &std::sync::Arc<keyring_core::CredentialStore>,
+        origin: &str,
+    ) -> Result<Self, SecretError> {
+        let entry = keyring_core::Entry::new_in_store(store, KEYRING_SERVICE, origin)
+            .map_err(keyring_error)?;
+        Ok(Self { entry })
+    }
+}
+
+impl SecretStore for KeyringStore {
+    fn load(&self) -> Result<Option<DeviceSecrets>, SecretError> {
+        match self.entry.get_secret() {
+            Ok(secret) => {
+                let secret = Zeroizing::new(secret);
+                decode_payload(&secret).map(Some)
+            }
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(error) => Err(keyring_error(error)),
+        }
+    }
+
+    fn save(&self, secrets: &DeviceSecrets) -> Result<(), SecretError> {
+        self.entry
+            .set_secret(&encode_payload(secrets))
+            .map_err(keyring_error)
+    }
+
+    fn clear(&self) -> Result<(), SecretError> {
+        match self.entry.delete_credential() {
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+            Err(error) => Err(keyring_error(error)),
+        }
+    }
+}
+
+/// This platform's OS keyring.
+///
+/// # Errors
+///
+/// [`SecretError::Store`] if there is none or it can't be reached (no Secret Service on a
+/// headless Linux box: use [`FileStore`] there).
+pub fn os_keyring() -> Result<std::sync::Arc<keyring_core::CredentialStore>, SecretError> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let store = zbus_secret_service_keyring_store::Store::new()
+        .map(|store| store as std::sync::Arc<keyring_core::CredentialStore>);
+    #[cfg(target_os = "macos")]
+    let store = apple_native_keyring_store::keychain::Store::new()
+        .map(|store| store as std::sync::Arc<keyring_core::CredentialStore>);
+    #[cfg(windows)]
+    let store = windows_native_keyring_store::Store::new()
+        .map(|store| store as std::sync::Arc<keyring_core::CredentialStore>);
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "macos",
+        windows
+    )))]
+    let store: keyring_core::Result<std::sync::Arc<keyring_core::CredentialStore>> = Err(
+        keyring_core::Error::NotSupportedByStore("no OS keyring on this platform".to_owned()),
+    );
+    store.map_err(keyring_error)
+}
+
 #[cfg(test)]
 mod tests {
     use rand_chacha::ChaCha20Rng;
@@ -581,6 +681,59 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, [std::ffi::OsString::from("key")]);
+    }
+
+    #[test]
+    fn keyring_store_round_trips_per_server_and_clears() {
+        let store: std::sync::Arc<keyring_core::CredentialStore> =
+            keyring_core::mock::Store::new().unwrap();
+        let one = KeyringStore::new(&store, "https://one.example").unwrap();
+        let two = KeyringStore::new(&store, "https://two.example").unwrap();
+        assert!(one.load().unwrap().is_none());
+        one.clear().unwrap();
+        one.save(&secrets(1)).unwrap();
+        two.save(&secrets(2)).unwrap();
+        assert_same(&one.load().unwrap().unwrap(), &secrets(1));
+        assert_same(&two.load().unwrap().unwrap(), &secrets(2));
+        // A new handle on the same entry (a daemon restart) finds the device.
+        let again = KeyringStore::new(&store, "https://one.example").unwrap();
+        assert_same(&again.load().unwrap().unwrap(), &secrets(1));
+        let raw = keyring_core::Entry::new_in_store(&store, KEYRING_SERVICE, "https://one.example")
+            .unwrap()
+            .get_secret()
+            .unwrap();
+        assert_eq!(raw.len(), PAYLOAD_LEN);
+        one.save(&secrets(3)).unwrap();
+        assert_same(&again.load().unwrap().unwrap(), &secrets(3));
+        one.clear().unwrap();
+        assert!(again.load().unwrap().is_none());
+        assert_same(&two.load().unwrap().unwrap(), &secrets(2));
+        assert_eq!(format!("{one:?}"), "KeyringStore { .. }");
+    }
+
+    #[test]
+    fn keyring_store_refuses_foreign_values_and_reports_failures() {
+        let store: std::sync::Arc<keyring_core::CredentialStore> =
+            keyring_core::mock::Store::new().unwrap();
+        let origin = "https://d.example";
+        let entry = keyring_core::Entry::new_in_store(&store, KEYRING_SERVICE, origin).unwrap();
+        let keyring = KeyringStore::new(&store, origin).unwrap();
+        for len in [0, 16, PAYLOAD_LEN - 1, PAYLOAD_LEN + 1] {
+            entry.set_secret(&vec![0; len]).unwrap();
+            assert!(
+                matches!(keyring.load(), Err(SecretError::Invalid)),
+                "len {len}"
+            );
+        }
+        let mock: &keyring_core::mock::Cred = entry.as_any().downcast_ref().unwrap();
+        mock.set_error(keyring_core::Error::NoStorageAccess(
+            "locked".to_owned().into(),
+        ));
+        let err = keyring.load().unwrap_err();
+        assert!(matches!(err, SecretError::Store(_)));
+        assert!(err.to_string().contains("OS keyring"), "{err}");
+        mock.set_error(keyring_core::Error::BadEncoding(vec![1, 2, 3]));
+        assert!(matches!(keyring.load(), Err(SecretError::Invalid)));
     }
 
     #[test]

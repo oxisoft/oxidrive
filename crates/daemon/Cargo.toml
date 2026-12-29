@@ -36,6 +36,18 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true
 
+# The OS keyring store per platform (DR-116).
+keyring-core.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+zbus-secret-service-keyring-store.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store.workspace = true
+
 [dev-dependencies]
 # The in-memory world: EnginePass over a real engine (DR-134).
 oxisoft-drive-testkit = { path = "../testkit" }
