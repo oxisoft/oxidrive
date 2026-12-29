@@ -70,9 +70,11 @@
 
 mod http;
 mod inbox;
+mod malicious;
 
 pub use http::HttpBackend;
 pub use inbox::{InboxSummary, run_inbox};
+pub use malicious::{Episode, MaliciousSummary, run_malicious};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
