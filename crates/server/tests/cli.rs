@@ -373,7 +373,10 @@ async fn maintenance<S: MetaStore>(server: &Server, store: &S) {
         serde_json::from_str(&server.run(&["fsck", "--json"]).out).unwrap();
     assert_eq!(json["clean"], false);
     assert_eq!(json["orphan_objects"].as_array().unwrap().len(), 1);
-    assert!(json["storage"]["percent"].as_u64().unwrap() <= 100, "{json}");
+    assert!(
+        json["storage"]["percent"].as_u64().unwrap() <= 100,
+        "{json}"
+    );
     assert!(json["storage"]["usable"].as_u64().unwrap() > 0, "{json}");
 
     // Not while a server runs.
