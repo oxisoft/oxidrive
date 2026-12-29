@@ -1898,6 +1898,7 @@ name = "oxisoft-drive-daemon"
 version = "0.2.3"
 dependencies = [
  "clap",
+ "getrandom 0.4.4",
  "oxisoft-drive-core",
  "oxisoft-drive-crypto",
  "oxisoft-drive-harden",
