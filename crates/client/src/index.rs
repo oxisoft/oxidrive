@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use minicbor::{Decode, Encode};
 use oxisoft_drive_core::{
-    Attested, BaseEntry, BaseKind, FileMeta, IndexError, IndexState, IndexStore, IndexTxn, RelPath,
-    RemoteEntry, RemoteKind, RemoteNode, Stat,
+    Alarm, Attested, BaseEntry, BaseKind, FileMeta, IndexError, IndexState, IndexStore, IndexTxn,
+    RelPath, RemoteEntry, RemoteKind, RemoteNode, Stat,
 };
 use oxisoft_drive_crypto::hash::Digest;
 use oxisoft_drive_proto::api::Head;
@@ -129,6 +129,7 @@ impl SqliteIndex {
                 },
             );
         }
+        loaded.halted = load_alarm(&mut connection).await?;
         Ok(loaded)
     }
 
@@ -254,6 +255,89 @@ async fn put_chain_and_attestations(
         .await
         .map_err(index_error)?;
     }
+    if let Some(alarm) = &txn.halt {
+        put_alarm(connection, alarm).await?;
+    }
+    Ok(())
+}
+
+/// Reads the stored alarm that halted the collection (DR-136), if any.
+async fn load_alarm(connection: &mut sqlx::SqliteConnection) -> Result<Option<Alarm>, IndexError> {
+    let Some(row) = sqlx::query!(
+        "SELECT kind, device, seq, attested, ours_hash, ours_seq FROM alarm WHERE one = 1"
+    )
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(index_error)?
+    else {
+        return Ok(None);
+    };
+    let device = device_id(&row.device)?;
+    let seq = u64::try_from(row.seq).map_err(index_error)?;
+    let alarm = match (row.kind.as_str(), row.attested, row.ours_hash) {
+        ("fork", Some(attested), Some(ours)) => Alarm::Fork {
+            device,
+            seq,
+            attested: CommitHash(digest(&attested)?),
+            ours: CommitHash(digest(&ours)?),
+        },
+        ("withheld", None, None) => Alarm::Withheld {
+            device,
+            seq,
+            ours: row
+                .ours_seq
+                .map(u64::try_from)
+                .transpose()
+                .map_err(index_error)?,
+        },
+        (kind, _, _) => return Err(IndexError(format!("stored alarm of kind {kind} is broken"))),
+    };
+    Ok(Some(alarm))
+}
+
+/// Stores `alarm` as the one that halted the collection, replacing an earlier one (DR-136).
+async fn put_alarm(
+    connection: &mut sqlx::SqliteConnection,
+    alarm: &Alarm,
+) -> Result<(), IndexError> {
+    let (kind, device, seq, attested, ours_hash, ours_seq) = match alarm {
+        Alarm::Fork {
+            device,
+            seq,
+            attested,
+            ours,
+        } => (
+            "fork",
+            device,
+            *seq,
+            Some(attested.0.as_bytes().to_vec()),
+            Some(ours.0.as_bytes().to_vec()),
+            None,
+        ),
+        Alarm::Withheld { device, seq, ours } => ("withheld", device, *seq, None, None, *ours),
+    };
+    let device = device.as_bytes().as_slice();
+    let seq = i64::try_from(seq).map_err(index_error)?;
+    let ours_seq = ours_seq
+        .map(i64::try_from)
+        .transpose()
+        .map_err(index_error)?;
+    sqlx::query!(
+        "INSERT INTO alarm (one, kind, device, seq, attested, ours_hash, ours_seq)
+         VALUES (1, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (one) DO UPDATE SET kind = excluded.kind, device = excluded.device,
+         seq = excluded.seq, attested = excluded.attested, ours_hash = excluded.ours_hash,
+         ours_seq = excluded.ours_seq",
+        kind,
+        device,
+        seq,
+        attested,
+        ours_hash,
+        ours_seq
+    )
+    .execute(&mut *connection)
+    .await
+    .map_err(index_error)?;
     Ok(())
 }
 

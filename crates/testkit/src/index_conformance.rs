@@ -9,7 +9,7 @@
 )]
 
 use oxisoft_drive_core::{
-    Attested, BaseEntry, BaseKind, FileMeta, IndexState, IndexStore, IndexTxn, RelPath,
+    Alarm, Attested, BaseEntry, BaseKind, FileMeta, IndexState, IndexStore, IndexTxn, RelPath,
     RemoteEntry, RemoteKind, RemoteNode, Stat,
 };
 use oxisoft_drive_crypto::hash::Digest;
@@ -26,7 +26,7 @@ macro_rules! index_conformance_tests {
     ($fresh:expr) => {
         $crate::index_conformance_tests!(@cases $fresh;
             starts_empty, round_trips_every_kind, replaces_and_removes, empty_changes_nothing,
-            remembers_chain_and_attestations);
+            remembers_chain_and_attestations, remembers_the_alarm);
     };
     (@cases $fresh:expr; $($case:ident),*) => {
         $(
@@ -174,6 +174,12 @@ pub async fn round_trips_every_kind<I: IndexStore>(index: &I) {
         counter: Some(41),
         chain: vec![head(299), head(300)],
         attested: vec![(device(7), attested(298, 1_790_000_000_123))],
+        halt: Some(Box::new(Alarm::Fork {
+            device: device(7),
+            seq: 299,
+            attested: head(1299).hash,
+            ours: head(299).hash,
+        })),
     };
     index.apply(txn.clone()).await.unwrap();
     assert_eq!(index.load().await.unwrap(), expected(&[&txn]));
@@ -245,4 +251,50 @@ pub async fn remembers_chain_and_attestations<I: IndexStore>(index: &I) {
         attested(3, u64::from(u32::MAX) * 1_000)
     );
     assert_eq!(loaded.attested[&device(8)], attested(2, 20));
+}
+
+/// A stored alarm round trips in both kinds, a later one replaces it, and transactions
+/// without one leave it (DR-136).
+pub async fn remembers_the_alarm<I: IndexStore>(index: &I) {
+    let fork = Alarm::Fork {
+        device: device(7),
+        seq: 4,
+        attested: head(40).hash,
+        ours: head(4).hash,
+    };
+    let first = IndexTxn {
+        halt: Some(Box::new(fork)),
+        ..IndexTxn::default()
+    };
+    index.apply(first.clone()).await.unwrap();
+    assert_eq!(index.load().await.unwrap().halted, Some(fork));
+    let unrelated = IndexTxn {
+        counter: Some(3),
+        ..IndexTxn::default()
+    };
+    index.apply(unrelated).await.unwrap();
+    assert_eq!(index.load().await.unwrap().halted, Some(fork));
+    for withheld in [
+        Alarm::Withheld {
+            device: device(8),
+            seq: u64::from(u32::MAX) + 9,
+            ours: None,
+        },
+        Alarm::Withheld {
+            device: device(9),
+            seq: 12,
+            ours: Some(11),
+        },
+    ] {
+        index
+            .apply(IndexTxn {
+                halt: Some(Box::new(withheld)),
+                ..IndexTxn::default()
+            })
+            .await
+            .unwrap();
+        let loaded = index.load().await.unwrap();
+        assert_eq!(loaded.halted, Some(withheld));
+        assert_eq!(loaded.counter, 3);
+    }
 }

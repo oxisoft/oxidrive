@@ -307,6 +307,9 @@ pub struct IndexState {
     /// Per trusted device, the newest verified head attestation (DR-136). The server may
     /// serve an older one later or none at all; the remembered one stays the evidence.
     pub attested: std::collections::BTreeMap<DeviceId, Attested>,
+    /// The fork or withholding alarm that halted this collection (DR-136): stored so the halt
+    /// survives a restart; only the user lifts it.
+    pub halted: Option<crate::attest::Alarm>,
 }
 
 /// What another device signed about its view of a collection (a verified head attestation,
@@ -347,6 +350,9 @@ pub struct IndexTxn {
     pub chain: Vec<Head>,
     /// Attestations to remember, replacing the device's previous one.
     pub attested: Vec<(DeviceId, Attested)>,
+    /// Halts the collection with this alarm (DR-136). Boxed: rare, and it would double the
+    /// size of every transaction.
+    pub halt: Option<Box<crate::attest::Alarm>>,
 }
 
 impl IndexTxn {
@@ -360,6 +366,7 @@ impl IndexTxn {
             && self.counter.is_none()
             && self.chain.is_empty()
             && self.attested.is_empty()
+            && self.halt.is_none()
     }
 
     /// Applies it to an in-memory state (what an index store does on disk).
@@ -384,6 +391,9 @@ impl IndexTxn {
         }
         for (device, attested) in &self.attested {
             state.attested.insert(*device, *attested);
+        }
+        if let Some(alarm) = &self.halt {
+            state.halted = Some(**alarm);
         }
     }
 }
@@ -661,6 +671,24 @@ mod tests {
             ..IndexTxn::default()
         };
         assert!(!attested.is_empty());
+        let alarm = IndexTxn {
+            halt: Some(Box::new(crate::attest::Alarm::Withheld {
+                device: DeviceId::from_bytes([1; 16]),
+                seq: 4,
+                ours: None,
+            })),
+            ..IndexTxn::default()
+        };
+        assert!(!alarm.is_empty());
+        let mut state = IndexState::default();
+        alarm.apply_to(&mut state);
+        assert_eq!(state.halted, alarm.halt.as_deref().copied());
+        IndexTxn::default().apply_to(&mut state);
+        assert_eq!(
+            state.halted,
+            alarm.halt.as_deref().copied(),
+            "a later txn without one keeps it"
+        );
     }
 
     #[test]

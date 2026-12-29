@@ -60,7 +60,7 @@ where
     /// backfill the server serves broken ([`EngineError::Proto`],
     /// [`EngineError::BackfillAnchor`]).
     pub async fn attest_pass(&mut self) -> Result<HeadsReport, EngineError> {
-        if let Some(alarm) = self.halted {
+        if let Some(alarm) = self.state.halted {
             return Err(EngineError::Halted(alarm));
         }
         let mut report = HeadsReport::default();
@@ -88,23 +88,26 @@ where
         }
         report.dropped = verdict.dropped;
         report.confirmed_ms = verdict.confirmed_ms;
+        // The evidence and the halt land in one transaction: after a crash the collection is
+        // either halted with its evidence or not halted at all.
+        let halt = verdict.alarms.first().copied();
         self.commit_index(IndexTxn {
             attested: verdict.remember.clone(),
+            halt: halt.map(Box::new),
             ..IndexTxn::default()
         })
         .await?;
-        if let Some(alarm) = verdict.alarms.first() {
-            self.halted = Some(*alarm);
-            return Err(EngineError::Halted(*alarm));
+        if let Some(alarm) = halt {
+            return Err(EngineError::Halted(alarm));
         }
         self.publish(&mut report).await;
         Ok(report)
     }
 
-    /// The alarm that halted this collection, if any.
+    /// The alarm that halted this collection, if any (stored in the index, survives restarts).
     #[must_use]
     pub const fn halted(&self) -> Option<Alarm> {
-        self.halted
+        self.state.halted
     }
 
     fn check_heads(&self, fetched: &[Signed<HeadAttestation>], retried: bool) -> AttestReport {

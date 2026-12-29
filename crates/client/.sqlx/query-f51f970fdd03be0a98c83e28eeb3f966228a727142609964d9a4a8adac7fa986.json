@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT kind, device, seq, attested, ours_hash, ours_seq FROM alarm WHERE one = 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "kind",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alarm",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "device",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "alarm",
+            "name": "device"
+          }
+        }
+      },
+      {
+        "name": "seq",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "alarm",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "name": "attested",
+        "ordinal": 3,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "alarm",
+            "name": "attested"
+          }
+        }
+      },
+      {
+        "name": "ours_hash",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "alarm",
+            "name": "ours_hash"
+          }
+        }
+      },
+      {
+        "name": "ours_seq",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "alarm",
+            "name": "ours_seq"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "f51f970fdd03be0a98c83e28eeb3f966228a727142609964d9a4a8adac7fa986"
+}

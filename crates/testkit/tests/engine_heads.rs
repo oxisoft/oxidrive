@@ -154,6 +154,40 @@ fn a_different_signed_hash_at_a_known_seq_halts_the_collection() {
     assert_eq!(pass(&mut b).unwrap_err(), EngineError::Halted(alarm));
     assert!(b.fs.content(&path("after.txt")).is_none());
     assert_eq!(b.engine.state().head.map(|head| head.seq), Some(1));
+    // The halt is stored: a restart doesn't lift it.
+    world.reopen(&mut b).unwrap();
+    assert_eq!(b.engine.halted(), Some(alarm));
+    assert_eq!(b.sync(), Err(EngineError::Halted(alarm)));
+    assert_eq!(pass(&mut b).unwrap_err(), EngineError::Halted(alarm));
+    assert!(b.fs.content(&path("after.txt")).is_none());
+    assert_eq!(b.index.snapshot().halted, Some(alarm));
+}
+
+#[test]
+fn an_alarm_the_index_could_not_store_is_raised_again_after_a_restart() {
+    let (world, _a, mut b) = synced();
+    let ahead = CommitHash(Digest::from_bytes([8; 32]));
+    forge(
+        &world,
+        0,
+        5,
+        ahead,
+        oxisoft_drive_core::Clock::now_ms(&*world.clock),
+    );
+    let alarm = Alarm::Withheld {
+        device: id(0),
+        seq: 5,
+        ours: Some(1),
+    };
+    // The refresh of the extra pass stores nothing new; the evidence + halt transaction fails.
+    b.index.fail_next_applies(1);
+    assert!(matches!(pass(&mut b), Err(EngineError::Index(_))));
+    assert_eq!(b.index.snapshot().halted, None);
+    world.reopen(&mut b).unwrap();
+    assert_eq!(b.engine.halted(), None, "nothing stored, nothing halted");
+    assert_eq!(pass(&mut b).unwrap_err(), EngineError::Halted(alarm));
+    world.reopen(&mut b).unwrap();
+    assert_eq!(b.engine.halted(), Some(alarm));
 }
 
 #[test]
