@@ -14,8 +14,8 @@ use oxisoft_drive_proto::api::{
     AccountCreated, AppendCommit, AppendResult, Challenge, ChallengeRequest, CollectionInfo,
     Commits, CreateAccount, CreateCollection, Devices, ErrorBody, ErrorCode, Head,
     InboxChunkStored, InboxItems, InboxQuota, Keys, Missing, MissingRequest, PairingApproval,
-    PairingCreated, PairingRequest, PairingState, PatchCollection, PutDevices, PutKeys, Recovery,
-    ServerInfo, Session as Token, SessionRequest,
+    PairingCreated, PairingRequest, PairingState, PatchCollection, PutDevices, PutKeys, PutWipe,
+    Recovery, ServerInfo, Session as Token, SessionRequest, WipeAnswer, WipeRequest,
 };
 use oxisoft_drive_proto::{
     AccountId, ChunkId, CollectionId, Commit, DeviceId, HeadAttestation, InboxGrant, InboxItem,
@@ -319,6 +319,24 @@ impl Api {
         .await
     }
 
+    /// `POST /v1/devices/{device}/wipe`: a revoked device asks for its wipe, answering a
+    /// sign-in challenge (no session; `docs/device-revoke.md` §2). [`Session::wipe_status`]
+    /// builds the request.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`]; the same `Unauthorized` as a failed sign-in for a device the account
+    /// still trusts, an unknown one or a bad answer.
+    pub async fn fetch_wipe(
+        &self,
+        device: DeviceId,
+        request: &WipeRequest,
+    ) -> Result<WipeAnswer, ApiError> {
+        let path = format!("/v1/devices/{}/wipe", hex(device.as_bytes()));
+        self.call(Method::POST, &path, None, Body::Cbor(encode(request)?))
+            .await
+    }
+
     // ── signed in ───────────────────────────────────────────────────────────────────
 
     /// `GET /v1/devices`.
@@ -329,6 +347,28 @@ impl Api {
     pub async fn devices(&self, token: &str) -> Result<Devices, ApiError> {
         self.call(Method::GET, "/v1/devices", Some(token), Body::None)
             .await
+    }
+
+    /// `PUT /v1/devices/{device}/wipe`: stores a wipe of the revoked `device`, signed by
+    /// this signed-in device (`docs/device-revoke.md` §2).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`].
+    pub async fn put_wipe(
+        &self,
+        token: &str,
+        device: DeviceId,
+        request: &PutWipe,
+    ) -> Result<(), ApiError> {
+        let path = format!("/v1/devices/{}/wipe", hex(device.as_bytes()));
+        self.empty(
+            Method::PUT,
+            &path,
+            Some(token),
+            Body::Cbor(encode(request)?),
+        )
+        .await
     }
 
     /// `GET /v1/keys`.

@@ -819,3 +819,118 @@ fn the_uploader_sends_a_photo_over_an_inbox_session() {
         stop(server).await;
     });
 }
+
+#[test]
+fn a_revoked_device_fetches_its_wipe() {
+    // DR-124 (docs/device-revoke.md §2): the keeper revokes the lost device and stores a
+    // wipe; the lost device, which can no longer sign in, learns about it by answering a
+    // challenge, and the answer verifies against the account key alone.
+    use oxisoft_drive_client::http::Scope;
+    use oxisoft_drive_proto::api::{PutWipe, WipeAnswer};
+    use oxisoft_drive_proto::{DeviceList, DeviceWipe};
+    use oxisoft_drive_testkit::account_signing_key;
+    let prepared = prepare(1, None, "");
+    runtime().block_on(async {
+        let server = start(&prepared).await;
+        let keeper = session(&prepared, 0);
+        let lost = session(&prepared, 1);
+        let api = keeper.api().clone();
+        let token = keeper.token().await.unwrap();
+        lost.token().await.unwrap();
+
+        // Still trusted: the same 401 as a failed sign-in, and so for an unknown device.
+        assert_eq!(code(lost.wipe_status().await), ErrorCode::Unauthorized);
+        assert_eq!(
+            code(session_of_unknown(&prepared).wipe_status().await),
+            ErrorCode::Unauthorized
+        );
+        // An inbox session never asks: its key is not the device identity.
+        let inbox = Session::inbox(api.clone(), lost.device(), device_key(1));
+        assert_eq!(inbox.scope(), Scope::Inbox);
+        assert!(matches!(
+            inbox.wipe_status().await,
+            Err(ApiError::Decode(_))
+        ));
+
+        // The account revokes the lost device.
+        let account = account_signing_key();
+        let current: DeviceList = api
+            .devices(&token)
+            .await
+            .unwrap()
+            .list
+            .decode_unverified()
+            .unwrap();
+        let revoking = DeviceList {
+            version: current.version + 1,
+            devices: current
+                .devices
+                .iter()
+                .filter(|entry| entry.device == keeper.device())
+                .copied()
+                .collect(),
+            revoked: vec![lost.device()],
+            ..current
+        };
+        let revoking_signed = Signed::sign(account.signing_key(), &revoking);
+        let put = PutDevices {
+            list: revoking_signed.clone(),
+            new_certificates: vec![],
+            envelopes: vec![],
+        };
+        api.put_devices(Some(&token), &put).await.unwrap();
+        lost.forget_token().await;
+        assert_eq!(code(lost.token().await), ErrorCode::Unauthorized);
+        assert_eq!(
+            lost.wipe_status().await.unwrap(),
+            WipeAnswer::Revoked(Box::new(revoking_signed))
+        );
+
+        // The keeper stores a wipe; without a session, or not signed by the caller, refused.
+        let wipe = DeviceWipe::new(
+            &revoking,
+            lost.device(),
+            keeper.device(),
+            true,
+            &mut ChaCha20Rng::seed_from_u64(12),
+            1,
+        )
+        .unwrap();
+        let body = PutWipe {
+            wipe: Signed::sign(&device_key(0), &wipe),
+        };
+        assert_eq!(
+            code(api.put_wipe("not-a-token", lost.device(), &body).await),
+            ErrorCode::Unauthorized
+        );
+        let forged = PutWipe {
+            wipe: Signed::sign(&device_key(1), &wipe),
+        };
+        assert_eq!(
+            code(api.put_wipe(&token, lost.device(), &forged).await),
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            code(api.put_wipe(&token, keeper.device(), &body).await),
+            ErrorCode::BadRequest,
+            "path and body must name the same device"
+        );
+        api.put_wipe(&token, lost.device(), &body).await.unwrap();
+
+        let WipeAnswer::Wipe(order) = lost.wipe_status().await.unwrap() else {
+            panic!("expected the wipe");
+        };
+        let verified = DeviceWipe::verify(
+            &order.wipe,
+            ACCOUNT,
+            &account.verifying_key(),
+            &order.issuer,
+            &order.list,
+        )
+        .unwrap();
+        assert_eq!(verified, wipe);
+        // The keeper, still trusted, gets the same 401 as anyone else.
+        assert_eq!(code(keeper.wipe_status().await), ErrorCode::Unauthorized);
+        stop(server).await;
+    });
+}

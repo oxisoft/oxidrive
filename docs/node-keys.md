@@ -112,6 +112,16 @@ the next writer:
    revoked reader could have downloaded them already). A "full rotate" option re-encrypts content
    for users who want old chunks re-keyed too.
 
+A rewritten file record therefore names how its chunks are sealed: `FileInfo.sealed` (CBOR map
+key 5, optional, DR-124) = `ContentSeal { epoch, key }`, the collection epoch of the chunks (their
+keyed IDs and content hash) and the file key they were sealed under. Absent = the record's own key
+and epoch, so records written before this field decode unchanged. The next upload of the file
+uses the node's new key and the current epoch and drops the seal; a second rotation before that
+keeps the original seal. The seal travels inside the AEAD payload like `key`, under the parent's
+new key, so the server cannot swap it. `key_gen` is the collection epoch current when the node's key
+was made (a collection may start at epoch 0, so `0` is an ordinary epoch); a node needs a new key
+while its `key_gen` is older than the newest epoch.
+
 The collection-level epoch rotation of DR-124 composes with this: a new `CollectionKey` epoch
 gives a new `RootKey` and `MetaKey`; folder and file keys below the root are rotated only where a
 revoked device could read them, which, without sharing, is the whole collection.

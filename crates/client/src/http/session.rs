@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxisoft_drive_crypto::sign::{SignContext, SigningKey};
-use oxisoft_drive_proto::api::{ErrorCode, SessionRequest};
+use oxisoft_drive_proto::api::{ErrorCode, SessionRequest, WipeAnswer, WipeRequest};
 use oxisoft_drive_proto::{DeviceId, auth_message};
 use tokio::sync::Mutex;
 
@@ -137,6 +137,34 @@ impl Session {
             expires_ms: session.expires_ms,
         });
         Ok(value)
+    }
+
+    /// What the server holds for this device once it can no longer sign in: its wipe, or the
+    /// list that revoked it (`docs/device-revoke.md` §2). Answers a fresh sign-in challenge
+    /// with the device's identity key; no session is created and the token is untouched.
+    ///
+    /// The answer is NOT verified here: the caller checks it against the pinned account key
+    /// ([`DeviceWipe::verify`](oxisoft_drive_proto::DeviceWipe::verify), or the list's
+    /// signature and that it revokes this device) before acting on it, since a server must
+    /// not be able to make a device erase itself.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`]: `Unauthorized` while the account still trusts the device, too. An inbox
+    /// session can't ask (its key only reaches the inbox routes): [`ApiError::Decode`].
+    pub async fn wipe_status(&self) -> Result<WipeAnswer, ApiError> {
+        if self.scope != Scope::Full {
+            return Err(ApiError::Decode(
+                "only the device identity key may ask for its wipe".into(),
+            ));
+        }
+        let challenge = self.api.challenge(self.device).await?;
+        let message = auth_message(self.api.origin(), &challenge.nonce, self.device);
+        let request = WipeRequest {
+            nonce: challenge.nonce,
+            signature: self.key.sign(SignContext::AuthChallenge, &message),
+        };
+        self.api.fetch_wipe(self.device, &request).await
     }
 
     /// Forgets the token, so the next call signs in again.

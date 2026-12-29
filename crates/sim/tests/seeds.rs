@@ -136,14 +136,57 @@ fn regressions() {
     }
 }
 
-/// Seeds on the real server with SQLite (server storage H3).
+/// The fixed seeds really rotate keys (DR-124): rotations happen, lagging devices run into
+/// the newer keys and fetch them, and rotation runs while syncs fail and devices crash.
 #[test]
-fn seeds_on_sqlite() {
+fn seeds_rotate_keys_under_faults() {
+    let (mut rotations, mut fetches, mut runs_with_both) = (0, 0, 0);
     for seed in 0..10 {
-        if let Err(failure) = run_on(seed, CONFIG, Backend::Sqlite) {
-            panic!("{failure}");
+        let summary = run(seed, CONFIG).unwrap_or_else(|failure| panic!("{failure}"));
+        rotations += summary.rotations;
+        fetches += summary.key_fetches;
+        if summary.rotations > 0 && summary.faults > 0 && summary.crashes > 0 {
+            runs_with_both += 1;
         }
     }
+    assert!(rotations >= 10, "{rotations} rotations in 10 seeds");
+    assert!(fetches >= 5, "{fetches} key fetches in 10 seeds");
+    assert!(
+        runs_with_both >= 5,
+        "{runs_with_both} runs rotated under faults"
+    );
+}
+
+/// Seeds on the real server with SQLite (server storage H3). The server records every
+/// rotation, so lagging devices also meet its epoch gate (DR-124): a commit under the old
+/// keys is refused with `KeyEpochMoved`, the device fetches the new keys and retries.
+#[test]
+fn seeds_on_sqlite() {
+    let (mut refusals, mut revokes, mut revoked_refusals, mut blind) = (0, 0, 0, 0);
+    for seed in 0..10 {
+        match run_on(seed, CONFIG, Backend::Sqlite) {
+            Ok(summary) => {
+                refusals += summary.epoch_refusals;
+                revokes += summary.revokes;
+                revoked_refusals += summary.revoked_refusals;
+                blind += summary.revoked_blind;
+            }
+            Err(failure) => panic!("{failure}"),
+        }
+    }
+    assert!(
+        refusals >= 1,
+        "the epoch gate never refused a commit in 10 seeds"
+    );
+    assert!(revokes >= 1, "no device was revoked in 10 seeds");
+    assert!(
+        revoked_refusals >= 1,
+        "the server never refused a revoked device's sync in 10 seeds"
+    );
+    assert!(
+        blind >= 1,
+        "no revoked device met a record it can't open in 10 seeds"
+    );
 }
 
 /// Seeds on the real server over HTTP, through the client (client foundation B5).

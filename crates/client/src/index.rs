@@ -324,6 +324,9 @@ struct StoredFileMeta {
     executable: bool,
     #[n(3)]
     epoch: u32,
+    /// Added by DR-124 (key rotation); absent in older indexes.
+    #[n(4)]
+    content_key: Option<RecordKey>,
 }
 
 #[derive(Encode, Decode)]
@@ -364,6 +367,7 @@ impl StoredRemote {
                 mtime_ms: file.mtime_ms,
                 executable: file.executable,
                 epoch: file.epoch,
+                content_key: file.content_key.clone(),
             }),
             key: entry.key.clone(),
             key_gen: entry.key_gen,
@@ -387,6 +391,7 @@ impl StoredRemote {
                 mtime_ms: file.mtime_ms,
                 executable: file.executable,
                 epoch: file.epoch,
+                content_key: file.content_key,
             }),
             key: self.key,
             key_gen: self.key_gen,

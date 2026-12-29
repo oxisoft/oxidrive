@@ -20,11 +20,11 @@ use oxisoft_drive_proto::api::{
     Commits, CreateAccount, CreateCollection, Devices, ErrorCode, Event, Head, InboxChunkStored,
     InboxItems, InboxListing, InboxQuota, Keys, Missing, MissingRequest, PROTOCOL_VERSION,
     PairingApproval, PairingCreated, PairingRequest, PairingState, PatchCollection, PutDevices,
-    PutKeys, Recovery, ServerInfo, Session, SessionRequest,
+    PutKeys, PutWipe, Recovery, ServerInfo, Session, SessionRequest, WipeAnswer, WipeRequest,
 };
 use oxisoft_drive_proto::{
-    AccountId, ChunkId, CollectionId, HeadAttestation, InboxGrant, InboxItem, InboxItemId, LeaseId,
-    PairingId, Seq, Signed,
+    AccountId, ChunkId, CollectionId, DeviceId, HeadAttestation, InboxGrant, InboxItem,
+    InboxItemId, LeaseId, PairingId, Seq, Signed,
 };
 use oxisoft_drive_server_store::StoreError;
 
@@ -195,6 +195,38 @@ pub(crate) async fn keys<D: Deps>(
     Authed(caller): Authed,
 ) -> Result<Cbor<Keys>> {
     Ok(Cbor(api.service.keys(caller).await?))
+}
+
+pub(crate) async fn put_wipe<D: Deps>(
+    State(api): ApiState<D>,
+    Authed(caller): Authed,
+    Path(device): Path<String>,
+    Cbor(request): Cbor<PutWipe>,
+) -> Result<Response> {
+    let device = DeviceId::from_bytes(hex_id(&device)?);
+    api.service.put_wipe(caller, device, &request).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+}
+
+pub(crate) async fn fetch_wipe<D: Deps>(
+    State(api): ApiState<D>,
+    ClientIp(client): ClientIp,
+    Path(device): Path<String>,
+    Cbor(request): Cbor<WipeRequest>,
+) -> Result<Cbor<WipeAnswer>> {
+    // Same class as a sign-in: it answers a sign-in challenge.
+    api.limiters.check(Class::Auth, client)?;
+    let device = DeviceId::from_bytes(hex_id(&device)?);
+    let answer = api
+        .service
+        .fetch_wipe(
+            device,
+            &request.nonce,
+            &request.signature,
+            &api.config.origin,
+        )
+        .await?;
+    Ok(Cbor(answer))
 }
 
 pub(crate) async fn put_keys<D: Deps>(

@@ -17,7 +17,7 @@ pub use types::{
     LeaseRow, ListedInboxItem, NewAccount, NewChunk, NewCollection, NewInboxGrant, NewInboxItem,
     NewLease, PairingRow, PreparedAppend, PreparedRecord, RecordRef, SessionRow, SessionScope,
     StoredAttestation, StoredCertificate, StoredCommit, StoredDeviceList, StoredEnvelope,
-    StoredSlot,
+    StoredSlot, StoredWipe,
 };
 
 use oxisoft_drive_proto::api::Head;
@@ -107,6 +107,23 @@ pub trait MetaStore: Send + Sync {
         &self,
         account: AccountId,
     ) -> impl Future<Output = Result<Vec<StoredCertificate>, StoreError>> + Send;
+
+    /// Stores a device's wipe command, replacing an older one. Certificates stay when a device
+    /// is revoked, so a wipe can only name a device the account once had.
+    /// [`StoreError::NotFound`] if the account has no certificate for `wipe.target`;
+    /// [`StoreError::Conflict`] if the stored wipe is bound to a newer device list.
+    fn put_device_wipe(
+        &self,
+        account: AccountId,
+        wipe: &StoredWipe,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// A device's wipe command, if one was stored.
+    fn device_wipe(
+        &self,
+        account: AccountId,
+        target: DeviceId,
+    ) -> impl Future<Output = Result<Option<StoredWipe>, StoreError>> + Send;
 
     /// The account a device's certificate belongs to.
     fn account_of_device(

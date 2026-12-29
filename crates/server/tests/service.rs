@@ -180,11 +180,22 @@ impl Fixture {
         previous: Option<Head>,
         records: &[(u8, Vec<ChunkId>)],
     ) -> Commit {
+        self.commit_at(device, previous, records, 0)
+    }
+
+    /// [`Fixture::commit`] declaring key epoch `epoch`.
+    fn commit_at(
+        &mut self,
+        device: usize,
+        previous: Option<Head>,
+        records: &[(u8, Vec<ChunkId>)],
+        epoch: u32,
+    ) -> Commit {
         let seq = previous.map_or(1, |head| head.seq + 1);
         let context = RecordContext {
             collection: self.collection,
             seq,
-            epoch: 0,
+            epoch,
         };
         let identity = &self.devices[device];
         let sealed: Vec<NodeRecord> = records
@@ -195,6 +206,7 @@ impl Fixture {
                     parent: None,
                     name: Name::new(&format!("file {node}")).unwrap(),
                     kind: NodeKind::File(FileInfo {
+                        sealed: None,
                         size: 1,
                         mtime_ms: 1,
                         executable: false,
@@ -229,7 +241,7 @@ impl Fixture {
                 collection: self.collection,
                 seq,
                 prev: previous.map(|head| head.hash),
-                epoch: 0,
+                epoch,
                 time_ms: 1,
             },
             &sealed,
@@ -1439,4 +1451,355 @@ async fn photo_inbox_edges() {
         f.service.authenticate_inbox(&session.token).await,
         Err(ServiceError::Unauthorized)
     ));
+}
+
+/// Asks for `device`'s wipe with a fresh challenge signed by device `signer`.
+async fn fetch_wipe(
+    f: &Fixture,
+    signer: usize,
+    device: oxisoft_drive_proto::DeviceId,
+    origin: &str,
+    sign: impl Fn(
+        &Fixture,
+        usize,
+        oxisoft_drive_proto::DeviceId,
+        &[u8; 32],
+    ) -> oxisoft_drive_crypto::sign::Signature,
+) -> Result<oxisoft_drive_proto::api::WipeAnswer, ServiceError> {
+    let challenge = f.service.challenge(device).await.unwrap();
+    let signature = sign(f, signer, device, &challenge.nonce);
+    f.service
+        .fetch_wipe(device, &challenge.nonce, &signature, origin)
+        .await
+}
+
+/// Remote wipe (DR-124, docs/device-revoke.md §2): only a trusted device stores a verified
+/// wipe of a revoked one; only the revoked device itself fetches it, without a session; the
+/// stored order still verifies after newer lists; nobody else learns anything.
+#[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one story, step by step")]
+async fn remote_wipe_store_and_fetch() {
+    use oxisoft_drive_crypto::sign::{SignContext, Signature};
+    use oxisoft_drive_proto::api::{PutWipe, WipeAnswer};
+    use oxisoft_drive_proto::{DeviceId, DeviceWipe, auth_message};
+    let mut f = Fixture::new().await;
+    let origin = "https://drive.example.com";
+    let id = |f: &Fixture, device: usize| DeviceId::from_key(&f.devices[device].verifying_key());
+    let (keeper, lost, newcomer) = (id(&f, 0), id(&f, 1), id(&f, 2));
+    let caller = |device| oxisoft_drive_server::Caller {
+        account: f.account,
+        device,
+    };
+    let answer = |f: &Fixture, signer: usize, device: DeviceId, nonce: &[u8; 32]| -> Signature {
+        f.devices[signer].signing_key().sign(
+            SignContext::AuthChallenge,
+            &auth_message(origin, nonce, device),
+        )
+    };
+
+    // A session the lost device held before the revoke.
+    let challenge = f.service.challenge(lost).await.unwrap();
+    let old = f
+        .service
+        .sign_in(
+            lost,
+            &challenge.nonce,
+            &answer(&f, 1, lost, &challenge.nonce),
+            origin,
+        )
+        .await
+        .unwrap();
+    // Still trusted: fetching its wipe looks like a failed sign-in.
+    assert_eq!(
+        fetch_wipe(&f, 1, lost, origin, answer).await,
+        Err(ServiceError::Unauthorized)
+    );
+
+    // Revoke device 1.
+    let v2 = f.list(2, &[f.certificate(0)], &[1]);
+    f.service
+        .put_device_list(f.account, Some(1), &v2, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        f.service.authenticate(&old.token).await,
+        Err(ServiceError::Unauthorized)
+    );
+    let challenge = f.service.challenge(lost).await.unwrap();
+    assert_eq!(
+        f.service
+            .sign_in(
+                lost,
+                &challenge.nonce,
+                &answer(&f, 1, lost, &challenge.nonce),
+                origin
+            )
+            .await,
+        Err(ServiceError::Unauthorized)
+    );
+    // Revoked without a wipe: the current list, nothing else.
+    assert_eq!(
+        fetch_wipe(&f, 1, lost, origin, answer).await,
+        Ok(WipeAnswer::Revoked(Box::new(v2.clone())))
+    );
+
+    let v2_list = v2.decode_unverified().unwrap();
+    let wipe = DeviceWipe::new(&v2_list, lost, keeper, true, &mut f.rng, 5).unwrap();
+    let put = |signer: usize, wipe: &DeviceWipe| PutWipe {
+        wipe: Signed::sign(f.devices[signer].signing_key(), wipe),
+    };
+    // Path and body must name the same device.
+    assert!(invalid(
+        f.service
+            .put_wipe(caller(keeper), newcomer, &put(0, &wipe))
+            .await
+    ));
+    // Another account's caller, or a caller that did not sign it: refused.
+    let stranger = oxisoft_drive_server::Caller {
+        account: AccountId::from_bytes([9; 16]),
+        device: keeper,
+    };
+    assert!(matches!(
+        f.service.put_wipe(stranger, lost, &put(0, &wipe)).await,
+        Err(ServiceError::Forbidden(_))
+    ));
+    assert!(matches!(
+        f.service
+            .put_wipe(caller(newcomer), lost, &put(0, &wipe))
+            .await,
+        Err(ServiceError::Forbidden(_))
+    ));
+    // Forged: signed by the lost device's own key, or a server without any device key.
+    assert!(invalid(
+        f.service
+            .put_wipe(caller(keeper), lost, &put(1, &wipe))
+            .await
+    ));
+    // A wipe of a device that is not revoked (never was in the account).
+    let never = DeviceWipe {
+        target: newcomer,
+        ..wipe.clone()
+    };
+    assert!(invalid(
+        f.service
+            .put_wipe(caller(keeper), newcomer, &put(0, &never))
+            .await
+    ));
+    f.service
+        .put_wipe(caller(keeper), lost, &put(0, &wipe))
+        .await
+        .unwrap();
+
+    let verify = |answer: WipeAnswer| match answer {
+        WipeAnswer::Wipe(order) => DeviceWipe::verify(
+            &order.wipe,
+            f.account,
+            &f.signing.verifying_key(),
+            &order.issuer,
+            &order.list,
+        )
+        .unwrap(),
+        WipeAnswer::Revoked(_) => panic!("expected a wipe"),
+    };
+    let fetched = verify(fetch_wipe(&f, 1, lost, origin, answer).await.unwrap());
+    assert_eq!(fetched, wipe);
+
+    // Nobody else learns it: another device's key, the trusted device itself, an unknown
+    // device, another origin, a replayed challenge.
+    assert_eq!(
+        fetch_wipe(&f, 0, lost, origin, answer).await,
+        Err(ServiceError::Unauthorized)
+    );
+    assert_eq!(
+        fetch_wipe(&f, 0, keeper, origin, answer).await,
+        Err(ServiceError::Unauthorized)
+    );
+    assert_eq!(
+        fetch_wipe(&f, 2, newcomer, origin, answer).await,
+        Err(ServiceError::Unauthorized)
+    );
+    assert_eq!(
+        fetch_wipe(
+            &f,
+            1,
+            lost,
+            "https://evil.example.com",
+            |f, signer, device, nonce| f.devices[signer].signing_key().sign(
+                SignContext::AuthChallenge,
+                &auth_message(origin, nonce, device)
+            )
+        )
+        .await,
+        Err(ServiceError::Unauthorized)
+    );
+    let challenge = f.service.challenge(lost).await.unwrap();
+    let signature = answer(&f, 1, lost, &challenge.nonce);
+    assert!(
+        f.service
+            .fetch_wipe(lost, &challenge.nonce, &signature, origin)
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        f.service
+            .fetch_wipe(lost, &challenge.nonce, &signature, origin)
+            .await,
+        Err(ServiceError::Unauthorized)
+    );
+
+    // A nonce the server never issued, properly signed, while a real challenge is pending.
+    let challenge = f.service.challenge(lost).await.unwrap();
+    let mut forged = challenge.nonce;
+    forged[0] ^= 1;
+    assert_eq!(
+        f.service
+            .fetch_wipe(lost, &forged, &answer(&f, 1, lost, &forged), origin)
+            .await,
+        Err(ServiceError::Unauthorized)
+    );
+    // A challenge at its own expiry instant is refused; one millisecond earlier it works.
+    let challenge = f.service.challenge(lost).await.unwrap();
+    f.advance(Settings::default().challenge_ms);
+    assert_eq!(
+        f.service
+            .fetch_wipe(
+                lost,
+                &challenge.nonce,
+                &answer(&f, 1, lost, &challenge.nonce),
+                origin
+            )
+            .await,
+        Err(ServiceError::Unauthorized)
+    );
+    let challenge = f.service.challenge(lost).await.unwrap();
+    f.advance(Settings::default().challenge_ms - 1);
+    assert!(
+        f.service
+            .fetch_wipe(
+                lost,
+                &challenge.nonce,
+                &answer(&f, 1, lost, &challenge.nonce),
+                origin
+            )
+            .await
+            .is_ok()
+    );
+
+    // A newer list (device 2 joins): the stored order keeps its own list and still verifies.
+    let v3 = f.list(3, &[f.certificate(0), f.certificate(2)], &[1]);
+    f.service
+        .put_device_list(f.account, Some(2), &v3, &[f.certificate(2)])
+        .await
+        .unwrap();
+    assert_eq!(
+        verify(fetch_wipe(&f, 1, lost, origin, answer).await.unwrap()),
+        wipe
+    );
+    // The old wipe is no longer bound to the current list: refused on upload.
+    assert!(invalid(
+        f.service
+            .put_wipe(caller(keeper), lost, &put(0, &wipe))
+            .await
+    ));
+    let reissued = DeviceWipe::new(
+        &v3.decode_unverified().unwrap(),
+        lost,
+        newcomer,
+        false,
+        &mut f.rng,
+        6,
+    )
+    .unwrap();
+    f.service
+        .put_wipe(caller(newcomer), lost, &put(2, &reissued))
+        .await
+        .unwrap();
+    assert_eq!(
+        verify(fetch_wipe(&f, 1, lost, origin, answer).await.unwrap()),
+        reissued
+    );
+}
+
+/// The key epoch gate (DR-124, docs/device-revoke.md §4): once a collection has a newer key
+/// epoch, commits declaring an older one are refused with their own error (not a head
+/// conflict, which a client would just retry); the newest epoch is accepted.
+#[tokio::test]
+async fn commits_under_an_older_key_epoch_are_refused_after_rotation() {
+    use oxisoft_drive_proto::api::{CreateCollection, PutKeys};
+    use oxisoft_drive_proto::{DeviceId, Envelope, EnvelopeKind};
+    let mut f = Fixture::new().await;
+    let envelope = |kind, epoch, device: Option<DeviceId>, collection| Envelope {
+        kind,
+        epoch,
+        device,
+        collection,
+        wrapped: vec![7; 40],
+    };
+    // A collection created without a key has no gate (older servers' collections).
+    let plain = f.commit_at(0, None, &[(1, Vec::new())], 0);
+    f.append(None, &plain).await.unwrap();
+
+    let keyed = CollectionId::random(&mut f.rng);
+    f.service
+        .create_collection_with_key(
+            f.account,
+            &CreateCollection {
+                id: keyed,
+                key: envelope(EnvelopeKind::CollectionKey, 0, None, Some(keyed)),
+                config: vec![1],
+            },
+        )
+        .await
+        .unwrap();
+    f.collection = keyed;
+    let first = f.commit_at(0, None, &[(1, Vec::new())], 0);
+    let head = f.append(None, &first).await.unwrap();
+
+    // Rotation: account epoch 1 with the collection's key of epoch 1.
+    let devices: Vec<DeviceId> = (0..2)
+        .map(|device| DeviceId::from_key(&f.devices[device].verifying_key()))
+        .collect();
+    let caller = oxisoft_drive_server::Caller {
+        account: f.account,
+        device: devices[0],
+    };
+    let mut batch: Vec<Envelope> = devices
+        .iter()
+        .map(|device| envelope(EnvelopeKind::AccountKeyToDevice, 1, Some(*device), None))
+        .collect();
+    batch.push(envelope(EnvelopeKind::AccountKeyToRecovery, 1, None, None));
+    batch.push(envelope(EnvelopeKind::OlderAccountKey, 1, None, None));
+    batch.push(envelope(EnvelopeKind::CollectionKey, 1, None, Some(keyed)));
+    f.service
+        .put_keys(
+            caller,
+            &PutKeys {
+                epoch: 1,
+                envelopes: batch,
+            },
+        )
+        .await
+        .unwrap();
+
+    let stale = f.commit_at(1, Some(head), &[(2, Vec::new())], 0);
+    assert_eq!(
+        f.append(Some(head), &stale).await,
+        Err(ServiceError::KeyEpochMoved(1))
+    );
+    // Even with a stale head the epoch answer comes first: retrying the same commit is wrong.
+    assert_eq!(
+        f.append(None, &stale).await,
+        Err(ServiceError::KeyEpochMoved(1))
+    );
+    let fresh = f.commit_at(1, Some(head), &[(2, Vec::new())], 1);
+    let head = f.append(Some(head), &fresh).await.unwrap();
+    assert_eq!(head.seq, 2);
+    // The other collection, without a key, is not affected.
+    f.collection = plain.header.decode_unverified().unwrap().collection;
+    let plain_head = Head {
+        seq: 1,
+        hash: plain.hash(),
+    };
+    let next = f.commit_at(0, Some(plain_head), &[(3, Vec::new())], 0);
+    f.append(Some(plain_head), &next).await.unwrap();
 }

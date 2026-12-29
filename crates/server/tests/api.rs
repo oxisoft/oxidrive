@@ -395,6 +395,7 @@ fn commit(
                 parent: None,
                 name: Name::new(&format!("f{node}")).unwrap(),
                 kind: NodeKind::File(FileInfo {
+                    sealed: None,
                     size: 1,
                     mtime_ms: 1,
                     executable: false,
@@ -1561,6 +1562,181 @@ async fn challenge<M: MetaStore + 'static>(f: &Fixture<M>, device: DeviceId) -> 
         .nonce
 }
 
+/// Remote wipe over HTTP (DR-124): the keeper revokes the lost device and stores a wipe; the
+/// lost device, which can no longer sign in, fetches it with a signed challenge and verifies
+/// it; a trusted or unknown device and a bad answer get the same 401.
+async fn remote_wipe<M: MetaStore + 'static>(mut f: Fixture<M>) {
+    use oxisoft_drive_proto::DeviceWipe;
+    use oxisoft_drive_proto::api::{PutWipe, WipeAnswer, WipeRequest};
+    let mut keeper = f.new_device();
+    let mut account = f.create_account(&keeper).await;
+    f.sign_in(&mut keeper).await;
+    let mut lost = f.new_device();
+    let certificate = account.certificate(&lost, &mut f.rng);
+    let put = PutDevices {
+        list: account.list(2, &[keeper.id(), lost.id()], &[]),
+        new_certificates: vec![certificate],
+        envelopes: vec![],
+    };
+    let _: Devices = f
+        .call(
+            Method::PUT,
+            "/v1/devices",
+            keeper.token.as_deref(),
+            Some(&put),
+        )
+        .await
+        .ok();
+    f.sign_in(&mut lost).await;
+    let path = format!("/v1/devices/{}/wipe", hex(lost.id().as_bytes()));
+    let ask = |device: &Device, nonce: [u8; 32], signer: &Device| WipeRequest {
+        nonce,
+        signature: signer.identity.signing_key().sign(
+            SignContext::AuthChallenge,
+            &auth_message(ORIGIN, &nonce, device.id()),
+        ),
+    };
+    // Still trusted: the same 401 as a failed sign-in.
+    let nonce = challenge(&f, lost.id()).await;
+    assert_eq!(
+        f.call(Method::POST, &path, None, Some(&ask(&lost, nonce, &lost)))
+            .await
+            .code(),
+        ErrorCode::Unauthorized
+    );
+
+    // Revoke: the lost device's session ends at once.
+    let revoking = account.list(3, &[keeper.id()], &[lost.id()]);
+    let put = PutDevices {
+        list: revoking.clone(),
+        new_certificates: vec![],
+        envelopes: vec![],
+    };
+    let _: Devices = f
+        .call(
+            Method::PUT,
+            "/v1/devices",
+            keeper.token.as_deref(),
+            Some(&put),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        f.get("/v1/keys", lost.token.as_deref()).await.code(),
+        ErrorCode::Unauthorized
+    );
+    let nonce = challenge(&f, lost.id()).await;
+    let revoked: WipeAnswer = f
+        .call(Method::POST, &path, None, Some(&ask(&lost, nonce, &lost)))
+        .await
+        .ok();
+    assert_eq!(revoked, WipeAnswer::Revoked(Box::new(revoking.clone())));
+
+    let wipe = DeviceWipe::new(
+        &revoking.decode_unverified().unwrap(),
+        lost.id(),
+        keeper.id(),
+        true,
+        &mut f.rng,
+        1,
+    )
+    .unwrap();
+    let body = PutWipe {
+        wipe: Signed::sign(keeper.identity.signing_key(), &wipe),
+    };
+    // No session: refused. Signed by the lost device's own key: refused.
+    assert_eq!(
+        f.call(Method::PUT, &path, None, Some(&body)).await.code(),
+        ErrorCode::Unauthorized
+    );
+    let forged = PutWipe {
+        wipe: Signed::sign(lost.identity.signing_key(), &wipe),
+    };
+    assert_eq!(
+        f.call(Method::PUT, &path, keeper.token.as_deref(), Some(&forged))
+            .await
+            .code(),
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        f.call(Method::PUT, &path, keeper.token.as_deref(), Some(&body))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+
+    let nonce = challenge(&f, lost.id()).await;
+    let answer: WipeAnswer = f
+        .call(Method::POST, &path, None, Some(&ask(&lost, nonce, &lost)))
+        .await
+        .ok();
+    let WipeAnswer::Wipe(order) = answer else {
+        panic!("expected the wipe");
+    };
+    let verified = DeviceWipe::verify(
+        &order.wipe,
+        account.id,
+        &account.signing.verifying_key(),
+        &order.issuer,
+        &order.list,
+    )
+    .unwrap();
+    assert_eq!(verified, wipe);
+    // The same answer again (replayed challenge), another key, the trusted keeper and an
+    // unknown device: all the same 401, no oracle.
+    assert_eq!(
+        f.call(Method::POST, &path, None, Some(&ask(&lost, nonce, &lost)))
+            .await
+            .code(),
+        ErrorCode::Unauthorized
+    );
+    let nonce = challenge(&f, lost.id()).await;
+    assert_eq!(
+        f.call(Method::POST, &path, None, Some(&ask(&lost, nonce, &keeper)))
+            .await
+            .code(),
+        ErrorCode::Unauthorized
+    );
+    let keeper_path = format!("/v1/devices/{}/wipe", hex(keeper.id().as_bytes()));
+    let nonce = challenge(&f, keeper.id()).await;
+    assert_eq!(
+        f.call(
+            Method::POST,
+            &keeper_path,
+            None,
+            Some(&ask(&keeper, nonce, &keeper))
+        )
+        .await
+        .code(),
+        ErrorCode::Unauthorized
+    );
+    let stranger = f.new_device();
+    let stranger_path = format!("/v1/devices/{}/wipe", hex(stranger.id().as_bytes()));
+    let nonce = challenge(&f, stranger.id()).await;
+    assert_eq!(
+        f.call(
+            Method::POST,
+            &stranger_path,
+            None,
+            Some(&ask(&stranger, nonce, &stranger))
+        )
+        .await
+        .code(),
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(
+        f.call(
+            Method::POST,
+            "/v1/devices/zz/wipe",
+            None,
+            Some(&ask(&lost, nonce, &lost))
+        )
+        .await
+        .code(),
+        ErrorCode::BadRequest
+    );
+}
+
 /// The photo inbox over HTTP (DR-123): a device hands in its inbox grant, signs in with the
 /// inbox key, opens an item and uploads exactly its declared chunks. The inbox token reaches
 /// the inbox write routes only, a full token never reaches them; a full session lists the
@@ -1834,6 +2010,10 @@ macro_rules! scenarios {
         #[tokio::test]
         async fn photo_inbox() {
             super::photo_inbox($fixture(Default::default(), Default::default()).await).await;
+        }
+        #[tokio::test]
+        async fn remote_wipe() {
+            super::remote_wipe($fixture(Default::default(), Default::default()).await).await;
         }
         #[tokio::test]
         async fn limits() {

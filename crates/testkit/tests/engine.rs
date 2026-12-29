@@ -436,3 +436,159 @@ fn a_same_size_rewrite_during_upload_waits_for_the_next_sync() {
     }
     panic!("no rewrite point kept the upload for the next sync");
 }
+
+/// The keys and trusted devices of `world` after one collection key rotation (DR-124): every
+/// device then holds epochs 0 and 1 and writes under 1.
+fn rotated(
+    world: &World,
+) -> (
+    oxisoft_drive_core::CollectionKeys,
+    std::collections::BTreeMap<
+        oxisoft_drive_proto::DeviceId,
+        oxisoft_drive_crypto::sign::VerifyingKey,
+    >,
+) {
+    use oxisoft_drive_crypto::keys::CollectionKey;
+    let mut keys = oxisoft_drive_core::CollectionKeys::new(CollectionKey::generate(
+        &mut ChaCha20Rng::from_seed([77; 32]),
+        0,
+    ));
+    keys.add(CollectionKey::generate(
+        &mut ChaCha20Rng::from_seed([78; 32]),
+        1,
+    ));
+    let trusted = (0..=world.trusted)
+        .map(|d| {
+            let key = World::<oxisoft_drive_testkit::MemServer>::signing_key(d).verifying_key();
+            (oxisoft_drive_proto::DeviceId::from_key(&key), key)
+        })
+        .collect();
+    (keys, trusted)
+}
+
+#[test]
+fn a_key_rotation_rewrites_every_record_and_old_chunks_stay_readable() {
+    let world = World::new(FsRules::default(), 2);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    let mut big = vec![0; 5_000];
+    ChaCha20Rng::from_seed([9; 32]).fill_bytes(&mut big);
+    a.fs.write(&path("notes.txt"), b"hello");
+    a.fs.write(&path("docs/deep/big.bin"), &big);
+    a.fs.mkdir(&path("empty"));
+    a.sync().unwrap();
+    b.sync().unwrap();
+    assert_eq!(b.tree(), a.tree());
+    let before: Vec<_> = a.engine.state().remote.keys().copied().collect();
+    assert!(
+        a.engine
+            .state()
+            .remote
+            .values()
+            .all(|entry| entry.key_gen == 0)
+    );
+
+    // A revoke rotated the collection key: a finishes the node-key rotation on its next sync,
+    // without touching a single local file.
+    let (keys, trusted) = rotated(&world);
+    a.engine.update_keys(keys, trusted);
+    let report = a.sync().unwrap();
+    assert_eq!(report.planned, 0, "{report:?}");
+    assert!(report.commits >= 1, "{report:?}");
+    assert_eq!(
+        report.retries, 0,
+        "a committed rotation is no lost race: {report:?}"
+    );
+    let state = a.engine.state();
+    assert_eq!(state.remote.keys().copied().collect::<Vec<_>>(), before);
+    for (node, entry) in &state.remote {
+        assert_eq!(entry.key_gen, 1, "{node:?} not rotated");
+        // The index follows the rewritten versions: no phantom remote edit.
+        if let Some(base) = state.base.get(node) {
+            assert_eq!(base.version, entry.node.version, "{node:?}");
+        }
+    }
+    let file = state
+        .remote
+        .values()
+        .find_map(|entry| entry.file.as_ref().filter(|meta| meta.chunks.len() > 1))
+        .unwrap();
+    assert!(
+        file.content_key.is_some(),
+        "rewritten file keeps its chunk key"
+    );
+    assert_eq!(
+        file.epoch, 0,
+        "chunks stay at the epoch they were sealed in"
+    );
+    // Finished: the next sync does nothing.
+    let report = a.sync().unwrap();
+    assert_eq!((report.planned, report.commits), (0, 0), "{report:?}");
+
+    // b, given the new keys, sees the rewrites and keeps its files.
+    let (keys, trusted) = rotated(&world);
+    b.engine.update_keys(keys, trusted);
+    let report = b.sync().unwrap();
+    assert_eq!(
+        report.commits, 0,
+        "b has nothing left to rotate: {report:?}"
+    );
+    assert_eq!(b.tree(), a.tree());
+
+    // A device joining after the rotation downloads the old chunks through the seal.
+    let mut c = world.device(2).unwrap();
+    let (keys, trusted) = rotated(&world);
+    c.engine.update_keys(keys, trusted);
+    c.sync().unwrap();
+    assert_eq!(c.tree(), a.tree());
+    assert_eq!(c.fs.content(&path("docs/deep/big.bin")).unwrap(), big);
+
+    // The next edit uploads under the new key and epoch and drops the seal.
+    c.fs.write(&path("docs/deep/big.bin"), b"rewritten after the rotation");
+    c.sync().unwrap();
+    a.sync().unwrap();
+    assert_eq!(a.tree(), c.tree());
+    let meta = a
+        .engine
+        .state()
+        .remote
+        .values()
+        .find_map(|entry| {
+            matches!(
+                entry.node.kind,
+                oxisoft_drive_core::RemoteKind::File { size: 28, .. }
+            )
+            .then_some(entry.file.as_ref()?)
+        })
+        .unwrap();
+    assert_eq!((meta.epoch, meta.content_key.is_none()), (1, true));
+}
+
+#[test]
+fn a_rotation_waits_for_a_pending_remote_edit_to_download() {
+    // b edits a file; a rotates before it applied b's edit: the rewrite carries b's content,
+    // and a's index stays behind, so a still downloads the edit.
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("shared.txt"), b"one");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    b.fs.write(&path("shared.txt"), b"two, from b");
+    b.sync().unwrap();
+    let (keys, trusted) = rotated(&world);
+    a.engine.update_keys(keys, trusted);
+    a.sync().unwrap();
+    assert_eq!(a.fs.content(&path("shared.txt")).unwrap(), b"two, from b");
+    assert!(
+        a.engine
+            .state()
+            .remote
+            .values()
+            .all(|entry| entry.key_gen == 1)
+    );
+    let (keys, trusted) = rotated(&world);
+    b.engine.update_keys(keys, trusted);
+    b.sync().unwrap();
+    assert_eq!(b.tree(), a.tree());
+}

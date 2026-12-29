@@ -154,6 +154,10 @@ impl<D: Deps> Api<D> {
                 get(handlers::devices::<D>).put(handlers::put_devices::<D>),
             )
             .route(
+                "/v1/devices/{device}/wipe",
+                put(handlers::put_wipe::<D>).post(handlers::fetch_wipe::<D>),
+            )
+            .route(
                 "/v1/keys",
                 get(handlers::keys::<D>).put(handlers::put_keys::<D>),
             )

@@ -21,6 +21,7 @@ mod name;
 mod node;
 mod pairing;
 mod signed;
+mod wipe;
 
 pub use commit::{COMMIT_FORMAT, Commit, CommitDraft, CommitHeader, RecordSlot, verify_chain};
 pub use device::{
@@ -37,10 +38,12 @@ pub use inbox::{
 };
 pub use name::{MAX_NAME_LEN, Name};
 pub use node::{
-    ChunkRef, FileInfo, NODE_FORMAT, NodeKind, NodePayload, NodeRecord, RecordContext, RecordKey,
+    ChunkRef, ContentSeal, FileInfo, NODE_FORMAT, NodeKind, NodePayload, NodeRecord, RecordContext,
+    RecordKey,
 };
 pub use pairing::{PAIRING_FORMAT, PairingCode, approval_mac_data, auth_message, keys_hash};
 pub use signed::{Signable, Signed};
+pub use wipe::{DeviceWipe, WIPE_FORMAT, WIPE_NONCE_LEN};
 
 #[cfg(test)]
 mod test_util {

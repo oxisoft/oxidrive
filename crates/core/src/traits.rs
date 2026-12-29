@@ -152,6 +152,11 @@ pub enum ServerError {
     /// The server refused the request.
     #[error("rejected: {0}")]
     Rejected(String),
+    /// A commit declared an older collection key epoch than the server holds: the keys
+    /// were rotated (`docs/device-revoke.md` §4). Not a stale head: fetch the new key
+    /// envelopes and rewrite the commit under the newest epoch before trying again.
+    #[error("collection key epoch moved on")]
+    KeyEpochMoved,
 }
 
 /// The server's view of one collection (server API §5, §6).

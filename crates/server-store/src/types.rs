@@ -72,6 +72,18 @@ pub struct StoredCertificate {
     pub signed: Vec<u8>,
 }
 
+/// A device's remote wipe command, as signed by another device of the account (DR-124).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredWipe {
+    /// The device to wipe.
+    pub target: DeviceId,
+    /// The version of the device list that revokes the target (inside the signed bytes too).
+    pub list_version: u64,
+    /// The encoded wipe order (the server keeps `api::WipeOrder`: the signed wipe, the
+    /// issuer's certificate and the list it is bound to); opaque to the store.
+    pub signed: Vec<u8>,
+}
+
 /// A new collection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewCollection {

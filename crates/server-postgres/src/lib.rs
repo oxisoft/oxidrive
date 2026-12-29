@@ -21,7 +21,7 @@ use oxisoft_drive_server_store::{
     LeaseRow, ListedInboxItem, MetaStore, NewAccount, NewChunk, NewCollection, NewInboxGrant,
     NewInboxItem, NewLease, PairingRow, PreparedAppend, RecordRef, SessionRow, SessionScope,
     StoreError, StoredAttestation, StoredCertificate, StoredCommit, StoredDeviceList,
-    StoredEnvelope, StoredSlot,
+    StoredEnvelope, StoredSlot, StoredWipe,
 };
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
@@ -1301,6 +1301,74 @@ impl MetaStore for PostgresStore {
                 })
             })
             .collect()
+    }
+
+    async fn put_device_wipe(
+        &self,
+        account: AccountId,
+        wipe: &StoredWipe,
+    ) -> Result<(), StoreError> {
+        let (key, target) = (
+            account.as_bytes().as_slice(),
+            wipe.target.as_bytes().as_slice(),
+        );
+        let version = int(wipe.list_version);
+        let mut tx = self.begin().await?;
+        let known = sqlx::query_scalar!(
+            "SELECT 1 AS \"one!\" FROM device_certificates WHERE account = $1 AND device = $2",
+            key,
+            target
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if known.is_none() {
+            return Err(StoreError::NotFound);
+        }
+        let written = sqlx::query!(
+            "INSERT INTO device_wipes (account, target, list_version, signed)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (account, target)
+             DO UPDATE SET list_version = excluded.list_version, signed = excluded.signed
+             WHERE device_wipes.list_version <= excluded.list_version",
+            key,
+            target,
+            version,
+            wipe.signed
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?
+        .rows_affected();
+        if written == 0 {
+            // The stored wipe is bound to a newer device list.
+            return Err(StoreError::Conflict);
+        }
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn device_wipe(
+        &self,
+        account: AccountId,
+        target: DeviceId,
+    ) -> Result<Option<StoredWipe>, StoreError> {
+        let (key, id) = (account.as_bytes().as_slice(), target.as_bytes().as_slice());
+        let row = sqlx::query!(
+            "SELECT list_version, signed FROM device_wipes WHERE account = $1 AND target = $2",
+            key,
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?;
+        row.map(|row| {
+            Ok(StoredWipe {
+                target,
+                list_version: uint(row.list_version)?,
+                signed: row.signed,
+            })
+        })
+        .transpose()
     }
 
     async fn account_of_device(&self, device: DeviceId) -> Result<Option<AccountId>, StoreError> {

@@ -26,8 +26,12 @@ pub struct FileMeta {
     pub mtime_ms: i64,
     /// Executable bit to give it.
     pub executable: bool,
-    /// Key epoch of the record: its chunk IDs and content hash use this epoch's keys.
+    /// Key epoch of the chunks: their IDs and the content hash use this epoch's keys. The
+    /// record's own epoch unless a key rotation rewrote the record ([`oxisoft_drive_proto::ContentSeal`]).
     pub epoch: u32,
+    /// The file key the chunks are sealed under when a key rotation gave the node a new one
+    /// (`None` = the node's own key).
+    pub content_key: Option<RecordKey>,
 }
 
 /// One node as currently committed.
@@ -59,7 +63,8 @@ impl RemoteEntry {
                     chunks: info.chunks.clone(),
                     mtime_ms: info.mtime_ms,
                     executable: info.executable,
-                    epoch,
+                    epoch: info.sealed.as_ref().map_or(epoch, |seal| seal.epoch),
+                    content_key: info.sealed.as_ref().map(|seal| seal.key.clone()),
                 }),
             ),
             NodeKind::Folder => (RemoteKind::Folder, None),
@@ -306,6 +311,7 @@ mod tests {
             mtime_ms: 0,
             executable: false,
             epoch: 1,
+            content_key: None,
         };
         let mut state = RemoteState::default();
         state.apply(

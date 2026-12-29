@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO device_wipes (account, target, list_version, signed)\n             VALUES ($1, $2, $3, $4)\n             ON CONFLICT (account, target)\n             DO UPDATE SET list_version = excluded.list_version, signed = excluded.signed\n             WHERE device_wipes.list_version <= excluded.list_version",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea",
+        "Int8",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ff13c58eaf22fd21c69474ef50e301297d991d8921f8103ee890c6d4905c8ab7"
+}
