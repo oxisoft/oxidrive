@@ -926,6 +926,10 @@ where
         report: &mut SyncReport,
     ) -> Result<Vec<Pending>, EngineError> {
         let mut pending = Vec::new();
+        // Set once the server refused content in this pass: nothing more is sent, not even
+        // what looks unchanged (same size and time can hide new content), so a paused pass
+        // costs at most one refused request.
+        let mut refused = false;
         for step in steps {
             let (node, path, base) = match step {
                 Step::UploadNew { path, .. } => {
@@ -965,7 +969,7 @@ where
                     self.node_key(node, true),
                 ),
                 Some(FsEntry::File(stat)) => {
-                    if self.full.is_some() && !self.same_content(node, &stat) {
+                    if self.full.is_some() && (refused || !self.same_content(node, &stat)) {
                         // Uploads of new content are paused: the file stays queued (index
                         // unchanged). A move or rename of unchanged content sends no chunk.
                         report.deferred += 1;
@@ -979,6 +983,7 @@ where
                             // Full: stop sending content for this pass and the next ones,
                             // no retries; the rest of the plan still runs.
                             self.full = error.full();
+                            refused = true;
                             report.deferred += 1;
                             continue;
                         }

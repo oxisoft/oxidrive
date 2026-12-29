@@ -66,6 +66,7 @@ struct State {
     fail_call: Option<(ServerOp, usize, ServerFailure)>,
     hook_at: Option<(usize, PendingHook)>,
     full: Option<ServerError>,
+    refusals: usize,
 }
 
 /// A server whose requests fail on demand.
@@ -136,6 +137,18 @@ impl<S> Flaky<S> {
 
     fn full(&self) -> Option<ServerError> {
         self.lock().full.clone()
+    }
+
+    /// Counts a request refused because the server is full.
+    fn refused(&self, full: ServerError) -> ServerError {
+        self.lock().refusals += 1;
+        full
+    }
+
+    /// How many requests were refused because the server was full ([`Flaky::set_full`]).
+    #[must_use]
+    pub fn full_refusals(&self) -> usize {
+        self.lock().refusals
     }
 
     /// Cancels every injected failure and hook that hasn't fired.
@@ -266,7 +279,7 @@ impl<S: ServerApi> ServerApi for Flaky<S> {
             }
             let missing = self.inner.missing(collection, ids).await?;
             match full {
-                Some(full) if !missing.ids.is_empty() => Err(full),
+                Some(full) if !missing.ids.is_empty() => Err(self.refused(full)),
                 _ => Ok(missing),
             }
         }
@@ -283,7 +296,7 @@ impl<S: ServerApi> ServerApi for Flaky<S> {
         let full = self.full();
         async move {
             if let Some(full) = full {
-                return Err(full);
+                return Err(self.refused(full));
             }
             match failure {
                 Some(

@@ -135,6 +135,13 @@ learns it.
 - core: the pass stops, queue intact, resume on event, no request storm while full.
 - sim: a "disk full" fault switched on and off mid-run: no data loss, bounded requests while
   full, everything converges once space returns.
+  As built (`crates/sim`, own random stream so older seeds keep their timelines): about half
+  the epochs fill the server (quota or disk) at a random tick and free it later or before the
+  settle; each paused device resumes at once (event) or only at the settle (missed event, slow
+  re-check). Bound checked on every plain sync of a paused device while full: at most one
+  refused chunk request. The sim found that a file with the same size and time as its base
+  (clock jumped back) passed the "unchanged" test, so every such file cost one refused
+  request per pass; the engine now sends nothing more in a pass once content was refused.
 - cargo-mutants on the diff, 0 missed; CI on Linux and Windows.
 
 ## Work order
