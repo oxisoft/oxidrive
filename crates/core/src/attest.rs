@@ -410,6 +410,25 @@ mod tests {
     }
 
     #[test]
+    fn a_fork_at_our_head_seq_confirms_nothing() {
+        let w = world(5);
+        // Same seq as our head, other hash: a fork, never a confirmation of our head.
+        let report = w.check(&[attest(&w.a, 5, h(5, 1), 900), attest(&w.b, 5, h(5, 0), 800)]);
+        assert_eq!(
+            report.alarms,
+            [Alarm::Fork {
+                device: w.a.id,
+                seq: 5,
+                attested: h(5, 1),
+                ours: h(5, 0),
+            }]
+        );
+        assert_eq!(report.confirmed_ms, Some(800));
+        let report = w.check(&[attest(&w.a, 5, h(5, 1), 900)]);
+        assert_eq!(report.confirmed_ms, None);
+    }
+
+    #[test]
     fn a_head_above_ours_asks_for_one_more_refresh_then_is_withheld() {
         let w = world(5);
         let fetched = [attest(&w.a, 7, h(7, 0), 900)];
