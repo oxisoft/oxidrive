@@ -11,7 +11,7 @@ use oxisoft_drive_chunking::seal_chunk;
 use oxisoft_drive_crypto::hash;
 use oxisoft_drive_crypto::kem::{self, WrapContext};
 use oxisoft_drive_crypto::keys::{
-    AccountKemKey, AccountKey, AccountSigningKey, CollectionKey, DeviceIdentity,
+    AccountKemKey, AccountKey, AccountSigningKey, CollectionKey, DeviceIdentity, FileKey,
 };
 use oxisoft_drive_crypto::pairing::PairingSecret;
 use oxisoft_drive_crypto::recovery::RecoveryKey;
@@ -19,8 +19,8 @@ use oxisoft_drive_fuzz::{AAD, CHUNK_COLLECTION, CHUNK_CONTENT, chunk_keys, frame
 use oxisoft_drive_proto::{
     AccountId, ChunkId, ChunkRef, CollectionId, Commit, CommitDraft, ContentHash,
     DeviceCertificate, DeviceId, Envelope, EnvelopeKind, FileInfo, NODE_FORMAT, Name, NodeId,
-    NodeKind, NodePayload, NodeRecord, PairingCode, PairingId, RecordContext, Signed, Version,
-    keys_hash,
+    NodeKind, NodePayload, NodeRecord, PairingCode, PairingId, RecordContext, RecordKey, Signed,
+    Version, keys_hash,
 };
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
@@ -91,11 +91,14 @@ fn main() -> Result<(), Error> {
             counter: 1,
         },
         base: None,
+        key: Some(RecordKey::file(&FileKey::generate(&mut rng))),
+        key_gen: 0,
     };
     let record = NodeRecord::seal(
         NodeId::random(&mut rng),
         &payload,
         &collection_key.meta(),
+        &collection_key.root(),
         &mut rng,
         &RecordContext {
             collection,

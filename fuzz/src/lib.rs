@@ -10,7 +10,8 @@ use oxisoft_drive_chunking::{ChunkKeys, MAX_CHUNK_LEN, object_epoch, open_chunk,
 use oxisoft_drive_crypto::hash::Digest;
 use oxisoft_drive_crypto::kem::{self, KemPublicKey, KemSecretKey, WrapContext};
 use oxisoft_drive_crypto::keys::{
-    AccountKemKey, AccountKey, AccountSigningKey, CollectionKey, DeviceIdentity, RecoveryWrapKey,
+    AccountKemKey, AccountKey, AccountSigningKey, CollectionKey, DeviceIdentity, FileKey,
+    RecoveryWrapKey,
 };
 use oxisoft_drive_crypto::recovery::RecoveryKey;
 use oxisoft_drive_crypto::sign::{VERIFYING_KEY_LEN, VerifyingKey};
@@ -120,6 +121,9 @@ pub struct Keys {
     pub recovery: RecoveryWrapKey,
     /// Node record payloads.
     pub collection: CollectionKey,
+    /// The file the chunk target seals and opens chunk objects of (DR-121: chunk keys are
+    /// per file).
+    pub file: FileKey,
 }
 
 /// The fixed keys, derived from a seeded RNG so a crash reproduces.
@@ -132,6 +136,7 @@ pub fn keys() -> &'static Keys {
             device_kem: KemSecretKey::generate(&mut rng),
             recovery: RecoveryKey::generate(&mut rng).wrap_key(),
             collection: CollectionKey::generate(&mut rng, 0),
+            file: FileKey::generate(&mut rng),
         }
     })
 }
@@ -174,10 +179,10 @@ pub const CHUNK_COLLECTION: [u8; 16] = [0x93; 16];
 /// a validly sealed seed passes every check.
 pub const CHUNK_CONTENT: &[u8] = b"oxidrive fuzz chunk";
 
-/// The chunk keys of the fixed collection key.
+/// The chunk keys of the fixed file key, at the fixed collection key's epoch.
 pub fn chunk_keys() -> &'static ChunkKeys {
     static KEYS: OnceLock<ChunkKeys> = OnceLock::new();
-    KEYS.get_or_init(|| ChunkKeys::new(&keys().collection))
+    KEYS.get_or_init(|| ChunkKeys::new(&keys().file, keys().collection.epoch()))
 }
 
 /// Header and AAD of a chunk object, as `crates/chunking/src/object.rs` builds them (chunking
@@ -228,7 +233,7 @@ pub fn forge_chunk(inner: &[u8]) -> (Digest, Vec<u8>) {
     let id = claimed_id(inner);
     let (header, aad) = chunk_header_and_aad(keys.epoch(), &id);
     let mut rng = ChaCha20Rng::from_seed([0x93; 32]);
-    let sealed = aead::seal(&self::keys().collection.data(), &mut rng, &aad, inner)
+    let sealed = aead::seal(&self::keys().file.data(), &mut rng, &aad, inner)
         .expect("fuzz inputs are far below the AEAD limit");
     (id, [&header[..], &sealed].concat())
 }
