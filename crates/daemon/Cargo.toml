@@ -34,6 +34,8 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# The in-memory world: EnginePass over a real engine (DR-134).
+oxisoft-drive-testkit = { path = "../testkit" }
 rand_chacha.workspace = true
 rand_core.workspace = true
 # test-util: paused time for the scheduling tests.

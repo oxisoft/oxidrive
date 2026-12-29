@@ -187,4 +187,31 @@ mod tests {
         };
         assert!(message.contains("disk full"), "{message}");
     }
+
+    #[tokio::test]
+    async fn resume_uploads_reaches_the_engine() {
+        use oxisoft_drive_core::{FsRules, RelPath, ServerError};
+        use oxisoft_drive_testkit::World;
+
+        // DR-134: the scheduler's resume must clear the engine's pause, or a freed server
+        // never gets the queued files.
+        let world = World::new(FsRules::default(), 0);
+        let device = world.device(0).unwrap();
+        let fs = device.fs.clone();
+        let mut pass = EnginePass::new(device.engine);
+        world.server.set_full(Some(ServerError::QuotaExceeded));
+        fs.write(&RelPath::parse("a.txt").unwrap(), b"queued");
+        assert_eq!(
+            pass.run(false).await,
+            PassOutcome::Full {
+                storage: FullStorage::Account
+            }
+        );
+        world.server.set_full(None);
+        // Space is back, but the pause holds until the scheduler resumes uploads.
+        assert!(matches!(pass.run(false).await, PassOutcome::Full { .. }));
+        pass.resume_uploads();
+        assert_eq!(pass.run(false).await, PassOutcome::Synced);
+        assert_eq!(pass.engine().full(), None);
+    }
 }
