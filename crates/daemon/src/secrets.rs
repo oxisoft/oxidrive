@@ -622,6 +622,19 @@ mod tests {
     }
 
     #[test]
+    fn file_store_reports_a_keystore_path_it_cannot_read_or_remove() {
+        // Only a missing file means "no device yet"; any other I/O error (here the path is a
+        // directory) must surface instead of looking like an empty keystore.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        std::fs::create_dir(&path).unwrap();
+        let store = FileStore::new(path.clone(), key(1));
+        assert!(matches!(store.load(), Err(SecretError::Store(_))));
+        assert!(matches!(store.clear(), Err(SecretError::Store(_))));
+        assert!(path.is_dir());
+    }
+
+    #[test]
     fn file_store_reads_its_key_from_a_key_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(KEYSTORE_FILE);

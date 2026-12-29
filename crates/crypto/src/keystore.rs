@@ -152,7 +152,9 @@ fn parse_hex(text: &str) -> Option<Zeroizing<[u8; KEY_LEN]>> {
     for (byte, pair) in out.iter_mut().zip(pairs) {
         let high = char::from(pair[0]).to_digit(16)?;
         let low = char::from(pair[1]).to_digit(16)?;
-        *byte = u8::try_from(high << 4 | low).ok()?;
+        // `+`, not `|`: the nibbles never overlap, so `|` and `^` would be the same value and an
+        // untestable mutant.
+        *byte = u8::try_from(high * 16 + low).ok()?;
     }
     Some(out)
 }
