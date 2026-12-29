@@ -262,8 +262,20 @@ after the trust check and before the head check (`Service::append`, test
   device's commit (`KeyEpochMoved`), the device fetches the new keys and retries.
   `seeds_on_sqlite` asserts the gate really refuses at least once in its 10 seeds (a no-op
   rotation hook fails it). The in-memory and HTTP backends have no gate yet.
-  Open (s9b-2): a sim device actually revoked (server refuses it, its later commits never
-  land), records after the rotation unopenable with its keys.
+  Done (s9b-2): on the real server every other sim rotation first revokes a random live
+  device (while two stay live): `ServiceServer::revoke` puts a new account-signed device list
+  (version + 1, device unlisted and named revoked). The revoked device leaves the run (no
+  edits, syncs, crashes, settling) and never gets a newer key; contents only it held that the
+  server didn't are dropped from the must-survive set. About every eighth tick it edits and
+  syncs anyway, half the time with its pre-revoke keys (it must stop at a record of a later
+  epoch, `MissingKey`, counted as blind), half the time with the current keys as if stolen,
+  so only the server's device gate (`Untrusted`) stands between it and the chain. Any commit
+  it lands fails the run, any other error fails the run, and its edits are never counted as
+  written, so a leak would fail "no foreign content". `seeds_on_sqlite` asserts at least one
+  revoke, one refused sync and one blind sync in 10 seeds. Hand mutants: a no-op revoke hook
+  fails seed 0 ("the server took 1 commits from revoked d3"); keeping the revoked device's
+  unsynced contents in the must-survive set fails a seed with "lost contents" (so that drop
+  is needed, not just permissive). Memory and HTTP backends keep no device list: no revokes.
 - mutants on the diff, as for DR-121/DR-123.
 
 ## Build order (sessions)

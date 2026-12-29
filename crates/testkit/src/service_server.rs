@@ -312,6 +312,33 @@ impl<M: MetaStore> ServiceServer<M> {
         })
     }
 
+    /// Revokes `device` as the account does (DR-124): a new device list, signed with the
+    /// account key ([`account_signing_key`]), one version up, that no longer lists the device
+    /// and names it revoked. From then on the server refuses its commits (`Untrusted`). The
+    /// key rotation that goes with a revoke is a separate [`ServiceServer::rotate_keys`].
+    ///
+    /// # Errors
+    ///
+    /// If the device isn't trusted or the service refuses the list.
+    pub fn revoke(&self, device: DeviceId) -> Result<(), SetupError> {
+        self.runtime.block_on(async {
+            let devices = self.service.devices(self.account).await.map_err(setup)?;
+            let mut list = devices.list.decode_unverified().map_err(setup)?;
+            if !list.is_trusted(&device) {
+                return Err(setup("revoking a device the list doesn't trust"));
+            }
+            let expected = list.version;
+            list.version += 1;
+            list.devices.retain(|entry| entry.device != device);
+            list.revoked.push(device);
+            let signed = Signed::sign(account_signing_key().signing_key(), &list);
+            self.service
+                .put_device_list(self.account, Some(expected), &signed, &[])
+                .await
+                .map_err(setup)
+        })
+    }
+
     /// The service, for checks such as fsck.
     #[must_use]
     pub const fn service(&self) -> &RealService<M> {

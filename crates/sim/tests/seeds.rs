@@ -162,16 +162,30 @@ fn seeds_rotate_keys_under_faults() {
 /// keys is refused with `KeyEpochMoved`, the device fetches the new keys and retries.
 #[test]
 fn seeds_on_sqlite() {
-    let mut refusals = 0;
+    let (mut refusals, mut revokes, mut revoked_refusals, mut blind) = (0, 0, 0, 0);
     for seed in 0..10 {
         match run_on(seed, CONFIG, Backend::Sqlite) {
-            Ok(summary) => refusals += summary.epoch_refusals,
+            Ok(summary) => {
+                refusals += summary.epoch_refusals;
+                revokes += summary.revokes;
+                revoked_refusals += summary.revoked_refusals;
+                blind += summary.revoked_blind;
+            }
             Err(failure) => panic!("{failure}"),
         }
     }
     assert!(
         refusals >= 1,
         "the epoch gate never refused a commit in 10 seeds"
+    );
+    assert!(revokes >= 1, "no device was revoked in 10 seeds");
+    assert!(
+        revoked_refusals >= 1,
+        "the server never refused a revoked device's sync in 10 seeds"
+    );
+    assert!(
+        blind >= 1,
+        "no revoked device met a record it can't open in 10 seeds"
     );
 }
 
