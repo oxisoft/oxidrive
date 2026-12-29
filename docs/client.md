@@ -76,10 +76,9 @@ from the platform conventions (XDG on Linux, `~/Library` on macOS, `%APPDATA%` o
 overridable with `--config` / `OXIDRIVE_CONFIG` for tests and headless setups.
 
 **Keys.** The device identity and the account/collection keys go through a small
-`SecretStore` trait in the daemon. DR-116 provides the real store (keyring / passphrase
-file, its format is Alex's decision); until it lands the daemon only has the in-memory
-store used by tests, so a signed-up device lasts one daemon run. DR-113 does not
-invent a key file.
+`SecretStore` trait in the daemon. The stores are described in "Device keystore" below:
+the OS keyring on desktops, a sealed keystore file on headless servers, and an in-memory
+store for tests.
 
 **Sync loop.** One task per folder, each owning its `Engine` (`OsFs` + `HttpServer` +
 `SqliteIndex`). A pass (`Engine::sync_once`) runs when any trigger fires:
@@ -136,5 +135,38 @@ under a kill-on-drop guard (as `server/tests/binary.rs` does) and drive it with 
 
 ## Device keystore (DR-116)
 
-Not built yet. It needs a new on-disk format and a passphrase KDF, which is a crypto and
-storage decision: the format proposal goes to Alex first (DR-116).
+A device keeps one small secret record: the account it belongs to and its device
+identity (signing and KEM keys). Account and collection keys are not stored; they come
+from the server as envelopes and are unwrapped on use. Losing the record means pairing
+again, not losing data. Design decided by Alex on 2026-12-27 (DR-116).
+
+**Desktops: the OS keyring** (Secret Service on Linux, Keychain on macOS, Credential
+Manager on Windows), one entry per device and account. Nothing on disk.
+
+**Headless servers: a sealed keystore file**, `<data dir>/oxidrive/keystore`, mode 0600 in
+a 0700 directory, written atomically (temp file, sync, rename).
+
+- The key is the **keystore key**: 256 bits from the OS CSPRNG, made by
+  `oxidrive keystore init`, which writes it to a key file (`--key-file`, else
+  `OXIDRIVE_KEYSTORE_KEY_FILE`, else `keystore.key` next to the config file; an existing
+  key file is kept unless `--replace`) and shows it **once** as 24 BIP-39 English words
+  for the admin's backup. The daemon reads the key file named by
+  `OXIDRIVE_KEYSTORE_KEY_FILE` (a systemd credential or a docker secret fits); the file
+  may hold the words, 64 hex digits or the 32 raw bytes.
+- There is no passphrase and no password hashing (no Argon2): the key already has full
+  strength, so there is nothing to stretch.
+- File format v1: `"OXKS"` (4) | version 1 (1) | nonce (24) | ciphertext | tag (16). The
+  5-byte header is the associated data. The payload is the account id (16 bytes) followed
+  by the device identity (64 bytes).
+- Errors are typed and never show key material: wrong key or a changed file
+  (`WrongKey`), a key file that holds no valid key (`BadKey`, saying whether the word
+  count, a word or the checksum is wrong), a file that is not a keystore (`Invalid`).
+
+**Post-quantum note.** BIP-39 is used only as the word encoding of the 256-bit entropy;
+its PBKDF2-HMAC-SHA512 seed step (the wallet seed path) is not used. The file key is
+BLAKE3 `derive_key` under the frozen context `"oxidrive 2026-12-29 keystore wrap key"`
+(the same construction as the recovery wrap key, with its own context so the two keys
+never coincide), and the payload is sealed with XChaCha20-Poly1305. Every primitive on
+this path is symmetric with a 256-bit key: Grover's algorithm halves that to about 128-bit
+security, which is the post-quantum target. Nothing on this path uses RSA or elliptic
+curves.
