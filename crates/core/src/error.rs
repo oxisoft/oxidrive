@@ -67,6 +67,13 @@ pub enum EngineError {
         /// The recorded sequence number.
         seq: oxisoft_drive_proto::Seq,
     },
+    /// The served device list was refused (DR-137): the remembered list stays, nothing syncs
+    /// until a later device list pass accepts a list.
+    #[error(transparent)]
+    DeviceList(#[from] crate::devices::DeviceListError),
+    /// A device list pass needs the account's verifying key (`EngineConfig::account`).
+    #[error("no account key to verify the device list with")]
+    NoAccountKey,
     /// Other devices kept committing first; try again later.
     #[error("gave up after repeated commit conflicts")]
     TooManyRetries,

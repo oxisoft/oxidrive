@@ -7,7 +7,9 @@
 
 use std::future::Future;
 
-use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, Missing, StorageSource};
+use oxisoft_drive_proto::api::{
+    AppendResult, Commits, Devices, Head, InboxItems, Missing, StorageSource,
+};
 use oxisoft_drive_proto::{
     ChunkId, CollectionId, Commit, CommitHash, DeviceId, HeadAttestation, InboxItem, InboxItemId,
     LeaseId, Name, NodeId, Seq, Signed,
@@ -247,6 +249,15 @@ pub trait HeadAttestApi: ServerApi {
     ) -> impl Future<Output = Result<Vec<Signed<HeadAttestation>>, ServerError>> + Send;
 }
 
+/// The account's device list (DR-137, `docs/device-list.md`): what a full device needs besides
+/// [`ServerApi`] to learn which devices the account trusts. The server only stores the signed
+/// list and the certificates; the answer is untrusted input for [`crate::verify_devices`].
+pub trait DevicesApi: ServerApi {
+    /// The current signed device list with the certificates of every listed device (trusted
+    /// and revoked), as the server has them (`GET /v1/devices`).
+    fn devices(&self) -> impl Future<Output = Result<Devices, ServerError>> + Send;
+}
+
 /// The claiming side of the photo inbox (DR-123, docs/photo-inbox.md): what an unlocked
 /// device needs besides [`ServerApi`] to list complete inbox items and drop them after the
 /// claim commit. Full sessions only; the locked uploader never gets this.
@@ -310,6 +321,11 @@ pub struct IndexState {
     /// The fork or withholding alarm that halted this collection (DR-136): stored so the halt
     /// survives a restart; only the user lifts it.
     pub halted: Option<crate::attest::Alarm>,
+    /// The newest account-signed device list this device accepted, with the certificate of
+    /// every device it names (DR-137, `docs/device-list.md`): a served list may only replace
+    /// it ([`crate::verify_devices`]), so a rollback to an older list is refused across
+    /// restarts. `None` until the first verified list.
+    pub devices: Option<Devices>,
 }
 
 /// What another device signed about its view of a collection (a verified head attestation,
@@ -353,6 +369,8 @@ pub struct IndexTxn {
     /// Halts the collection with this alarm (DR-136). Boxed: rare, and it would double the
     /// size of every transaction.
     pub halt: Option<Box<crate::attest::Alarm>>,
+    /// Replaces the remembered device list (DR-137). Boxed: rare, and large.
+    pub devices: Option<Box<Devices>>,
 }
 
 impl IndexTxn {
@@ -367,6 +385,7 @@ impl IndexTxn {
             && self.chain.is_empty()
             && self.attested.is_empty()
             && self.halt.is_none()
+            && self.devices.is_none()
     }
 
     /// Applies it to an in-memory state (what an index store does on disk).
@@ -394,6 +413,9 @@ impl IndexTxn {
         }
         if let Some(alarm) = &self.halt {
             state.halted = Some(**alarm);
+        }
+        if let Some(devices) = &self.devices {
+            state.devices = Some((**devices).clone());
         }
     }
 }
@@ -567,6 +589,12 @@ impl<T: HeadAttestApi> HeadAttestApi for std::sync::Arc<T> {
     }
 }
 
+impl<T: DevicesApi> DevicesApi for std::sync::Arc<T> {
+    fn devices(&self) -> impl Future<Output = Result<Devices, ServerError>> + Send {
+        (**self).devices()
+    }
+}
+
 impl<T: InboxClaimApi> InboxClaimApi for std::sync::Arc<T> {
     fn inbox_items(
         &self,
@@ -689,6 +717,45 @@ mod tests {
             alarm.halt.as_deref().copied(),
             "a later txn without one keeps it"
         );
+    }
+
+    #[test]
+    fn a_device_list_change_is_not_empty_and_replaces_the_remembered_list() {
+        use oxisoft_drive_crypto::sign::SigningKey;
+        use oxisoft_drive_proto::{AccountId, DEVICE_FORMAT, DeviceList};
+        use rand_core::SeedableRng;
+
+        let mut rng = rand_chacha::ChaCha20Rng::from_seed([5; 32]);
+        let account = AccountId::random(&mut rng);
+        let key = SigningKey::generate(&mut rng);
+        let devices = |version: u8| Devices {
+            list: Signed::sign(
+                &key,
+                &DeviceList {
+                    format: DEVICE_FORMAT,
+                    account,
+                    version: u64::from(version),
+                    devices: Vec::new(),
+                    revoked: vec![DeviceId::from_bytes([version; 16])],
+                },
+            ),
+            certificates: Vec::new(),
+        };
+        let mut state = IndexState::default();
+        let mut last = None;
+        for version in [1, 2] {
+            let served = devices(version);
+            let txn = IndexTxn {
+                devices: Some(Box::new(served.clone())),
+                ..IndexTxn::default()
+            };
+            assert!(!txn.is_empty());
+            txn.apply_to(&mut state);
+            assert_eq!(state.devices.as_ref(), Some(&served));
+            last = Some(served);
+        }
+        IndexTxn::default().apply_to(&mut state);
+        assert_eq!(state.devices, last, "a later txn without one keeps it");
     }
 
     #[test]

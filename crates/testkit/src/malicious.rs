@@ -6,13 +6,16 @@
 //! One server, two kinds of handles: [`MaliciousServer::new`] is the honest view every other
 //! device uses, [`MaliciousServer::victim`] the victim's view of the same state. Give the
 //! victim its view with [`World::set_view`](crate::World::set_view).
+//!
+//! The server can also serve the victim another account device list than the real one,
+//! e.g. the list from before a revoke ([`MaliciousServer::serve_victim_devices`], DR-137).
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use oxisoft_drive_core::{HeadAttestApi, ServerApi, ServerError};
-use oxisoft_drive_proto::api::{AppendResult, Commits, Head, Missing};
+use oxisoft_drive_core::{DevicesApi, HeadAttestApi, ServerApi, ServerError};
+use oxisoft_drive_proto::api::{AppendResult, Commits, Devices, Head, Missing};
 use oxisoft_drive_proto::{
     ChunkId, CollectionId, Commit, DeviceId, HeadAttestation, LeaseId, Seq, Signed,
 };
@@ -38,6 +41,8 @@ struct Shared {
     /// The victim's attestations reach nobody else, and it sees only its own.
     hide: AtomicBool,
     victim: Mutex<Option<DeviceId>>,
+    /// The device list the victim is served instead of the real one (DR-137).
+    victim_devices: Mutex<Option<Devices>>,
 }
 
 /// The in-memory server, honest until told to freeze or fork one victim device.
@@ -119,6 +124,16 @@ impl MaliciousServer {
     /// evidence: only the freshness age shows it).
     pub fn hide_attestations(&self, hide: bool) {
         self.shared.hide.store(hide, Ordering::SeqCst);
+    }
+
+    /// From now on the victim is served `devices` as the account's device list (e.g. the
+    /// list from before a revoke) while everyone else gets the real one; `None` ends it.
+    pub fn serve_victim_devices(&self, devices: Option<Devices>) {
+        *self
+            .shared
+            .victim_devices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = devices;
     }
 
     fn route(&self) -> Route {
@@ -240,6 +255,29 @@ impl ServerApi for MaliciousServer {
         match self.route() {
             Route::Main | Route::Frozen(_) => self.shared.main.get_chunk(collection, id).await,
             Route::Branch(branch) => branch.get_chunk(collection, id).await,
+        }
+    }
+}
+
+impl DevicesApi for MaliciousServer {
+    /// The main server's list, except for a victim given another one with
+    /// [`MaliciousServer::serve_victim_devices`].
+    fn devices(&self) -> impl Future<Output = Result<Devices, ServerError>> + Send {
+        let served = if self.is_victim {
+            self.shared
+                .victim_devices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        } else {
+            None
+        };
+        let main = self.shared.main.devices();
+        async move {
+            match served {
+                Some(devices) => Ok(devices),
+                None => main.await,
+            }
         }
     }
 }

@@ -76,6 +76,7 @@ async fn engine(prepared: &Prepared, number: usize, folder: &Path, index: &Path)
         conflict_tag: Box::new(move |_| format!("conflict d{number}")),
         is_ignored: Box::new(|_, _| false),
         brake: MassDeleteBrake::default(),
+        account: None,
     };
     Engine::open(
         OsFs::open(folder).unwrap(),

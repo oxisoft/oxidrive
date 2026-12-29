@@ -66,6 +66,16 @@ Cannot (by design):
   device still publishes its last verified head once, so the other side of a fork learns too.
   Tested by `crates/testkit/tests/malicious_server.rs` and `oxidrive-sim --scenario malicious`
   (DR-136);
+- roll back the device list: the client verifies the account-signed list itself
+  (`crates/core/src/devices.rs:80`, account key, format, certificates of every trusted and
+  revoked device), remembers the last list it accepted in the index, and refuses a lower or
+  equal version with other contents or a revoked device trusted again. The engine's device
+  pass (`crates/core/src/engine/devices.rs:64`) rebuilds the trusted map only from a verified
+  list; a refused list stops syncing (`EngineError::DeviceList`) until a pass accepts a list
+  again, across restarts. Revoked devices' keys are kept for verifying their earlier commits
+  only, never for attestations or the inbox. Tested by `crates/testkit/tests/engine_devices.rs`,
+  `crates/testkit/tests/malicious_devices.rs` and `oxidrive-sim --scenario devices` (DR-137,
+  `docs/device-list.md`);
 - make a claimed or user-deleted photo come back by replaying its inbox item: the node ID is
   derived from the item ID under the collection's ID key (`crates/proto/src/inbox.rs:362`), so
   the claimer finds the node (live or tombstone) and only deletes the item
@@ -78,11 +88,10 @@ Can today (gaps):
   ("confirmed current by another device <age> ago" in `oxidrive status`, warned after 24 h). A
   freeze or fork the other devices do attest is caught, see below (DR-136,
   `docs/head-attestations.md` §5). One device alone has nothing to compare with.
-- **roll back the device list** on the client: the engine takes a static trusted-device map
-  (`crates/core/src/engine.rs:59`); nothing on the client verifies the signed device list or
-  remembers the highest version seen, so a revoked device could be presented as trusted again.
-  The server-side check (`crates/server/src/service.rs:331`) does not help against a malicious
-  server. Ticket DR-137.
+- serve a device that never saw a revoke the genuine older device list (withholding the
+  revoke). The list is account-signed, so this is only a delay: the device follows the revoke
+  as soon as any newer list reaches it, and the freshness checks above bound how long the
+  server can keep it behind (DR-136).
 - see sizes (padded with Padmé, so to about 12% at most:
   `crates/chunking/src/object.rs:109`, records `crates/proto/src/node.rs:145`), object and
   commit counts, timing and access patterns. Accepted: inherent to a sync server. The section
@@ -126,11 +135,13 @@ leaked database does not yield usable sessions.
   under an old epoch (`KeyEpochMoved`). A signed `DeviceWipe` makes the lost device erase its
   keys, index, cache and optionally its files on next contact (`crates/core/src/wipe.rs:88`).
   The sim revokes devices mid-run and keeps the revoked one syncing with old and stolen keys.
-  **Gap left (DR-137):** `DeviceList.revoked` carries no cut-off, and clients must keep a revoked
+  Clients verify the device list themselves since DR-137 (A1 above), so a malicious server can
+  no longer present a revoked device as trusted again.
+  **Gap left (DR-143):** `DeviceList.revoked` carries no cut-off, and clients must keep a revoked
   device's verifying key so a fresh device can still verify its old commits. A malicious server
   holding a stolen device key could therefore append commits that device signs after its
-  revoke; today only the server's `Untrusted` gate stops that. Clients will reject them once
-  they verify the device list themselves and bind the revoke to a chain position (DR-137).
+  revoke; today only the server's `Untrusted` gate stops that. Binding each revoke to a chain
+  position (options in `docs/device-list.md`, "Part 2") waits on the decision in DR-143.
 - **Memory**: secret types wipe on drop and never print (`crates/crypto/src/secret.rs:1`,
   `crates/crypto/src/keys.rs:55`). `oxidrived` and `oxidrive-server` harden themselves first
   thing in `main` (`crates/harden`, DR-118): `RLIMIT_CORE` 0 on Unix, `PR_SET_DUMPABLE` 0 on
@@ -385,8 +396,9 @@ Accepted risks:
 New from this review:
 
 - DR-136: client freshness and fork detection with head attestations. Done (`docs/head-attestations.md`).
-- DR-137: client verifies the signed device list and refuses version rollback; binds each revoke
-  to a chain position so commits a revoked device signs later are refused by clients too.
+- DR-137: client verifies the signed device list and refuses version rollback. Done
+  (`docs/device-list.md`). Binding each revoke to a chain position, so commits a revoked device
+  signs later are refused by clients too, is split out: decision DR-143.
 - DR-138: index file private (0600) and deleted names wiped from disk (`secure_delete`).
 
 Already filed, confirmed by this review:
@@ -397,4 +409,4 @@ Already filed, confirmed by this review:
 - DR-121: per-folder and per-file keys (so revocation can rotate only what a device could read);
   design in `docs/node-keys.md`.
 - DR-124: remote wipe + revoke protocol, including key rotation on revoke (done; the client-side
-  revoke cut-off is part of DR-137).
+  revoke cut-off is DR-143).

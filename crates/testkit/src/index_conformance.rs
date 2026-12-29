@@ -14,10 +14,14 @@ use oxisoft_drive_core::{
 };
 use oxisoft_drive_crypto::hash::Digest;
 use oxisoft_drive_crypto::keys::FileKey;
-use oxisoft_drive_proto::api::Head;
+use oxisoft_drive_crypto::keys::{AccountKey, DeviceIdentity};
+use oxisoft_drive_crypto::sign::SigningKey;
+use oxisoft_drive_proto::api::{Devices, Head};
 use oxisoft_drive_proto::{
-    ChunkId, ChunkRef, CommitHash, ContentHash, DeviceId, Name, NodeId, RecordKey, Version,
+    AccountId, CertificateHash, ChunkId, ChunkRef, CommitHash, ContentHash, DEVICE_FORMAT,
+    DeviceCertificate, DeviceEntry, DeviceId, DeviceList, Name, NodeId, RecordKey, Signed, Version,
 };
+use rand_core::SeedableRng;
 
 /// Generates one `#[tokio::test]` per case, each on a fresh index made by `$fresh`: an async
 /// expression giving `(index, guard)`, where the guard lives until the test ends.
@@ -26,7 +30,7 @@ macro_rules! index_conformance_tests {
     ($fresh:expr) => {
         $crate::index_conformance_tests!(@cases $fresh;
             starts_empty, round_trips_every_kind, replaces_and_removes, empty_changes_nothing,
-            remembers_chain_and_attestations, remembers_the_alarm);
+            remembers_chain_and_attestations, remembers_the_alarm, remembers_the_device_list);
     };
     (@cases $fresh:expr; $($case:ident),*) => {
         $(
@@ -180,6 +184,7 @@ pub async fn round_trips_every_kind<I: IndexStore>(index: &I) {
             attested: head(1299).hash,
             ours: head(299).hash,
         })),
+        devices: Some(Box::new(device_list(3, vec![device(8)]))),
     };
     index.apply(txn.clone()).await.unwrap();
     assert_eq!(index.load().await.unwrap(), expected(&[&txn]));
@@ -297,4 +302,73 @@ pub async fn remembers_the_alarm<I: IndexStore>(index: &I) {
         assert_eq!(loaded.halted, Some(withheld));
         assert_eq!(loaded.counter, 3);
     }
+}
+
+/// An account-signed device list with one certificate (DR-137), always from the same keys.
+fn device_list(version: u64, revoked: Vec<DeviceId>) -> Devices {
+    let mut rng = rand_chacha::ChaCha20Rng::from_seed([37; 32]);
+    let account = AccountId::random(&mut rng);
+    let account_key = SigningKey::generate(&mut rng);
+    let identity = DeviceIdentity::generate(&mut rng);
+    let certificate = DeviceCertificate::new(
+        account,
+        (identity.verifying_key(), identity.kem_public_key()),
+        "läptop",
+        &AccountKey::generate(&mut rng, 0).meta(),
+        &mut rng,
+        1,
+    )
+    .unwrap();
+    let device = certificate.device;
+    let certificate = Signed::sign(&account_key, &certificate);
+    Devices {
+        list: Signed::sign(
+            &account_key,
+            &DeviceList {
+                format: DEVICE_FORMAT,
+                account,
+                version,
+                devices: vec![DeviceEntry {
+                    device,
+                    certificate: CertificateHash(certificate.hash()),
+                }],
+                revoked,
+            },
+        ),
+        certificates: vec![certificate],
+    }
+}
+
+/// The remembered device list (DR-137) round-trips byte for byte, survives unrelated
+/// transactions and is replaced by a newer one.
+pub async fn remembers_the_device_list<I: IndexStore>(index: &I) {
+    assert_eq!(index.load().await.unwrap().devices, None);
+    let first = device_list(1, Vec::new());
+    index
+        .apply(IndexTxn {
+            devices: Some(Box::new(first.clone())),
+            ..IndexTxn::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(index.load().await.unwrap().devices, Some(first.clone()));
+    index
+        .apply(IndexTxn {
+            counter: Some(5),
+            ..IndexTxn::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(index.load().await.unwrap().devices, Some(first));
+    let second = device_list(u64::from(u32::MAX) + 2, vec![device(9), device(10)]);
+    index
+        .apply(IndexTxn {
+            devices: Some(Box::new(second.clone())),
+            ..IndexTxn::default()
+        })
+        .await
+        .unwrap();
+    let loaded = index.load().await.unwrap();
+    assert_eq!(loaded.devices, Some(second));
+    assert_eq!(loaded.counter, 5);
 }

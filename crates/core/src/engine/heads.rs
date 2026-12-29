@@ -85,7 +85,7 @@ where
                     &self.server,
                     self.config.collection,
                     &self.config.keys,
-                    &self.config.trusted,
+                    &super::devices::chain_keys(&self.config.trusted, &self.revoked),
                 )
                 .await?;
             self.commit_index(txn).await?;
@@ -173,9 +173,9 @@ where
             }
         }
         commits.truncate(usize::try_from(anchor.seq).unwrap_or(usize::MAX));
-        let trusted = &self.config.trusted;
+        let keys = super::devices::chain_keys(&self.config.trusted, &self.revoked);
         let heads = backfill_chain(self.config.collection, &commits, anchor, |device| {
-            trusted.get(device).cloned()
+            keys.get(device).cloned()
         })
         .map_err(|error| match error {
             BackfillError::Chain(proto) => EngineError::Proto(proto),

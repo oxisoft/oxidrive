@@ -68,10 +68,12 @@
 //! and the server rightly takes only that device's own attestation, so the check is skipped
 //! there; a malicious server is the testkit's `malicious_server.rs`.
 
+mod devices;
 mod http;
 mod inbox;
 mod malicious;
 
+pub use devices::{DevicesSummary, run_devices};
 pub use http::HttpBackend;
 pub use inbox::{InboxSummary, run_inbox};
 pub use malicious::{Episode, MaliciousSummary, run_malicious};

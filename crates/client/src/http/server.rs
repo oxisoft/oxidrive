@@ -2,8 +2,12 @@
 
 use std::sync::Arc;
 
-use oxisoft_drive_core::{HeadAttestApi, InboxClaimApi, InboxUploadApi, ServerApi, ServerError};
-use oxisoft_drive_proto::api::{AppendResult, Commits, ErrorCode, Head, InboxItems, Missing};
+use oxisoft_drive_core::{
+    DevicesApi, HeadAttestApi, InboxClaimApi, InboxUploadApi, ServerApi, ServerError,
+};
+use oxisoft_drive_proto::api::{
+    AppendResult, Commits, Devices, ErrorCode, Head, InboxItems, Missing,
+};
 use oxisoft_drive_proto::{
     ChunkId, CollectionId, Commit, HeadAttestation, InboxItem, InboxItemId, LeaseId, Seq, Signed,
 };
@@ -195,6 +199,18 @@ impl HeadAttestApi for HttpServer {
             .with_token(|token| {
                 let session = Arc::clone(&self.session);
                 async move { session.api().attestations(&token, collection).await }
+            })
+            .await
+            .map_err(server_error)
+    }
+}
+
+impl DevicesApi for HttpServer {
+    async fn devices(&self) -> Result<Devices, ServerError> {
+        self.session
+            .with_token(|token| {
+                let session = Arc::clone(&self.session);
+                async move { session.api().devices(&token).await }
             })
             .await
             .map_err(server_error)
