@@ -356,7 +356,12 @@ private-information-retrieval or client-driven garbage collection design becomes
   ISRG, Zcash or Embark (pinned in `supply-chain/imports.lock`). The versions locked when
   cargo-vet was adopted are exempted in `supply-chain/config.toml`; a new crate or a bumped
   version fails CI until it is reviewed. The exemptions are the remaining debt: shrink them,
-  never grow them without a review.
+  never grow them without a review. DR-116 (OS keyring) added 20: the keyring-core stores
+  (open-source-cooperative, the keyring-rs maintainers), the zbus D-Bus stack (z-galaxy),
+  RustCrypto aes/cbc/block-padding/cpubits (the Secret Service transport encryption) and
+  memoffset/uds_windows; reviewed for provenance only (publisher, repository, maintainers),
+  not line by line. Crates by David Tolnay, Josh Stone, Andrew Gallant and Ashley Mannix are
+  covered by `trusted` entries, as Mozilla, ISRG and Bytecode Alliance trust them.
 - Releases (`.github/workflows/release.yml`) build on GitHub-hosted runners from the tag alone,
   with no build cache (a pull request cannot poison what a release compiles) and a lockfile
   check (`--locked`). Every archive, its CycloneDX SBOM and `SHA256SUMS` get a Sigstore-signed
