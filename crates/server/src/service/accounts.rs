@@ -321,7 +321,9 @@ where
 
     // ── devices ─────────────────────────────────────────────────────────────────────
 
-    /// The account's signed device list and the certificates of its listed devices.
+    /// The account's signed device list and the certificates of its listed devices, revoked
+    /// ones included: a fresh device needs their keys to verify the commits they signed before
+    /// the revoke (DR-137).
     ///
     /// # Errors
     ///
@@ -341,10 +343,11 @@ where
             .await?
             .into_iter()
             .filter(|certificate| {
-                listed
-                    .devices
-                    .iter()
-                    .any(|entry| entry.device == certificate.device)
+                listed.revoked.contains(&certificate.device)
+                    || listed
+                        .devices
+                        .iter()
+                        .any(|entry| entry.device == certificate.device)
             })
             .map(|certificate| decode(&certificate.signed))
             .collect::<Result<Vec<_>, _>>()?;

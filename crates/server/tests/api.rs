@@ -1051,7 +1051,14 @@ async fn devices_keys_pairing_and_recovery<M: MetaStore + 'static>(mut f: Fixtur
         .call(Method::PUT, "/v1/devices", None, Some(&by_recovery))
         .await
         .ok();
-    assert_eq!(devices.certificates.len(), 2);
+    // The two trusted devices plus the revoked one: clients keep its key (DR-137).
+    assert_eq!(devices.certificates.len(), 3);
+    assert!(
+        devices
+            .certificates
+            .iter()
+            .any(|signed| { signed.decode_unverified().unwrap().device == second.id() })
+    );
     // A list signed by anyone else gets nowhere.
     let stranger = AccountSigningKey::generate(&mut f.rng);
     let forged = PutDevices {

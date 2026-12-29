@@ -7,6 +7,7 @@
 //! tested exhaustively. An executor (next step) carries plans out.
 
 mod attest;
+mod devices;
 mod engine;
 mod error;
 mod inbox;
@@ -25,6 +26,7 @@ mod wipe;
 pub use attest::{
     Alarm, AttestInput, AttestReport, BackfillError, backfill_chain, check_attestations,
 };
+pub use devices::{DeviceListError, DevicesInput, VerifiedDevices, verify_devices};
 pub use engine::{
     ATTEST_EVERY_MS, ClaimReport, ConflictTag, Engine, EngineConfig, HeadsReport, IgnoreRule,
     InboxAuthority, SyncReport, UploadCheck,
