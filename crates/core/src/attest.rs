@@ -84,9 +84,10 @@ pub struct AttestReport {
     /// When another device last confirmed this device's head (its signing time, clamped to
     /// now): the freshness of this device's view. `None` = nobody confirmed it.
     pub confirmed_ms: Option<u64>,
-    /// Fetched attestations that are no evidence (bad signature, untrusted device, another
-    /// collection, unknown format, this device's own, older than the remembered one); for the
-    /// log only.
+    /// Fetched attestations that are garbage (bad signature, untrusted device, another
+    /// collection, unknown format); for the log only. This device's own attestations and ones
+    /// not newer than the evidence already held are expected on every healthy pass and are not
+    /// counted.
     pub dropped: usize,
 }
 
@@ -98,15 +99,34 @@ impl AttestReport {
     }
 }
 
-/// Verifies one fetched attestation; `None` if it is no evidence.
-fn verify(
+/// What one fetched attestation is worth.
+enum Fetched {
+    /// Verified evidence from another trusted device.
+    Evidence(DeviceId, Attested),
+    /// Claims to be this device's own: proves nothing about the others, and the server serves
+    /// it back on every pass, so it is skipped without counting.
+    Own,
+    /// No evidence (see [`AttestReport::dropped`]).
+    Garbage,
+}
+
+/// Verifies one fetched attestation.
+fn verify(signed: &Signed<HeadAttestation>, input: &AttestInput<'_>) -> Fetched {
+    match signed.decode_unverified() {
+        Ok(claimed) if claimed.device == input.own => Fetched::Own,
+        Ok(_) => verify_other(signed, input).map_or(Fetched::Garbage, |(device, attested)| {
+            Fetched::Evidence(device, attested)
+        }),
+        Err(_) => Fetched::Garbage,
+    }
+}
+
+/// Verifies an attestation claiming another device; `None` if it is no evidence.
+fn verify_other(
     signed: &Signed<HeadAttestation>,
     input: &AttestInput<'_>,
 ) -> Option<(DeviceId, Attested)> {
     let claimed = signed.decode_unverified().ok()?;
-    if claimed.device == input.own {
-        return None;
-    }
     let key = input
         .trusted
         .get(&claimed.device)
@@ -149,16 +169,21 @@ pub fn check_attestations(
         .collect();
     let mut fresh: BTreeMap<DeviceId, Attested> = BTreeMap::new();
     for signed in fetched {
-        let Some((device, attested)) = verify(signed, input) else {
-            report.dropped += 1;
-            continue;
+        let (device, attested) = match verify(signed, input) {
+            Fetched::Evidence(device, attested) => (device, attested),
+            Fetched::Own => continue,
+            Fetched::Garbage => {
+                report.dropped += 1;
+                continue;
+            }
         };
-        let known = newest.get(&device);
-        if known.is_none_or(|known| attested.newer_than(known)) {
+        // Not newer than what is held (remembered or fetched earlier): nothing new, not garbage.
+        if newest
+            .get(&device)
+            .is_none_or(|known| attested.newer_than(known))
+        {
             newest.insert(device, attested);
             fresh.insert(device, attested);
-        } else {
-            report.dropped += 1;
         }
     }
     report.remember = fresh.into_iter().collect();
@@ -455,14 +480,37 @@ mod tests {
             attest(&stranger, 4, h(4, 1), 900),
             Signed::sign(&w.a.key, &other_collection),
             Signed::sign(&w.a.key, &newer_format),
-            // This device's own: the server can't forge it and it proves nothing.
-            attest(&w.me, 9, h(9, 1), 900),
         ];
         let report = w.check(&fetched);
         assert_eq!(
             report,
             AttestReport {
-                dropped: 5,
+                dropped: 4,
+                ..AttestReport::default()
+            }
+        );
+    }
+
+    #[test]
+    fn own_and_already_known_attestations_are_not_counted_as_garbage() {
+        let mut w = world(5);
+        w.remembered.insert(
+            w.a.id,
+            Attested {
+                seq: 5,
+                hash: h(5, 0),
+                time_ms: 900,
+            },
+        );
+        // What a healthy pass fetches: this device's own head and a's unchanged one.
+        let report = w.check(&[
+            attest(&w.me, 5, h(5, 0), 950),
+            attest(&w.a, 5, h(5, 0), 900),
+        ]);
+        assert_eq!(
+            report,
+            AttestReport {
+                confirmed_ms: Some(900),
                 ..AttestReport::default()
             }
         );
@@ -491,7 +539,7 @@ mod tests {
         );
         // The server serves a's older statement: ignored, the remembered one still confirms.
         let report = w.check(&[attest(&w.a, 3, h(3, 0), 500)]);
-        assert_eq!(report.dropped, 1);
+        assert_eq!(report.dropped, 0);
         assert_eq!(report.remember, []);
         assert_eq!(report.confirmed_ms, Some(900));
         // And the same statement again is nothing new either.
@@ -587,9 +635,9 @@ mod tests {
         assert_eq!(report.confirmed_ms, Some(900));
         assert_eq!(report.remember.len(), 1);
         assert_eq!(report.remember[0].1.seq, 5);
-        // Order doesn't matter: the older one after the newer is dropped.
+        // Order doesn't matter: the older one after the newer is ignored (not garbage).
         let report = w.check(&[attest(&w.a, 5, h(5, 0), 900), attest(&w.a, 3, h(3, 0), 500)]);
-        assert_eq!(report.dropped, 1);
+        assert_eq!(report.dropped, 0);
         assert_eq!(report.remember[0].1.seq, 5);
     }
 

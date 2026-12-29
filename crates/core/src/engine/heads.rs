@@ -35,7 +35,8 @@ pub struct HeadsReport {
     pub refreshed: bool,
     /// Chain hashes backfilled for an index older than DR-136.
     pub backfilled: usize,
-    /// Fetched attestations that were no evidence (for the log).
+    /// Fetched attestations that were garbage (forged, untrusted, foreign); own and
+    /// already-known heads are not counted (for the log).
     pub dropped: usize,
     /// Whether this device published its head in this pass.
     pub published: bool,

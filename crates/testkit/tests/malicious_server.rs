@@ -52,9 +52,8 @@ fn an_honest_server_raises_nothing() {
                 .fs
                 .write(&path(&format!("d{number}-{round}.txt")), b"x");
             device.sync().unwrap();
-            // TODO(DR-136 s9): `dropped` also counts the device's own and already-known
-            // attestations, so the daemon warns every pass; assert 0 once fixed.
-            pass(device).unwrap();
+            // Own and already-known heads are no garbage: a healthy pass logs no warning.
+            assert_eq!(pass(device).unwrap().dropped, 0);
         }
         world.clock.advance(ATTEST_EVERY_MS);
     }
