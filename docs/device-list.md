@@ -126,4 +126,4 @@ covered by DR-136), A or B only if a later review wants a hard per-commit bindin
 certificates in `GET /v1/devices`. 3. index field + SQLite migration 0004 + memory index.
 4. `DevicesApi` + adapters. 5. engine pass: fetch, verify, persist, rebuild trusted, halt.
 6. part 2 as decided. 7. testkit malicious list server + engine tests. 8. sim fault.
-9. threat model + docs, mutants, CI, merge.
+9. threat model + docs, mutants, CI, merge. Part 2 split out to DR-143 (decision with Alex).
