@@ -6,6 +6,7 @@
 //! [`Plan`]. Every sync decision, including conflict handling, lives there, so it can be
 //! tested exhaustively. An executor (next step) carries plans out.
 
+mod attest;
 mod engine;
 mod error;
 mod inbox;
@@ -21,6 +22,9 @@ mod scan;
 mod traits;
 mod wipe;
 
+pub use attest::{
+    Alarm, AttestInput, AttestReport, BackfillError, backfill_chain, check_attestations,
+};
 pub use engine::{
     ClaimReport, ConflictTag, Engine, EngineConfig, IgnoreRule, InboxAuthority, SyncReport,
     UploadCheck,
