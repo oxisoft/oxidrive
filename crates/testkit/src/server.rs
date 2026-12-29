@@ -11,7 +11,7 @@ use oxisoft_drive_proto::{
     Seq, Signed,
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Collection {
     commits: Vec<Commit>,
     chunks: BTreeMap<[u8; 32], Vec<u8>>,
@@ -21,7 +21,7 @@ struct Collection {
     attestations: BTreeMap<DeviceId, Signed<HeadAttestation>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Inner {
     collections: BTreeMap<CollectionId, Collection>,
     next_lease: u128,
@@ -43,6 +43,16 @@ impl MemServer {
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A second server holding a copy of everything this one holds now: commits, chunks,
+    /// inbox items and attestations. The two diverge from then on (a forking server's branch,
+    /// DR-136).
+    #[must_use]
+    pub fn duplicate(&self) -> Self {
+        Self {
+            inner: Mutex::new(self.lock().clone()),
+        }
     }
 
     /// Replaces every stored chunk object with another one's (a server serving wrong data).

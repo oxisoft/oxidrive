@@ -44,6 +44,9 @@ pub struct World<S = MemServer> {
     /// Engines opened so far: every engine gets its own random stream, as real ones draw from
     /// the operating system, so a restarted engine never repeats node IDs.
     opened: std::sync::atomic::AtomicU64,
+    /// Devices that talk to another server than [`World::server`] (a malicious server's
+    /// view for one victim, DR-136), by device number; see [`World::set_view`].
+    views: std::sync::Mutex<BTreeMap<usize, Arc<Flaky<S>>>>,
 }
 
 /// One device.
@@ -82,6 +85,7 @@ impl<S: ServerApi> World<S> {
             trusted,
             epochs: std::sync::atomic::AtomicU32::new(1),
             opened: std::sync::atomic::AtomicU64::new(0),
+            views: std::sync::Mutex::default(),
         }
     }
 
@@ -123,6 +127,26 @@ impl<S: ServerApi> World<S> {
         SigningKey::generate(&mut ChaCha20Rng::from_seed([seed; 32]))
     }
 
+    /// Makes device `number` talk to `server` instead of [`World::server`] from its next
+    /// open or reopen on (with its own failure injection, returned), e.g. a malicious
+    /// server's view for one victim device (DR-136).
+    pub fn set_view(&self, number: usize, server: S) -> Arc<Flaky<S>> {
+        let view = Arc::new(Flaky::new(server));
+        self.views
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(number, Arc::clone(&view));
+        view
+    }
+
+    fn server_of(&self, number: usize) -> Arc<Flaky<S>> {
+        self.views
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&number)
+            .map_or_else(|| Arc::clone(&self.server), Arc::clone)
+    }
+
     fn engine(
         &self,
         number: usize,
@@ -147,7 +171,7 @@ impl<S: ServerApi> World<S> {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         block_on(Engine::open(
             Arc::clone(fs),
-            Arc::clone(&self.server),
+            self.server_of(number),
             Arc::clone(index),
             Arc::clone(&self.clock),
             ChaCha20Rng::seed_from_u64(instance),

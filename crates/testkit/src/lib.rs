@@ -7,6 +7,8 @@
 //!   between devices.
 //! - [`Flaky`]: failure injection in front of any server (including "applied, but the answer
 //!   was lost"), and hooks at exact moments of a sync.
+//! - [`MaliciousServer`]: the in-memory server freezing or forking one victim device, to
+//!   test the head attestation checks (DR-136).
 //! - [`MemIndex`]: a transactional index that survives a simulated crash.
 //! - [`ManualClock`]: time set by the test.
 //! - [`ServiceServer`]: the real server's rules and stores (SQLite or PostgreSQL) behind the
@@ -21,6 +23,7 @@ pub mod fs_conformance;
 pub mod http_server;
 mod index;
 pub mod index_conformance;
+mod malicious;
 mod mem_inbox;
 mod server;
 mod service_server;
@@ -36,6 +39,7 @@ pub use clock::ManualClock;
 pub use flaky::{Flaky, Hook, ServerFailure, ServerOp};
 pub use fs::{FsOp, MemFs, UserAction};
 pub use index::MemIndex;
+pub use malicious::MaliciousServer;
 pub use mem_inbox::MemInbox;
 pub use server::MemServer;
 pub use service_server::{
