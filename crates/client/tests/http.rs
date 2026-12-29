@@ -69,6 +69,9 @@ fn every_call_reaches_the_server() {
         let collections = api.collections(&token).await.unwrap();
         assert_eq!(collections.len(), 1);
         assert_eq!(collections[0].id, COLLECTION);
+        let usage = api.storage(&token).await.unwrap();
+        assert_eq!(usage.account_quota, u64::MAX);
+        assert_eq!(usage.server_bytes, None, "not an admin account");
         assert_eq!(api.head(&token, COLLECTION).await.unwrap(), None);
         assert_eq!(
             api.commits(&token, COLLECTION, 0, 10)

@@ -178,8 +178,27 @@ impl Config {
             None => database(storage.database.get_ref())
                 .map_err(|message| at.error(&storage.database, message))?,
         };
-        let (settings, maintenance_interval) =
+        let (mut settings, maintenance_interval) =
             settings(&at, &file.accounts, &file.maintenance, &file.limits)?;
+        if let Some(percent) = &storage.reserve_percent {
+            if *percent.get_ref() > 50 {
+                return Err(at.error(percent, "reserve_percent: at most 50".into()));
+            }
+            settings.reserve_percent = *percent.get_ref();
+        }
+        if let Some(min) = &storage.reserve_min {
+            settings.reserve_min = bytesize::ByteSize::from_str(min.get_ref())
+                .map(|size| size.as_u64())
+                .map_err(|error| {
+                    at.error(
+                        min,
+                        format!(
+                            "reserve_min {:?}: {error} (a size like \"1 GiB\")",
+                            min.get_ref()
+                        ),
+                    )
+                })?;
+        }
         let rates = rates(&at, file.rates)?;
         let level = file.log.level;
         tracing_subscriber::EnvFilter::try_new(level.get_ref())
@@ -375,6 +394,10 @@ struct TlsSection {
 struct StorageSection {
     data_dir: PathBuf,
     database: Spanned<String>,
+    /// Share of the volume kept free (DR-134), in percent.
+    reserve_percent: Option<Spanned<u8>>,
+    /// The least kept free, a size like `1 GiB`.
+    reserve_min: Option<Spanned<String>>,
 }
 
 #[derive(Deserialize)]

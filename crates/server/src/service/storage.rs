@@ -13,6 +13,10 @@ use crate::blob::{BlobStore, Space};
 /// How long one measurement of the volume is trusted (§4).
 pub const SPACE_CACHE_MS: u64 = 5_000;
 
+/// Quotas from here up are unlimited: the stores' signed 64-bit integers keep `u64::MAX` as
+/// `i64::MAX`.
+const UNLIMITED_STORED: u64 = i64::MAX.unsigned_abs();
+
 /// The server's volume as the service sees it: measured, less the reserve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerStorage {
@@ -160,7 +164,12 @@ where
         let server = self.server_storage().await?;
         Ok(StorageUsage {
             account_used: row.used_bytes,
-            account_quota: row.quota_bytes,
+            // The databases keep `unlimited` (u64::MAX) as i64::MAX; the wire says u64::MAX.
+            account_quota: if row.quota_bytes >= UNLIMITED_STORED {
+                u64::MAX
+            } else {
+                row.quota_bytes
+            },
             server_percent: server.map(|server| server.percent),
             server_bytes: server.filter(|_| row.admin).map(|server| ServerBytes {
                 used: server.used,

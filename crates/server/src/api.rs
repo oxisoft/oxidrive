@@ -212,6 +212,7 @@ impl<D: Deps> Api<D> {
                 put(handlers::put_inbox_chunk::<D>).layer(DefaultBodyLimit::max(object_body)),
             )
             .route("/v1/inbox/quota", get(handlers::inbox_quota::<D>))
+            .route("/v1/storage", get(handlers::storage::<D>))
             .route(
                 "/v1/collections/{collection}/inbox",
                 get(handlers::inbox_items::<D>),

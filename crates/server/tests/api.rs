@@ -24,7 +24,8 @@ use oxisoft_drive_proto::api::{
     AccountCreated, AppendCommit, AppendResult, Challenge, ChallengeRequest, CollectionInfo,
     CreateAccount, CreateCollection, Devices, ErrorBody, ErrorCode, Event, Head, Keys, MacBytes,
     Missing, MissingRequest, PairingApproval, PairingCreated, PairingRequest, PairingState,
-    PatchCollection, PutDevices, PutKeys, Recovery, ServerInfo, Session, SessionRequest,
+    PatchCollection, PutDevices, PutKeys, Recovery, ServerBytes, ServerInfo, Session,
+    SessionRequest, StorageUsage,
 };
 use oxisoft_drive_proto::{
     AccountId, CertificateHash, ChunkId, ChunkRef, CollectionId, Commit, CommitDraft, ContentHash,
@@ -33,7 +34,7 @@ use oxisoft_drive_proto::{
     NodeRecord, RecordContext, Signed, Version, auth_message,
 };
 use oxisoft_drive_server::{
-    Api, ApiConfig, Clock, MemBlobStore, RateLimits, Service, ServiceError, Settings, With,
+    Api, ApiConfig, Clock, MemBlobStore, RateLimits, Service, ServiceError, Settings, Space, With,
 };
 use oxisoft_drive_server_store::MetaStore;
 use rand_chacha::ChaCha20Rng;
@@ -158,6 +159,7 @@ fn envelope(
 /// A server in process, reached through its router.
 struct Fixture<M: MetaStore + 'static> {
     api: TestApi<M>,
+    blobs: Arc<MemBlobStore>,
     clock: TestClock,
     rng: ChaCha20Rng,
     _guard: Box<dyn std::any::Any + Send>,
@@ -199,9 +201,10 @@ impl<M: MetaStore + 'static> Fixture<M> {
         settings: Settings,
     ) -> Self {
         let clock = TestClock(Arc::new(AtomicU64::new(10 * DAY_MS)));
+        let blobs = Arc::new(MemBlobStore::new());
         let service = Service::new(
             store,
-            Arc::new(MemBlobStore::new()),
+            Arc::clone(&blobs),
             clock.clone(),
             ChaCha20Rng::seed_from_u64(1),
             settings,
@@ -216,6 +219,7 @@ impl<M: MetaStore + 'static> Fixture<M> {
         );
         Self {
             api,
+            blobs,
             clock,
             rng: ChaCha20Rng::seed_from_u64(2),
             _guard: guard,
@@ -1969,6 +1973,56 @@ async fn photo_inbox<M: MetaStore + 'static>(mut f: Fixture<M>) {
     assert_eq!(reply.code(), ErrorCode::NotFound);
 }
 
+/// `GET /v1/storage` (DR-134): a device session only, the server percentage for everyone,
+/// its bytes for admin accounts.
+async fn storage_usage<M: MetaStore + 'static>(mut f: Fixture<M>) {
+    let mut device = f.new_device();
+    let account = f.create_account(&device).await;
+    assert_eq!(
+        f.get("/v1/storage", None).await.code(),
+        ErrorCode::Unauthorized
+    );
+    f.sign_in(&mut device).await;
+    let token = device.token.clone();
+    // No volume to measure: the account's numbers only.
+    let usage: StorageUsage = f.get("/v1/storage", token.as_deref()).await.ok();
+    assert_eq!(
+        usage,
+        StorageUsage {
+            account_used: 0,
+            account_quota: u64::MAX,
+            server_percent: None,
+            server_bytes: None,
+        }
+    );
+    // 10 GiB volume, 2% reserve (1 GiB minimum wins): 5.3 of 9 usable GiB used = 59%.
+    let gib = 1_u64 << 30;
+    f.blobs.set_space(Some(Space {
+        total: 10 * gib,
+        available: 10 * gib - 5 * gib - gib / 3,
+    }));
+    f.advance(10_000);
+    let usage: StorageUsage = f.get("/v1/storage", token.as_deref()).await.ok();
+    assert_eq!((usage.server_percent, usage.server_bytes), (Some(59), None));
+    f.api.service().set_admin(account.id, true).await.unwrap();
+    let usage: StorageUsage = f.get("/v1/storage", token.as_deref()).await.ok();
+    assert_eq!(
+        usage.server_bytes,
+        Some(ServerBytes {
+            used: 5 * gib + gib / 3,
+            usable: 9 * gib,
+            total: 10 * gib,
+        })
+    );
+    // A failed measurement is a server error, not a made-up number.
+    f.blobs.fail_next(oxisoft_drive_server::BlobOp::Space);
+    f.advance(10_000);
+    assert_eq!(
+        f.get("/v1/storage", token.as_deref()).await.code(),
+        ErrorCode::Internal
+    );
+}
+
 fn tight_limits() -> (RateLimits, Settings) {
     let limits = RateLimits {
         info_per_minute: 2,
@@ -2010,6 +2064,10 @@ macro_rules! scenarios {
         #[tokio::test]
         async fn photo_inbox() {
             super::photo_inbox($fixture(Default::default(), Default::default()).await).await;
+        }
+        #[tokio::test]
+        async fn storage_usage() {
+            super::storage_usage($fixture(Default::default(), Default::default()).await).await;
         }
         #[tokio::test]
         async fn remote_wipe() {

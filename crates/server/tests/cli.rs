@@ -173,6 +173,42 @@ fn new_account(id: AccountId, signing: &AccountSigningKey) -> NewAccount {
 const ALICE: AccountId = AccountId::from_bytes([0xab; 16]);
 const BOB: AccountId = AccountId::from_bytes([0xac; 16]);
 
+/// `user admin` (DR-134): the flag shows in both lists and is cleared again.
+fn admin_flag(server: &Server) {
+    let rows: serde_json::Value =
+        serde_json::from_str(&server.run(&["user", "list", "--json"]).out).unwrap();
+    assert_eq!(rows[0]["admin"], false);
+    let on = server.run(&["user", "admin", "ab", "on"]);
+    ok(&on);
+    assert!(on.out.contains("admin: on"), "{}", on.out);
+    let listed = server.run(&["user", "list"]);
+    assert!(
+        listed
+            .out
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("active admin  1"),
+        "{}",
+        listed.out
+    );
+    let rows: serde_json::Value =
+        serde_json::from_str(&server.run(&["user", "list", "--json"]).out).unwrap();
+    assert_eq!(
+        (rows[0]["admin"].clone(), rows[1]["admin"].clone()),
+        (true.into(), false.into())
+    );
+    let off = server.run(&["user", "admin", "ab", "off"]);
+    ok(&off);
+    assert!(off.out.contains("admin: off"), "{}", off.out);
+    let rows: serde_json::Value =
+        serde_json::from_str(&server.run(&["user", "list", "--json"]).out).unwrap();
+    assert_eq!(rows[0]["admin"], false);
+    let maybe = server.run(&["user", "admin", "ab", "maybe"]);
+    assert_eq!(maybe.code, ExitCode::from(2), "a usage error");
+    assert!(maybe.err.contains("on, off"), "{}", maybe.err);
+}
+
 /// Invites, accounts and every user command, against `store` (the server's database).
 async fn users<S: MetaStore>(server: &Server, store: &S) {
     let invite = invite_alice(server);
@@ -242,6 +278,8 @@ async fn users<S: MetaStore>(server: &Server, store: &S) {
     failed(&bad);
     assert!(bad.err.contains("500 GB"), "{}", bad.err);
     ok(&server.run(&["user", "quota", "ab", "unlimited"]));
+
+    admin_flag(server);
 
     // Deleting: only a disabled account, and only when confirmed.
     let active = server.run(&["user", "delete", "ab", "--yes"]);

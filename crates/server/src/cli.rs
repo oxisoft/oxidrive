@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use oxisoft_drive_proto::AccountId;
 use oxisoft_drive_server_postgres::PostgresStore;
 use oxisoft_drive_server_sqlite::SqliteStore;
@@ -122,6 +122,13 @@ pub enum UserCommand {
         /// A size like `500 GB`, or `unlimited`.
         size: String,
     },
+    /// Marks an account as admin (it sees the server's storage in bytes) or not.
+    Admin {
+        /// The account ID, or a unique start of it.
+        id: String,
+        /// `on` or `off`.
+        state: Switch,
+    },
     /// Deletes a disabled account; its data is freed.
     Delete {
         /// The account ID, or a unique start of it.
@@ -130,6 +137,15 @@ pub enum UserCommand {
         #[arg(long)]
         yes: bool,
     },
+}
+
+/// `on` or `off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Switch {
+    /// Turned on.
+    On,
+    /// Turned off.
+    Off,
 }
 
 /// `config …`
@@ -501,6 +517,17 @@ async fn user<M: MetaStore + 'static>(
             service.set_quota(id, quota).await?;
             writeln!(out, "account {} quota: {}", hex(id.as_bytes()), size(quota))?;
         }
+        UserCommand::Admin { id, state } => {
+            let id = find_account(&accounts, &id)?;
+            let admin = state == Switch::On;
+            service.set_admin(id, admin).await?;
+            writeln!(
+                out,
+                "account {} admin: {}",
+                hex(id.as_bytes()),
+                if admin { "on" } else { "off" }
+            )?;
+        }
         UserCommand::Delete { id, yes } => {
             let id = find_account(&accounts, &id)?;
             if !yes {
@@ -546,6 +573,7 @@ fn list_users(
                     "id": hex(account.id.as_bytes()),
                     "label": account.label,
                     "status": status_name(account.status),
+                    "admin": account.admin,
                     "devices": summary.devices,
                     "used_bytes": account.used_bytes,
                     "quota_bytes": (account.quota_bytes < UNLIMITED).then_some(account.quota_bytes),
@@ -569,7 +597,11 @@ fn list_users(
         rows.push([
             hex(account.id.as_bytes()),
             account.label.clone(),
-            status_name(account.status).to_owned(),
+            if account.admin {
+                format!("{} admin", status_name(account.status))
+            } else {
+                status_name(account.status).to_owned()
+            },
             summary.devices.to_string(),
             format!(
                 "{} / {}",

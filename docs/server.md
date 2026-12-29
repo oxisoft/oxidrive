@@ -28,6 +28,8 @@ trusted_proxies = ["127.0.0.1"]        # whose X-Forwarded-For names the client
 [storage]
 data_dir = "/var/lib/oxidrive"         # objects/ and, with SQLite, meta.sqlite
 database = "sqlite"                    # or a postgres:// URL
+reserve_percent = 2                    # kept free on the data volume; uploads stop there
+reserve_min = "1 GiB"                  # the reserve is the larger of the two
 
 [accounts]
 default_quota = "unlimited"            # or a size, like "500 GB"
@@ -152,6 +154,7 @@ itself. Every command opens the database directly and works while the server run
 oxidrive-server invite create --label "Alice" --expires 7d   # prints a one-time code
 oxidrive-server user list                                    # --json for scripts
 oxidrive-server user quota 3f2a "500 GB"                     # or "unlimited"
+oxidrive-server user admin 3f2a on                           # sees server storage in bytes
 oxidrive-server user disable 3f2a                            # signs its devices out at once
 oxidrive-server user enable 3f2a
 oxidrive-server user delete 3f2a                             # only a disabled account

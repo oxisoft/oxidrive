@@ -20,7 +20,8 @@ use oxisoft_drive_proto::api::{
     Commits, CreateAccount, CreateCollection, Devices, ErrorCode, Event, Head, InboxChunkStored,
     InboxItems, InboxListing, InboxQuota, Keys, Missing, MissingRequest, PROTOCOL_VERSION,
     PairingApproval, PairingCreated, PairingRequest, PairingState, PatchCollection, PutDevices,
-    PutKeys, PutWipe, Recovery, ServerInfo, Session, SessionRequest, WipeAnswer, WipeRequest,
+    PutKeys, PutWipe, Recovery, ServerInfo, Session, SessionRequest, StorageUsage, WipeAnswer,
+    WipeRequest,
 };
 use oxisoft_drive_proto::{
     AccountId, ChunkId, CollectionId, DeviceId, HeadAttestation, InboxGrant, InboxItem,
@@ -516,6 +517,14 @@ pub(crate) async fn inbox_quota<D: Deps>(
     Ok(Cbor(InboxQuota {
         bytes_left: api.service.inbox_quota(caller).await?,
     }))
+}
+
+/// How full the account and the server are (DR-134): bytes of the server for admin accounts.
+pub(crate) async fn storage<D: Deps>(
+    State(api): ApiState<D>,
+    Authed(caller): Authed,
+) -> Result<Cbor<StorageUsage>> {
+    Ok(Cbor(api.service.storage_usage(caller.account).await?))
 }
 
 /// Complete items, oldest first; `?after_ms=T&after_item=ID` continues after a listed item,

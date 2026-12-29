@@ -106,6 +106,22 @@ where
             })
     }
 
+    /// Marks an account as admin or not (DR-134): an admin account sees the server's storage
+    /// in bytes. It grants nothing else.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::NotFound`].
+    pub async fn set_admin(&self, id: AccountId, admin: bool) -> Result<(), ServiceError> {
+        self.meta
+            .set_admin(id, admin)
+            .await
+            .map_err(|error| match error {
+                StoreError::NotFound => ServiceError::NotFound,
+                other => other.into(),
+            })
+    }
+
     /// Deletes a disabled account (J7): its collections go to the trash with no retention,
     /// so the next garbage collections free its data.
     ///

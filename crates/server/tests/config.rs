@@ -90,6 +90,8 @@ key = '{}'
 [storage]
 data_dir = "/srv/drive"
 database = "postgres://drive@db/drive"
+reserve_percent = 5
+reserve_min = "10 GiB"
 
 [accounts]
 default_quota = "500 GB"
@@ -144,6 +146,8 @@ device_per_minute = 6
     assert_eq!(settings.session_ms, 30 * 60_000);
     assert_eq!(settings.challenge_ms, 30_000);
     assert_eq!(settings.pairing_ms, 5 * 60_000);
+    assert_eq!(settings.reserve_percent, 5);
+    assert_eq!(settings.reserve_min, 10 << 30);
     assert_eq!(
         config.rates,
         RateLimits {
@@ -243,6 +247,18 @@ fn mistakes_are_refused_at_their_line() {
             "database = \"sqlite\"\nextra = 1",
             9,
             "unknown field",
+        ),
+        (
+            "database = \"sqlite\"",
+            "database = \"sqlite\"\nreserve_percent = 51",
+            9,
+            "at most 50",
+        ),
+        (
+            "database = \"sqlite\"",
+            "database = \"sqlite\"\nreserve_min = \"plenty\"",
+            9,
+            "1 GiB",
         ),
     ];
     for (from, to, line, needle) in cases {
