@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT devices FROM device_list WHERE one = 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "devices",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "device_list",
+            "name": "devices"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "afc2c3b4ac94e682e949dde96eabd91616ab2268f65180e1405d877a7daa9f07"
+}

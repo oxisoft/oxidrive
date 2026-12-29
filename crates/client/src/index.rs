@@ -130,6 +130,13 @@ impl SqliteIndex {
             );
         }
         loaded.halted = load_alarm(&mut connection).await?;
+        loaded.devices = sqlx::query_scalar!("SELECT devices FROM device_list WHERE one = 1")
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(index_error)?
+            .map(|bytes| minicbor::decode(&bytes))
+            .transpose()
+            .map_err(index_error)?;
         Ok(loaded)
     }
 
@@ -201,6 +208,17 @@ impl SqliteIndex {
                 .map_err(index_error)?;
         }
         put_chain_and_attestations(&mut tx, &txn).await?;
+        if let Some(devices) = &txn.devices {
+            let bytes = minicbor::to_vec(&**devices).map_err(index_error)?;
+            sqlx::query!(
+                "INSERT INTO device_list (one, devices) VALUES (1, ?)
+                 ON CONFLICT (one) DO UPDATE SET devices = excluded.devices",
+                bytes
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(index_error)?;
+        }
         tx.commit().await.map_err(index_error)
     }
 }
