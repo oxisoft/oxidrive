@@ -19,6 +19,9 @@
 //!   backoff and no retry storm; the engine keeps the uploads queued. They are let through
 //!   again ([`Pass::resume_uploads`]) on [`Trigger::StorageFreed`] or after [`FULL_RECHECK`]
 //!   in case an event was missed; a still-full server then costs one refused request.
+//! - Halted ([`PassOutcome::Halted`], DR-136): the server serves a different chain than another
+//!   trusted device signed. Not a failure either (no backoff): the engine refuses to sync until
+//!   the user resumes, the periodic passes keep the status current. Warned once per episode.
 
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,7 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use crate::ipc::{FolderState, FullStorage};
+use crate::ipc::{FolderState, FullStorage, HaltAlarm};
 
 /// Time between passes when nothing happens.
 pub const PERIODIC: Duration = Duration::from_mins(10);
@@ -58,6 +61,8 @@ pub enum PassOutcome {
         /// Which storage is full.
         storage: FullStorage,
     },
+    /// The collection is halted: the server forked or withholds (DR-136).
+    Halted(HaltAlarm),
 }
 
 /// One sync of one folder.
@@ -67,6 +72,12 @@ pub trait Pass: Send {
 
     /// Lets the next pass try uploading file content again after [`PassOutcome::Full`].
     fn resume_uploads(&mut self) {}
+
+    /// When another trusted device last confirmed this folder's head, in seconds since the
+    /// Unix epoch (DR-136 freshness), as of the last pass.
+    fn confirmed(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Why a folder should sync.
@@ -96,6 +107,8 @@ pub struct FolderView {
     pub state: FolderState,
     /// When the last pass succeeded, in seconds since the Unix epoch.
     pub last_sync: Option<u64>,
+    /// When another trusted device last confirmed the head, in seconds since the Unix epoch.
+    pub confirmed: Option<u64>,
 }
 
 impl Default for FolderView {
@@ -103,6 +116,7 @@ impl Default for FolderView {
         Self {
             state: FolderState::Idle,
             last_sync: None,
+            confirmed: None,
         }
     }
 }
@@ -285,6 +299,12 @@ pub async fn run_folder<P: Pass>(
             }
         };
         record(&mut plan, outcome, &view, &mut jitter);
+        let confirmed = pass.confirmed();
+        view.send_if_modified(|v| {
+            let changed = v.confirmed != confirmed;
+            v.confirmed = confirmed;
+            changed
+        });
         // Collect what came in during the pass: one more pass covers all of it.
         while let Ok(trigger) = triggers.try_recv() {
             plan.apply(trigger);
@@ -342,6 +362,20 @@ fn record(
                 v.state = FolderState::Full { storage };
                 v.last_sync = Some(now_secs());
             });
+        }
+        PassOutcome::Halted(alarm) => {
+            // Not an error to retry: only the user can resume a halted collection.
+            plan.backoff = None;
+            plan.retry_at = None;
+            let first = !matches!(view.borrow().state, FolderState::Halted { .. });
+            if first {
+                // Once per episode: the hook for the desktop notifier.
+                tracing::error!(
+                    ?alarm,
+                    "sync halted: the server serves a different chain than another device signed"
+                );
+            }
+            view.send_modify(|v| v.state = FolderState::Halted { alarm });
         }
         PassOutcome::Failed(error) => {
             let backoff = next_backoff(plan.backoff);
@@ -402,6 +436,10 @@ mod tests {
 
         fn resume_uploads(&mut self) {
             self.resumes.lock().unwrap().push(Instant::now());
+        }
+
+        fn confirmed(&self) -> Option<u64> {
+            Some(u64::try_from(self.calls.lock().unwrap().len()).unwrap())
         }
     }
 
@@ -498,6 +536,36 @@ mod tests {
         assert_eq!(calls.len(), 2, "one extra pass, not three");
         // No overlap: the second pass starts after the first one ended.
         assert!(calls[1].0 >= calls[0].0 + Duration::from_secs(5));
+        rig.stop.send(true).unwrap();
+        rig.task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_halt_waits_for_the_user_without_backoff_and_shows_freshness() {
+        // DR-136: a halted collection isn't retried with backoff; the periodic pass keeps
+        // the status current, and the view carries the pass's freshness.
+        let alarm = HaltAlarm::Withheld {
+            device: "ab".into(),
+            seq: 4,
+            ours: Some(2),
+        };
+        let halted = || PassOutcome::Halted(alarm.clone());
+        let fake = Fake::scripted([halted(), halted(), halted()]);
+        let rig = rig(&fake);
+        settle().await;
+        assert_eq!(
+            rig.view.borrow().state,
+            FolderState::Halted {
+                alarm: alarm.clone()
+            }
+        );
+        assert_eq!(rig.view.borrow().confirmed, Some(1));
+        assert_eq!(rig.view.borrow().last_sync, None, "a halt is no sync");
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        assert_eq!(fake.calls().len(), 1, "no backoff retries while halted");
+        tokio::time::sleep(PERIODIC_OFFLINE).await;
+        assert_eq!(fake.calls().len(), 2, "the periodic pass still runs");
+        assert_eq!(rig.view.borrow().confirmed, Some(2));
         rig.stop.send(true).unwrap();
         rig.task.await.unwrap();
     }

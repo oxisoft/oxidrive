@@ -6,7 +6,8 @@
 //! what the scheduler and `oxidrive status` need (docs/client.md, "Sync loop").
 
 use oxisoft_drive_core::{
-    Clock, Engine, EngineError, FileSystem, IndexStore, Pause, ServerApi, SyncReport,
+    Clock, Engine, EngineError, FileSystem, HeadAttestApi, HeadsReport, IndexStore, Pause,
+    SyncReport,
 };
 use oxisoft_drive_crypto::CryptoRng;
 
@@ -21,7 +22,9 @@ use crate::schedule::{Pass, PassOutcome};
 ///   message that says what to check; the backoff keeps the retries rare.
 /// - Storage full (the engine paused content uploads, the rest synced) becomes
 ///   [`PassOutcome::Full`]: no retries, the scheduler resumes the uploads later.
-/// - Any engine error is a failure with its message.
+/// - A halted collection (DR-136 fork or withholding alarm) becomes [`PassOutcome::Halted`]
+///   with the evidence: no retries, only the user can resume it.
+/// - Any other engine error is a failure with its message.
 #[must_use]
 pub fn outcome(result: &Result<SyncReport, EngineError>) -> PassOutcome {
     match result {
@@ -42,7 +45,37 @@ pub fn outcome(result: &Result<SyncReport, EngineError>) -> PassOutcome {
                 PassOutcome::Failed(format!("the remote folder tree is malformed: {error:?}"))
             }
         },
+        Err(EngineError::Halted(alarm)) => PassOutcome::Halted((*alarm).into()),
         Err(error) => PassOutcome::Failed(error.to_string()),
+    }
+}
+
+/// Folds the attestation pass that follows a sync into the sync's outcome: a halt wins, any
+/// other attestation failure is logged and leaves the outcome alone (the files did sync; the
+/// freshness age then simply grows, design section 5).
+#[must_use]
+pub fn with_heads(outcome: PassOutcome, heads: &Result<HeadsReport, EngineError>) -> PassOutcome {
+    match heads {
+        Err(EngineError::Halted(alarm)) => PassOutcome::Halted((*alarm).into()),
+        Err(error) => {
+            tracing::warn!(%error, "head attestation check failed");
+            outcome
+        }
+        Ok(report) => {
+            if let Some(error) = &report.publish_error {
+                tracing::info!(
+                    ?error,
+                    "publishing the head attestation failed, retried next pass"
+                );
+            }
+            if report.dropped > 0 {
+                tracing::warn!(
+                    dropped = report.dropped,
+                    "the server sent head attestations that are no evidence"
+                );
+            }
+            outcome
+        }
     }
 }
 
@@ -50,13 +83,18 @@ pub fn outcome(result: &Result<SyncReport, EngineError>) -> PassOutcome {
 #[derive(Debug)]
 pub struct EnginePass<F, S, I, C, R> {
     engine: Engine<F, S, I, C, R>,
+    /// The last freshness the attestation pass reported, in seconds since the Unix epoch.
+    confirmed: Option<u64>,
 }
 
 impl<F, S, I, C, R> EnginePass<F, S, I, C, R> {
     /// Wraps an opened engine.
     #[must_use]
     pub const fn new(engine: Engine<F, S, I, C, R>) -> Self {
-        Self { engine }
+        Self {
+            engine,
+            confirmed: None,
+        }
     }
 
     /// The engine (for inspection and tests).
@@ -69,14 +107,23 @@ impl<F, S, I, C, R> EnginePass<F, S, I, C, R> {
 impl<F, S, I, C, R> Pass for EnginePass<F, S, I, C, R>
 where
     F: FileSystem,
-    S: ServerApi,
+    S: HeadAttestApi,
     I: IndexStore,
     C: Clock,
     R: CryptoRng + Send + Sync,
 {
     async fn run(&mut self, allow_mass_delete: bool) -> PassOutcome {
         let result = self.engine.sync_once(allow_mass_delete).await;
-        let outcome = outcome(&result);
+        let mut outcome = outcome(&result);
+        // Check the other devices' signed heads after every pass that reached the server, so a
+        // freeze or fork shows up within one pass (DR-136, docs/head-attestations.md).
+        if matches!(outcome, PassOutcome::Synced | PassOutcome::Full { .. }) {
+            let heads = self.engine.attest_pass().await;
+            if let Ok(report) = &heads {
+                self.confirmed = report.confirmed_ms.map(|ms| ms / 1000);
+            }
+            outcome = with_heads(outcome, &heads);
+        }
         match &outcome {
             PassOutcome::Synced => {
                 if let Ok(report) = &result {
@@ -99,12 +146,17 @@ where
             PassOutcome::Full { storage } => {
                 tracing::info!(?storage, "pass done, uploads paused: storage full");
             }
+            PassOutcome::Halted(alarm) => tracing::warn!(?alarm, "collection halted"),
         }
         outcome
     }
 
     fn resume_uploads(&mut self) {
         self.engine.resume_uploads();
+    }
+
+    fn confirmed(&self) -> Option<u64> {
+        self.confirmed
     }
 }
 
@@ -213,5 +265,119 @@ mod tests {
         pass.resume_uploads();
         assert_eq!(pass.run(false).await, PassOutcome::Synced);
         assert_eq!(pass.engine().full(), None);
+    }
+
+    #[test]
+    fn a_halt_is_halted_with_the_evidence_not_failed() {
+        use oxisoft_drive_core::Alarm;
+        use oxisoft_drive_proto::{CommitHash, DeviceId};
+
+        use crate::ipc::HaltAlarm;
+
+        let id = |number| {
+            DeviceId::from_key(
+                &oxisoft_drive_testkit::World::<oxisoft_drive_testkit::MemServer>::signing_key(
+                    number,
+                )
+                .verifying_key(),
+            )
+        };
+        let alarm = Alarm::Withheld {
+            device: id(7),
+            seq: 5,
+            ours: Some(3),
+        };
+        let halted = PassOutcome::Halted(HaltAlarm::Withheld {
+            device: crate::config::encode_hex(id(7).as_bytes()),
+            seq: 5,
+            ours: Some(3),
+        });
+        assert_eq!(outcome(&Err(EngineError::Halted(alarm))), halted);
+        // The attestation pass after a sync: a halt wins over the sync's outcome ...
+        assert_eq!(
+            with_heads(PassOutcome::Synced, &Err(EngineError::Halted(alarm))),
+            halted
+        );
+        let fork = Alarm::Fork {
+            device: id(1),
+            seq: 2,
+            attested: CommitHash(oxisoft_drive_crypto::hash::hash(b"a")),
+            ours: CommitHash(oxisoft_drive_crypto::hash::hash(b"b")),
+        };
+        let PassOutcome::Halted(HaltAlarm::Fork {
+            device,
+            seq,
+            attested,
+            ours,
+        }) = with_heads(PassOutcome::Synced, &Err(EngineError::Halted(fork)))
+        else {
+            panic!("expected a fork");
+        };
+        assert_eq!(device, crate::config::encode_hex(id(1).as_bytes()));
+        assert_eq!((device.len(), seq), (32, 2));
+        assert_eq!(attested.len(), 64);
+        assert_ne!(attested, ours);
+        // ... any other attestation failure leaves the files' outcome alone.
+        let full = PassOutcome::Full {
+            storage: FullStorage::Server,
+        };
+        let offline = Err(EngineError::Fs(FsError::Io("offline".to_owned())));
+        assert_eq!(with_heads(full.clone(), &offline), full);
+        assert_eq!(
+            with_heads(PassOutcome::Synced, &Ok(HeadsReport::default())),
+            PassOutcome::Synced
+        );
+    }
+
+    #[tokio::test]
+    async fn every_pass_checks_the_heads_reports_freshness_and_halts_on_a_fork() {
+        use oxisoft_drive_core::{Clock as _, FsRules, HeadAttestApi as _, RelPath};
+        use oxisoft_drive_proto::{CommitHash, DEVICE_FORMAT, DeviceId, HeadAttestation, Signed};
+        use oxisoft_drive_testkit::{COLLECTION, MemServer, World};
+
+        use crate::ipc::HaltAlarm;
+
+        // DR-136: the daemon's pass runs the attestation pass after the sync.
+        let world = World::new(FsRules::default(), 1);
+        let a = world.device(0).unwrap();
+        let b = world.device(1).unwrap();
+        a.fs.write(&RelPath::parse("a.txt").unwrap(), b"one");
+        let mut a = EnginePass::new(a.engine);
+        let mut b = EnginePass::new(b.engine);
+        assert_eq!(a.run(false).await, PassOutcome::Synced);
+        assert_eq!(a.confirmed(), None, "nobody confirmed a's head yet");
+        assert_eq!(b.run(false).await, PassOutcome::Synced);
+        let now = world.clock.now_ms();
+        assert_eq!(
+            b.confirmed(),
+            Some(now / 1000),
+            "a published after its pass"
+        );
+        // Device b's key signs a different hash at seq 1: the server forked a and b.
+        let key = World::<MemServer>::signing_key(1);
+        let forged = Signed::sign(
+            &key,
+            &HeadAttestation {
+                format: DEVICE_FORMAT,
+                collection: COLLECTION,
+                seq: 1,
+                hash: CommitHash(oxisoft_drive_crypto::hash::hash(b"other chain")),
+                device: DeviceId::from_key(&key.verifying_key()),
+                time_ms: now + 1,
+            },
+        );
+        world
+            .server
+            .inner()
+            .attest(COLLECTION, &forged)
+            .await
+            .unwrap();
+        let halted = a.run(false).await;
+        assert!(
+            matches!(&halted, PassOutcome::Halted(HaltAlarm::Fork { seq: 1, .. })),
+            "{halted:?}"
+        );
+        // It stays halted: the next pass refuses before syncing anything.
+        assert_eq!(a.run(false).await, halted);
     }
 }

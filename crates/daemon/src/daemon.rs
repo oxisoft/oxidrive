@@ -113,6 +113,7 @@ impl Daemon {
                     collection: crate::config::encode_hex(folder.collection.as_bytes()),
                     state: FolderState::Idle,
                     last_sync: None,
+                    confirmed: None,
                 })
                 .collect(),
         }

@@ -125,6 +125,10 @@ pub struct FolderStatus {
     pub state: FolderState,
     /// When the last pass succeeded, in seconds since the Unix epoch.
     pub last_sync: Option<u64>,
+    /// When another trusted device last signed that this folder's head is current, in
+    /// seconds since the Unix epoch (DR-136 freshness); `None` = nobody did yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<u64>,
 }
 
 /// What a folder is doing.
@@ -153,6 +157,63 @@ pub enum FolderState {
         /// Which storage is full.
         storage: FullStorage,
     },
+    /// Syncing stopped because the server serves this device a different chain than another
+    /// trusted device signed for (DR-136, docs/head-attestations.md section 4). Files on disk
+    /// stay as they are; the halt survives restarts.
+    Halted {
+        /// The evidence.
+        alarm: HaltAlarm,
+    },
+}
+
+/// The evidence behind [`FolderState::Halted`], in hex for the user and for JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HaltAlarm {
+    /// Another device signed a different hash at a sequence number this device verified.
+    Fork {
+        /// The attesting device, in hex.
+        device: String,
+        /// The sequence number both chains have.
+        seq: u64,
+        /// The hash the other device signed, in hex.
+        attested: String,
+        /// The hash this device verified, in hex.
+        ours: String,
+    },
+    /// Another device signed a head the server doesn't serve this device.
+    Withheld {
+        /// The attesting device, in hex.
+        device: String,
+        /// The sequence number it signed.
+        seq: u64,
+        /// This device's head (`None` = no commits yet).
+        ours: Option<u64>,
+    },
+}
+
+impl From<oxisoft_drive_core::Alarm> for HaltAlarm {
+    fn from(alarm: oxisoft_drive_core::Alarm) -> Self {
+        use crate::config::encode_hex;
+        match alarm {
+            oxisoft_drive_core::Alarm::Fork {
+                device,
+                seq,
+                attested,
+                ours,
+            } => Self::Fork {
+                device: encode_hex(device.as_bytes()),
+                seq,
+                attested: encode_hex(attested.0.as_bytes()),
+                ours: encode_hex(ours.0.as_bytes()),
+            },
+            oxisoft_drive_core::Alarm::Withheld { device, seq, ours } => Self::Withheld {
+                device: encode_hex(device.as_bytes()),
+                seq,
+                ours,
+            },
+        }
+    }
 }
 
 /// Which storage refused an upload.
@@ -360,6 +421,7 @@ mod tests {
                         error: "offline".into(),
                     },
                     last_sync: Some(1),
+                    confirmed: Some(2),
                 }],
             }),
             Response::Status(Status {
@@ -372,6 +434,24 @@ mod tests {
                         storage: FullStorage::Server,
                     },
                     last_sync: None,
+                    confirmed: None,
+                }],
+            }),
+            Response::Status(Status {
+                server: None,
+                connected: false,
+                folders: vec![FolderStatus {
+                    path: "/c".into(),
+                    collection: "02".into(),
+                    state: FolderState::Halted {
+                        alarm: HaltAlarm::Withheld {
+                            device: "ab".into(),
+                            seq: 3,
+                            ours: Some(2),
+                        },
+                    },
+                    last_sync: None,
+                    confirmed: None,
                 }],
             }),
             Response::Status(Status::default()),

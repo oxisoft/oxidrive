@@ -13,7 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 
 use crate::config::Paths;
-use crate::ipc::{self, FolderState, FullStorage, Request, Response, Status};
+use crate::ipc::{
+    self, FolderState, FolderStatus, FullStorage, HaltAlarm, Request, Response, Status,
+};
 use crate::socket;
 
 /// oxidrive: controls the background sync daemon `oxidrived`.
@@ -300,14 +302,61 @@ fn write_status(status: &Status, now: u64, out: &mut dyn Write) -> io::Result<()
             FolderState::Full {
                 storage: FullStorage::Server,
             } => "uploads paused: the server's disk is full (tell the server admin)".to_owned(),
+            FolderState::Halted { alarm } => halted(alarm),
         };
         let last = folder.last_sync.map_or_else(
             || "never synced".to_owned(),
             |at| format!("last sync {}", ago(now.saturating_sub(at))),
         );
         writeln!(out, "  {}  {state}, {last}", folder.path.display())?;
+        if let Some(line) = freshness(folder, now) {
+            writeln!(out, "    {line}")?;
+        }
     }
     Ok(())
+}
+
+/// How long another device's signed head may be old, while this device syncs, before
+/// `oxidrive status` warns that the server may be freezing this device's view (DR-136).
+const STALE_AFTER: u64 = 24 * 3600;
+
+fn halted(alarm: &HaltAlarm) -> String {
+    let short = |hex: &str| hex.get(..16).unwrap_or(hex).to_owned();
+    match alarm {
+        HaltAlarm::Fork {
+            device,
+            seq,
+            attested,
+            ours,
+        } => format!(
+            "HALTED: the server forked this folder: device {} signed commit {seq} as {}, this \
+             device has {} (check the server before resuming)",
+            short(device),
+            short(attested),
+            short(ours)
+        ),
+        HaltAlarm::Withheld { device, seq, ours } => format!(
+            "HALTED: the server withholds commits: device {} signed head {seq}, the server serves \
+             this device only {} (check the server before resuming)",
+            short(device),
+            ours.map_or_else(|| "none".to_owned(), |seq| seq.to_string())
+        ),
+    }
+}
+
+/// The freshness line: when another device last confirmed this folder's head, and a warning
+/// when that is over [`STALE_AFTER`] old although this device synced within the last hour.
+fn freshness(folder: &FolderStatus, now: u64) -> Option<String> {
+    let at = folder.confirmed?;
+    let age = now.saturating_sub(at);
+    let mut line = format!("confirmed current by another device {}", ago(age));
+    let syncing = folder
+        .last_sync
+        .is_some_and(|last| now.saturating_sub(last) < 3600);
+    if age > STALE_AFTER && syncing {
+        line.push_str(" (warning: the server may be hiding other devices' changes)");
+    }
+    Some(line)
 }
 
 fn ago(secs: u64) -> String {
@@ -328,7 +377,6 @@ fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::FolderStatus;
 
     fn parse(args: &[&str]) -> Command {
         Cli::try_parse_from(std::iter::once("oxidrive").chain(args.iter().copied()))
@@ -462,6 +510,7 @@ mod tests {
             collection: "00".repeat(16),
             state,
             last_sync,
+            confirmed: None,
         };
         let status = Status {
             server: Some("https://d.example".to_owned()),
@@ -574,5 +623,85 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "Sync { folder: Some(\"/home/me/Docs\"), allow_mass_delete: false }\n"
         );
+    }
+
+    #[test]
+    fn status_shows_a_halt_and_the_freshness() {
+        // DR-136: the evidence of a halt, and how long ago another device confirmed the head.
+        let folder = |path: &str, state, last_sync, confirmed| FolderStatus {
+            path: PathBuf::from(path),
+            collection: "00".repeat(16),
+            state,
+            last_sync,
+            confirmed,
+        };
+        let now = 200_000;
+        let status = Status {
+            server: Some("https://d.example".to_owned()),
+            connected: true,
+            folders: vec![
+                folder("/a", FolderState::Idle, Some(now - 10), Some(now - 120)),
+                // Synced recently, nobody confirmed for over a day: warn.
+                folder(
+                    "/b",
+                    FolderState::Idle,
+                    Some(now - 10),
+                    Some(now - STALE_AFTER - 1),
+                ),
+                // Old confirmation, but this device was offline too: no warning.
+                folder(
+                    "/c",
+                    FolderState::Idle,
+                    Some(now - 7200),
+                    Some(now - STALE_AFTER - 1),
+                ),
+                folder(
+                    "/d",
+                    FolderState::Halted {
+                        alarm: HaltAlarm::Fork {
+                            device: "ab".repeat(16),
+                            seq: 7,
+                            attested: "cd".repeat(32),
+                            ours: "ef".repeat(32),
+                        },
+                    },
+                    Some(now - 10),
+                    None,
+                ),
+                folder(
+                    "/e",
+                    FolderState::Halted {
+                        alarm: HaltAlarm::Withheld {
+                            device: "12".repeat(16),
+                            seq: 9,
+                            ours: None,
+                        },
+                    },
+                    None,
+                    None,
+                ),
+            ],
+        };
+        let mut out = Vec::new();
+        write_status(&status, now, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            "server: https://d.example (connected)\nfolders:\n  /a  idle, last sync 10 s ago\n    \
+             confirmed current by another device 2 min ago\n  /b  idle, last sync 10 s ago\n    \
+             confirmed current by another device 1 days ago (warning: the server may be hiding \
+             other devices' changes)\n  /c  idle, last sync 2 h ago\n    confirmed current by \
+             another device 1 days ago\n  /d  HALTED: the server forked this folder: device \
+             abababababababab signed commit 7 as cdcdcdcdcdcdcdcd, this device has \
+             efefefefefefefef (check the server before resuming), last sync 10 s ago\n  /e  \
+             HALTED: the server withholds commits: device 1212121212121212 signed head 9, the \
+             server serves this device only none (check the server before resuming), never \
+             synced\n"
+        );
+        let (_, json, _) = printed(&Response::Status(status.clone()), true);
+        assert_eq!(serde_json::from_str::<Status>(&json).unwrap(), status);
+        // A confirmation exactly at the limit is not stale yet.
+        let edge = folder("/f", FolderState::Idle, Some(now), Some(now - STALE_AFTER));
+        assert!(!freshness(&edge, now).unwrap().contains("warning"));
     }
 }
