@@ -1647,6 +1647,44 @@ async fn remote_wipe_store_and_fetch() {
         Err(ServiceError::Unauthorized)
     );
 
+    // A nonce the server never issued, properly signed, while a real challenge is pending.
+    let challenge = f.service.challenge(lost).await.unwrap();
+    let mut forged = challenge.nonce;
+    forged[0] ^= 1;
+    assert_eq!(
+        f.service
+            .fetch_wipe(lost, &forged, &answer(&f, 1, lost, &forged), origin)
+            .await,
+        Err(ServiceError::Unauthorized)
+    );
+    // A challenge at its own expiry instant is refused; one millisecond earlier it works.
+    let challenge = f.service.challenge(lost).await.unwrap();
+    f.advance(Settings::default().challenge_ms);
+    assert_eq!(
+        f.service
+            .fetch_wipe(
+                lost,
+                &challenge.nonce,
+                &answer(&f, 1, lost, &challenge.nonce),
+                origin
+            )
+            .await,
+        Err(ServiceError::Unauthorized)
+    );
+    let challenge = f.service.challenge(lost).await.unwrap();
+    f.advance(Settings::default().challenge_ms - 1);
+    assert!(
+        f.service
+            .fetch_wipe(
+                lost,
+                &challenge.nonce,
+                &answer(&f, 1, lost, &challenge.nonce),
+                origin
+            )
+            .await
+            .is_ok()
+    );
+
     // A newer list (device 2 joins): the stored order keeps its own list and still verifies.
     let v3 = f.list(3, &[f.certificate(0), f.certificate(2)], &[1]);
     f.service

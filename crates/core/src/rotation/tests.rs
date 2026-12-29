@@ -328,3 +328,21 @@ fn the_last_epoch_cannot_rotate() {
         RotationError::EpochExhausted(u32::MAX)
     );
 }
+
+#[test]
+fn debug_shows_counts_never_key_material() {
+    let mut w = world(7);
+    let keys = w.rotate().unwrap();
+    // Exact text: only the epoch, counts and the list version, so a log line can never
+    // carry the new account key, a collection key or a wrapped envelope.
+    assert_eq!(
+        format!("{keys:?}"),
+        format!(
+            "RotatedKeys {{ epoch: {:?}, envelopes: {}, collections: {}, for_list: {}, .. }}",
+            keys.request.epoch,
+            keys.request.envelopes.len(),
+            keys.collection_keys.len(),
+            keys.for_list,
+        )
+    );
+}
