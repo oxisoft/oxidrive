@@ -109,8 +109,8 @@ learns it.
 - `ServerError` gets `QuotaExceeded` and `StorageFull` (mapped before the >= 500 rule, so they
   are never `Unavailable`).
 - The upload pass stops at the first such error and reports `Outcome::Full { source }`. Local
-  changes stay in the queue (index unchanged, nothing dropped); downloads, deletes and remote
-  changes keep syncing.
+  changes stay in the queue (index unchanged, nothing dropped); downloads, deletes, new folders,
+  moves and renames of unchanged files (no chunk to send) and remote changes keep syncing.
 - No backoff retries while full. Uploads resume when a `Storage` event shows the value under
   100, after a local delete was committed, or on a slow re-check (`GET /v1/storage` every
   10 minutes) in case an event was missed.

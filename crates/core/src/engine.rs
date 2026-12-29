@@ -16,7 +16,7 @@ use oxisoft_drive_crypto::CryptoRng;
 use oxisoft_drive_crypto::hash::KeyedHasher;
 use oxisoft_drive_crypto::keys::FileKey;
 use oxisoft_drive_crypto::sign::{SigningKey, VerifyingKey};
-use oxisoft_drive_proto::api::{AppendResult, Head};
+use oxisoft_drive_proto::api::{AppendResult, Head, StorageSource};
 use oxisoft_drive_proto::{
     ChunkId, ChunkRef, CollectionId, Commit, CommitDraft, ContentHash, DeviceId, FileInfo,
     NODE_FORMAT, Name, NodeId, NodeKind, NodePayload, NodeRecord, RecordContext, RecordKey,
@@ -106,6 +106,11 @@ pub struct SyncReport {
     pub commits: usize,
     /// Races lost to other devices before succeeding.
     pub retries: usize,
+    /// Set while uploads of file content are paused because the account or the server is
+    /// full (`docs/storage-usage.md` §5): those files stay queued (counted in `deferred`),
+    /// everything else keeps syncing. Cleared by [`Engine::resume_uploads`] or a committed
+    /// local delete.
+    pub full: Option<StorageSource>,
 }
 
 /// A record prepared for a commit, sealed per batch.
@@ -142,6 +147,8 @@ pub struct Engine<F, S, I, C, R> {
     config: EngineConfig,
     state: IndexState,
     remote: RemoteState,
+    /// Uploads of file content are paused: the account or the server is full.
+    full: Option<StorageSource>,
 }
 
 impl<F, S, I, C, R> fmt::Debug for Engine<F, S, I, C, R> {
@@ -189,7 +196,21 @@ where
             config,
             state,
             remote,
+            full: None,
         })
+    }
+
+    /// Which storage is full while uploads of file content are paused (`None`: not paused).
+    #[must_use]
+    pub const fn full(&self) -> Option<StorageSource> {
+        self.full
+    }
+
+    /// Lets the next sync try uploading file content again: the caller learnt that space came
+    /// back (a `Storage` event under 100, a slow re-check of `GET /v1/storage`). A server
+    /// that is still full only costs one refused request; the pause then starts again.
+    pub fn resume_uploads(&mut self) {
+        self.full = None;
     }
 
     /// The last synced state (for inspection and tests).
@@ -226,7 +247,10 @@ where
     /// Any failure of the traits or of verification. The index stays consistent: completed
     /// steps are recorded, the rest is planned again next time.
     pub async fn sync_once(&mut self, allow_mass_delete: bool) -> Result<SyncReport, EngineError> {
-        let result = self.sync_attempts(allow_mass_delete).await;
+        let mut result = self.sync_attempts(allow_mass_delete).await;
+        if let Ok(report) = &mut result {
+            report.full = self.full;
+        }
         if result.is_err() {
             // The state in memory may be ahead of the index (a transaction failed after the
             // state it records was taken in): continue from the index, as after a restart.
@@ -390,11 +414,19 @@ where
             )
         });
         report.deferred = self.run_local(&local, &mut run).await?;
-        let prepared = self.prepare_uploads(&uploads, &mut run).await?;
+        let prepared = self.prepare_uploads(&uploads, &mut run, report).await?;
         let prepared_count = prepared.len();
         let pending = self.keep_consistent(prepared);
         report.deferred += prepared_count - pending.len();
-        self.commit_uploads(pending, report).await
+        let deletes = pending
+            .iter()
+            .any(|item| matches!(item.payload.kind, NodeKind::Deleted));
+        let done = self.commit_uploads(pending, report).await?;
+        if done && deletes {
+            // A local delete may have freed space: try the queued uploads again next time.
+            self.full = None;
+        }
+        Ok(done)
     }
 
     // ── local steps ────────────────────────────────────────────────────────────────
@@ -891,6 +923,7 @@ where
         &mut self,
         steps: &[&Step],
         run: &mut Run,
+        report: &mut SyncReport,
     ) -> Result<Vec<Pending>, EngineError> {
         let mut pending = Vec::new();
         for step in steps {
@@ -932,11 +965,26 @@ where
                     self.node_key(node, true),
                 ),
                 Some(FsEntry::File(stat)) => {
+                    if self.full.is_some() && !self.same_content(node, &stat) {
+                        // Uploads of new content are paused: the file stays queued (index
+                        // unchanged). A move or rename of unchanged content sends no chunk.
+                        report.deferred += 1;
+                        continue;
+                    }
                     // The file's key comes first: its chunks are sealed under it (DR-121).
                     let (key, key_gen) = self.node_key(node, false);
-                    let Some((info, stat)) =
-                        self.upload_content(&path, stat, &key.to_file_key()).await?
-                    else {
+                    let uploaded = match self.upload_content(&path, stat, &key.to_file_key()).await
+                    {
+                        Err(EngineError::Server(error)) if error.full().is_some() => {
+                            // Full: stop sending content for this pass and the next ones,
+                            // no retries; the rest of the plan still runs.
+                            self.full = error.full();
+                            report.deferred += 1;
+                            continue;
+                        }
+                        other => other?,
+                    };
+                    let Some((info, stat)) = uploaded else {
                         continue;
                     };
                     let content = info.content_hash;
@@ -1009,6 +1057,15 @@ where
         // A key made now is as new as the current epoch: a node created after a rotation is
         // not stale (DR-124, `node_rotation_pending`).
         (key, self.config.keys.current().epoch())
+    }
+
+    /// Whether `stat` is the file `node` had at the last sync (size and time): its chunks are
+    /// on the server already.
+    fn same_content(&self, node: NodeId, stat: &Stat) -> bool {
+        self.state.base.get(&node).is_some_and(|entry| {
+            matches!(&entry.kind, BaseKind::File { stat: base, .. }
+                if base.size == stat.size && base.mtime_ms == stat.mtime_ms)
+        })
     }
 
     /// The tombstone record for a node deleted locally.

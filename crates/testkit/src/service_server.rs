@@ -367,6 +367,8 @@ fn server_error(error: ServiceError) -> ServerError {
     match error {
         ServiceError::NotFound => ServerError::NotFound,
         ServiceError::KeyEpochMoved(_) => ServerError::KeyEpochMoved,
+        ServiceError::QuotaExceeded => ServerError::QuotaExceeded,
+        ServiceError::StorageFull => ServerError::StorageFull,
         ServiceError::Store(error) => ServerError::Unavailable(error.to_string()),
         ServiceError::Blob(error) => ServerError::Unavailable(error.to_string()),
         other => ServerError::Rejected(other.to_string()),

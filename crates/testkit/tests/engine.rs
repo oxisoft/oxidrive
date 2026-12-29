@@ -592,3 +592,92 @@ fn a_rotation_waits_for_a_pending_remote_edit_to_download() {
     b.sync().unwrap();
     assert_eq!(b.tree(), a.tree());
 }
+
+#[test]
+fn a_full_server_pauses_uploads_keeps_them_queued_and_resumes() {
+    use oxisoft_drive_core::ServerError;
+    use oxisoft_drive_proto::api::StorageSource;
+
+    // DR-134: a full account pauses content uploads without retries; the rest syncs.
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("old.txt"), b"old");
+    a.sync().unwrap();
+    b.sync().unwrap();
+
+    world.server.set_full(Some(ServerError::QuotaExceeded));
+    let mut big = vec![0; 5_000];
+    ChaCha20Rng::from_seed([9; 32]).fill_bytes(&mut big);
+    a.fs.write(&path("dir/big.bin"), &big);
+    a.fs.write(&path("small.txt"), b"queued too");
+    let report = a.sync().unwrap();
+    assert_eq!(report.full, Some(StorageSource::Account), "{report:?}");
+    assert_eq!(report.deferred, 2, "{report:?}");
+    assert_eq!(a.engine.full(), Some(StorageSource::Account));
+    // The new folder (no content) went through; the files did not.
+    b.sync().unwrap();
+    assert!(b.fs.content(&path("dir/big.bin")).is_none());
+    assert!(b.tree().contains_key(&path("dir")), "{:?}", b.tree());
+
+    // While full: no request storm, downloads and other changes still sync.
+    let requests = |world: &World| {
+        world.server.calls(ServerOp::Missing) + world.server.calls(ServerOp::PutChunk)
+    };
+    b.fs.move_entry(&path("old.txt"), &path("renamed.txt"));
+    b.sync().unwrap();
+    let before = requests(&world);
+    for _ in 0..3 {
+        let report = a.sync().unwrap();
+        assert_eq!(report.full, Some(StorageSource::Account));
+    }
+    assert_eq!(requests(&world), before, "uploads retried while full");
+    assert_eq!(a.fs.content(&path("renamed.txt")).unwrap(), b"old");
+    assert_eq!(a.fs.content(&path("dir/big.bin")).unwrap(), big);
+    // A rename of unchanged content needs no chunk and still goes through.
+    a.fs.move_entry(&path("renamed.txt"), &path("dir/moved.txt"));
+    assert_eq!(a.sync().unwrap().deferred, 2);
+    b.sync().unwrap();
+    assert_eq!(b.fs.content(&path("dir/moved.txt")).unwrap(), b"old");
+    let before = requests(&world);
+
+    // A resume while still full costs one refusal and pauses again.
+    a.engine.resume_uploads();
+    let report = a.sync().unwrap();
+    assert_eq!(report.full, Some(StorageSource::Account));
+    assert!(requests(&world) - before <= 2);
+
+    // Space comes back (now as a full server, then freed): everything converges.
+    world.server.set_full(Some(ServerError::StorageFull));
+    a.engine.resume_uploads();
+    assert_eq!(a.sync().unwrap().full, Some(StorageSource::Server));
+    world.server.set_full(None);
+    a.engine.resume_uploads();
+    let report = a.sync().unwrap();
+    assert_eq!(report.full, None, "{report:?}");
+    assert_eq!(report.deferred, 0, "{report:?}");
+    b.sync().unwrap();
+    assert_eq!(b.tree(), a.tree());
+    assert_eq!(b.fs.content(&path("dir/big.bin")).unwrap(), big);
+}
+
+#[test]
+fn a_committed_local_delete_lifts_the_upload_pause() {
+    use oxisoft_drive_core::ServerError;
+    use oxisoft_drive_proto::api::StorageSource;
+
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    a.fs.write(&path("old.txt"), b"old");
+    a.sync().unwrap();
+    world.server.set_full(Some(ServerError::QuotaExceeded));
+    a.fs.write(&path("new.txt"), b"new");
+    assert_eq!(a.sync().unwrap().full, Some(StorageSource::Account));
+    a.fs.remove(&path("old.txt"));
+    // The delete commits even while full; it may have freed space, so the pause lifts.
+    let report = a.sync().unwrap();
+    assert_eq!(report.full, None, "{report:?}");
+    assert_eq!(report.deferred, 1, "{report:?}");
+    // Still full: the next sync tries once and pauses again.
+    assert_eq!(a.sync().unwrap().full, Some(StorageSource::Account));
+}

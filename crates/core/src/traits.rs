@@ -7,7 +7,7 @@
 
 use std::future::Future;
 
-use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, Missing};
+use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, Missing, StorageSource};
 use oxisoft_drive_proto::{
     ChunkId, CollectionId, Commit, InboxItem, InboxItemId, LeaseId, Name, NodeId, Seq, Signed,
 };
@@ -157,6 +157,26 @@ pub enum ServerError {
     /// envelopes and rewrite the commit under the newest epoch before trying again.
     #[error("collection key epoch moved on")]
     KeyEpochMoved,
+    /// The account's quota is used up: no new content is taken until space is freed
+    /// (`docs/storage-usage.md` §5). Not a failure to retry soon.
+    #[error("account quota exceeded")]
+    QuotaExceeded,
+    /// The server's volume reached its reserve: no new content is taken until space comes
+    /// back (`docs/storage-usage.md` §5). Not a failure to retry soon.
+    #[error("server storage full")]
+    StorageFull,
+}
+
+impl ServerError {
+    /// Which storage is full, if this error says so: uploads pause instead of retrying.
+    #[must_use]
+    pub const fn full(&self) -> Option<StorageSource> {
+        match self {
+            Self::QuotaExceeded => Some(StorageSource::Account),
+            Self::StorageFull => Some(StorageSource::Server),
+            _ => None,
+        }
+    }
 }
 
 /// The server's view of one collection (server API §5, §6).

@@ -65,6 +65,7 @@ struct State {
     fail_at: Option<(usize, ServerFailure)>,
     fail_call: Option<(ServerOp, usize, ServerFailure)>,
     hook_at: Option<(usize, PendingHook)>,
+    full: Option<ServerError>,
 }
 
 /// A server whose requests fail on demand.
@@ -123,6 +124,18 @@ impl<S> Flaky<S> {
         let mut state = self.lock();
         let at = state.operations + count;
         state.hook_at = Some((at, PendingHook(hook)));
+    }
+
+    /// Makes the server full until `None` (DR-134): `missing` is refused with `full` when any
+    /// chunk is missing and every `put_chunk` is refused, as the real server does for a full
+    /// account ([`ServerError::QuotaExceeded`]) or volume ([`ServerError::StorageFull`]).
+    /// Commits, downloads and deletes keep working.
+    pub fn set_full(&self, full: Option<ServerError>) {
+        self.lock().full = full;
+    }
+
+    fn full(&self) -> Option<ServerError> {
+        self.lock().full.clone()
     }
 
     /// Cancels every injected failure and hook that hasn't fired.
@@ -246,11 +259,16 @@ impl<S: ServerApi> ServerApi for Flaky<S> {
         ids: Vec<ChunkId>,
     ) -> impl Future<Output = Result<Missing, ServerError>> + Send {
         let failed = self.failure(ServerOp::Missing).is_some();
+        let full = self.full();
         async move {
             if failed {
                 return Err(unavailable());
             }
-            self.inner.missing(collection, ids).await
+            let missing = self.inner.missing(collection, ids).await?;
+            match full {
+                Some(full) if !missing.ids.is_empty() => Err(full),
+                _ => Ok(missing),
+            }
         }
     }
 
@@ -262,7 +280,11 @@ impl<S: ServerApi> ServerApi for Flaky<S> {
         object: Vec<u8>,
     ) -> impl Future<Output = Result<(), ServerError>> + Send {
         let failure = self.failure(ServerOp::PutChunk);
+        let full = self.full();
         async move {
+            if let Some(full) = full {
+                return Err(full);
+            }
             match failure {
                 Some(
                     ServerFailure::Unavailable | ServerFailure::Conflict | ServerFailure::WrongHead,
