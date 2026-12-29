@@ -173,6 +173,42 @@ fn new_account(id: AccountId, signing: &AccountSigningKey) -> NewAccount {
 const ALICE: AccountId = AccountId::from_bytes([0xab; 16]);
 const BOB: AccountId = AccountId::from_bytes([0xac; 16]);
 
+/// `user admin` (DR-134): the flag shows in both lists and is cleared again.
+fn admin_flag(server: &Server) {
+    let rows: serde_json::Value =
+        serde_json::from_str(&server.run(&["user", "list", "--json"]).out).unwrap();
+    assert_eq!(rows[0]["admin"], false);
+    let on = server.run(&["user", "admin", "ab", "on"]);
+    ok(&on);
+    assert!(on.out.contains("admin: on"), "{}", on.out);
+    let listed = server.run(&["user", "list"]);
+    assert!(
+        listed
+            .out
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("active admin  1"),
+        "{}",
+        listed.out
+    );
+    let rows: serde_json::Value =
+        serde_json::from_str(&server.run(&["user", "list", "--json"]).out).unwrap();
+    assert_eq!(
+        (rows[0]["admin"].clone(), rows[1]["admin"].clone()),
+        (true.into(), false.into())
+    );
+    let off = server.run(&["user", "admin", "ab", "off"]);
+    ok(&off);
+    assert!(off.out.contains("admin: off"), "{}", off.out);
+    let rows: serde_json::Value =
+        serde_json::from_str(&server.run(&["user", "list", "--json"]).out).unwrap();
+    assert_eq!(rows[0]["admin"], false);
+    let maybe = server.run(&["user", "admin", "ab", "maybe"]);
+    assert_eq!(maybe.code, ExitCode::from(2), "a usage error");
+    assert!(maybe.err.contains("on, off"), "{}", maybe.err);
+}
+
 /// Invites, accounts and every user command, against `store` (the server's database).
 async fn users<S: MetaStore>(server: &Server, store: &S) {
     let invite = invite_alice(server);
@@ -243,6 +279,8 @@ async fn users<S: MetaStore>(server: &Server, store: &S) {
     assert!(bad.err.contains("500 GB"), "{}", bad.err);
     ok(&server.run(&["user", "quota", "ab", "unlimited"]));
 
+    admin_flag(server);
+
     // Deleting: only a disabled account, and only when confirmed.
     let active = server.run(&["user", "delete", "ab", "--yes"]);
     failed(&active);
@@ -294,7 +332,12 @@ async fn maintenance<S: MetaStore>(server: &Server, store: &S) {
     assert_eq!(json["deleted_chunks"], 0);
     let clean = server.run(&["fsck"]);
     ok(&clean);
-    assert_eq!(clean.out, "clean\n");
+    // DR-134: a storage line for the real volume of the temp dir, then the verdict.
+    let lines: Vec<&str> = clean.out.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", clean.out);
+    assert!(lines[0].starts_with("storage: "), "{}", clean.out);
+    assert!(lines[0].contains("% of usable ("), "{}", clean.out);
+    assert_eq!(lines[1], "clean");
 
     let (signing, _, _) = signed_list(ALICE, 3);
     store
@@ -330,6 +373,11 @@ async fn maintenance<S: MetaStore>(server: &Server, store: &S) {
         serde_json::from_str(&server.run(&["fsck", "--json"]).out).unwrap();
     assert_eq!(json["clean"], false);
     assert_eq!(json["orphan_objects"].as_array().unwrap().len(), 1);
+    assert!(
+        json["storage"]["percent"].as_u64().unwrap() <= 100,
+        "{json}"
+    );
+    assert!(json["storage"]["usable"].as_u64().unwrap() > 0, "{json}");
 
     // Not while a server runs.
     store.beat("serve", now_ms()).await.unwrap();
@@ -343,7 +391,14 @@ async fn maintenance<S: MetaStore>(server: &Server, store: &S) {
     store.stop_beat("serve").await.unwrap();
     let removed = server.run(&["fsck", "--remove-orphans"]);
     ok(&removed);
-    assert_eq!(removed.out, "orphan objects removed: 1\nclean\n");
+    assert!(
+        removed
+            .out
+            .starts_with("orphan objects removed: 1\nstorage: "),
+        "{}",
+        removed.out
+    );
+    assert!(removed.out.ends_with("\nclean\n"), "{}", removed.out);
     assert_eq!(
         objects.size(&orphan).await,
         Err(oxisoft_drive_server::BlobError::NotFound)

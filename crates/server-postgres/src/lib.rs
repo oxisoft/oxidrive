@@ -153,6 +153,7 @@ fn account_row(
     label: String,
     quota_bytes: i64,
     used_bytes: i64,
+    admin: bool,
     created_ms: i64,
 ) -> Result<AccountRow, StoreError> {
     Ok(AccountRow {
@@ -163,6 +164,7 @@ fn account_row(
         label,
         quota_bytes: uint(quota_bytes)?,
         used_bytes: uint(used_bytes)?,
+        admin,
         created_ms: uint(created_ms)?,
     })
 }
@@ -420,7 +422,7 @@ impl MetaStore for PostgresStore {
         let key = id.as_bytes().as_slice();
         let row = sqlx::query!(
             "SELECT signing_key, kem_key, status, deleted_ms, label, quota_bytes, used_bytes,
-                    created_ms
+                    admin, created_ms
              FROM accounts WHERE id = $1",
             key
         )
@@ -437,6 +439,7 @@ impl MetaStore for PostgresStore {
                 row.label,
                 row.quota_bytes,
                 row.used_bytes,
+                row.admin,
                 row.created_ms,
             )
         })
@@ -446,7 +449,7 @@ impl MetaStore for PostgresStore {
     async fn accounts(&self) -> Result<Vec<AccountRow>, StoreError> {
         let rows = sqlx::query!(
             "SELECT id, signing_key, kem_key, status, deleted_ms, label, quota_bytes, used_bytes,
-                    created_ms
+                    admin, created_ms
              FROM accounts ORDER BY id"
         )
         .fetch_all(&self.pool)
@@ -463,6 +466,7 @@ impl MetaStore for PostgresStore {
                     row.label,
                     row.quota_bytes,
                     row.used_bytes,
+                    row.admin,
                     row.created_ms,
                 )
             })
@@ -516,6 +520,19 @@ impl MetaStore for PostgresStore {
         .await
         .map_err(backend)?
         .rows_affected();
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn set_admin(&self, id: AccountId, admin: bool) -> Result<(), StoreError> {
+        let key = id.as_bytes().as_slice();
+        let changed = sqlx::query!("UPDATE accounts SET admin = $1 WHERE id = $2", admin, key)
+            .execute(&self.pool)
+            .await
+            .map_err(backend)?
+            .rows_affected();
         if changed == 0 {
             return Err(StoreError::NotFound);
         }

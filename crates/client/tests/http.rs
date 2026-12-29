@@ -69,6 +69,9 @@ fn every_call_reaches_the_server() {
         let collections = api.collections(&token).await.unwrap();
         assert_eq!(collections.len(), 1);
         assert_eq!(collections[0].id, COLLECTION);
+        let usage = api.storage(&token).await.unwrap();
+        assert_eq!(usage.account_quota, u64::MAX);
+        assert_eq!(usage.server_bytes, None, "not an admin account");
         assert_eq!(api.head(&token, COLLECTION).await.unwrap(), None);
         assert_eq!(
             api.commits(&token, COLLECTION, 0, 10)
@@ -580,11 +583,21 @@ fn the_event_socket_follows_tls_and_reports_losing_the_server() {
     });
 }
 
+/// The next notice, skipping storage levels: the test server keeps its blobs on the host's
+/// disk, so a runner disk over 80% full greets every socket with a Storage event (DR-134).
 async fn notice(events: &mut Events) -> Notice {
-    tokio::time::timeout(Duration::from_secs(10), events.next())
-        .await
-        .expect("a notice within 10 s")
-        .expect("the socket task is running")
+    loop {
+        let notice = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("a notice within 10 s")
+            .expect("the socket task is running");
+        if !matches!(
+            notice,
+            Notice::Event(oxisoft_drive_proto::api::Event::Storage { .. })
+        ) {
+            return notice;
+        }
+    }
 }
 
 #[test]

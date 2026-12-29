@@ -20,7 +20,8 @@ use oxisoft_drive_proto::api::{
     Commits, CreateAccount, CreateCollection, Devices, ErrorCode, Event, Head, InboxChunkStored,
     InboxItems, InboxListing, InboxQuota, Keys, Missing, MissingRequest, PROTOCOL_VERSION,
     PairingApproval, PairingCreated, PairingRequest, PairingState, PatchCollection, PutDevices,
-    PutKeys, PutWipe, Recovery, ServerInfo, Session, SessionRequest, WipeAnswer, WipeRequest,
+    PutKeys, PutWipe, Recovery, ServerInfo, Session, SessionRequest, StorageUsage, WipeAnswer,
+    WipeRequest,
 };
 use oxisoft_drive_proto::{
     AccountId, ChunkId, CollectionId, DeviceId, HeadAttestation, InboxGrant, InboxItem,
@@ -388,6 +389,7 @@ pub(crate) async fn put_chunk<D: Deps>(
     api.service
         .put_chunk(caller.account, collection, lease, chunk, &object)
         .await?;
+    api.check_storage(Some(caller.account)).await;
     Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }
 
@@ -438,7 +440,8 @@ pub(crate) async fn events<D: Deps>(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let receiver = api.events.subscribe(caller.account);
-    upgrade.on_upgrade(move |socket| events::forward(socket, receiver))
+    let first = api.storage_greeting(caller.account).await;
+    upgrade.on_upgrade(move |socket| events::forward(socket, first, receiver))
 }
 
 // ── photo inbox (docs/photo-inbox.md) ────────────────────────────────────────────────
@@ -498,6 +501,7 @@ pub(crate) async fn put_inbox_chunk<D: Deps>(
         .service
         .put_inbox_chunk(caller, item, chunk, &object)
         .await?;
+    api.check_storage(Some(caller.account)).await;
     if complete {
         api.events.publish(
             caller.account,
@@ -516,6 +520,14 @@ pub(crate) async fn inbox_quota<D: Deps>(
     Ok(Cbor(InboxQuota {
         bytes_left: api.service.inbox_quota(caller).await?,
     }))
+}
+
+/// How full the account and the server are (DR-134): bytes of the server for admin accounts.
+pub(crate) async fn storage<D: Deps>(
+    State(api): ApiState<D>,
+    Authed(caller): Authed,
+) -> Result<Cbor<StorageUsage>> {
+    Ok(Cbor(api.service.storage_usage(caller.account).await?))
 }
 
 /// Complete items, oldest first; `?after_ms=T&after_item=ID` continues after a listed item,

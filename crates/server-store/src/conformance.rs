@@ -867,6 +867,28 @@ pub async fn account_admin<S: MetaStore>(store: &S) {
         Err(StoreError::NotFound)
     );
 
+    // The admin flag: off for new accounts, set and cleared per account (DR-134).
+    let admin = |id: u8| async move { store.account(account_id(id)).await.unwrap().unwrap().admin };
+    assert!(!admin(1).await);
+    store.set_admin(account_id(1), true).await.unwrap();
+    assert!(admin(1).await);
+    assert!(!admin(2).await);
+    let listed: Vec<bool> = store
+        .accounts()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.admin)
+        .collect();
+    assert_eq!(listed, [true, false]);
+    store.set_admin(account_id(1), false).await.unwrap();
+    assert!(!admin(1).await);
+    store.set_admin(account_id(1), true).await.unwrap();
+    assert_eq!(
+        store.set_admin(account_id(9), true).await,
+        Err(StoreError::NotFound)
+    );
+
     // One collection is in the trash already, with its own deletion time.
     store
         .delete_collection(collection_id(3), 100)

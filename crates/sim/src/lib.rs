@@ -36,6 +36,19 @@
 //! under the old keys (`KeyEpochMoved`) and the device fetches the new ones and retries; the
 //! summary counts those refusals.
 //!
+//! **Disk full (DR-134):** in about half the epochs, at a random tick, the server fills up
+//! (the account quota or the server's disk, drawn per episode): it refuses `missing` when a
+//! chunk is missing and every `put_chunk`, as the real server does. Devices pause their
+//! content uploads and keep the files queued; folders, deletes, downloads and renames keep
+//! syncing. **Bounded requests:** a plain sync of a device already paused while the server
+//! is full has at most one chunk request refused (a committed delete lifts the pause, the
+//! next upload is refused once more), never a storm; renames of unchanged content still
+//! check their chunks, which the server has. Space returns at a later tick or before the
+//! epoch settles; each device then resumes at once (the `Storage` event) or only at the
+//! settle (a missed event, caught by the client's slow re-check). The usual invariants then
+//! prove nothing queued was lost and everything converged. Episodes draw from their own
+//! random stream, so older seeds keep their timelines.
+//!
 //! **Revokes (DR-124, real server only):** every other rotation on the real server first
 //! revokes a random live device (while two stay live) with a new account-signed device list.
 //! The revoked device takes no part any more and never gets a newer key; what only it held
@@ -124,6 +137,10 @@ pub struct Summary {
     /// Syncs of a revoked device that met a record under a key epoch from its revoke on,
     /// which it can't open.
     pub revoked_blind: usize,
+    /// Times the server filled up (DR-134).
+    pub full_episodes: usize,
+    /// Syncs that ended with content uploads paused because the server was full.
+    pub full_syncs: usize,
 }
 
 impl fmt::Display for Summary {
@@ -132,7 +149,8 @@ impl fmt::Display for Summary {
             f,
             "{} devices{}, {} edits, {} syncs, {} interleaved, {} faults, {} crashes, \
              {} commits, {} retries, {} conflicts, {} rotations, {} key fetches \
-             ({} after an epoch refusal), {} revokes ({} refused syncs, {} blind)",
+             ({} after an epoch refusal), {} revokes ({} refused syncs, {} blind), \
+             {} full episodes ({} paused syncs)",
             self.devices,
             if self.case_insensitive {
                 " (case-insensitive)"
@@ -152,7 +170,9 @@ impl fmt::Display for Summary {
             self.epoch_refusals,
             self.revokes,
             self.revoked_refusals,
-            self.revoked_blind
+            self.revoked_blind,
+            self.full_episodes,
+            self.full_syncs
         )
     }
 }
@@ -341,6 +361,10 @@ struct Sim<S> {
     rng: ChaCha20Rng,
     /// Draws the key rotations, apart from `rng` so older seeds keep their timelines.
     rotation_rng: ChaCha20Rng,
+    /// Draws the disk-full episodes, apart from `rng` for the same reason.
+    full_rng: ChaCha20Rng,
+    /// Why the server refuses new content right now, while it is full.
+    full: Option<ServerError>,
     /// Records a rotation on the server.
     rotated: Rotated<S>,
     /// Revokes a device on the server, where the server can.
@@ -397,6 +421,8 @@ impl<S: ServerApi + 'static> Sim<S> {
             world: World::with_server(rules, count - 1, server),
             rng,
             rotation_rng: ChaCha20Rng::seed_from_u64(seed ^ 0x6b65_795f_726f_7461),
+            full_rng: ChaCha20Rng::seed_from_u64(seed ^ 0x6469_736b_5f66_756c),
+            full: None,
             rotated,
             revoke,
             devices: Vec::new(),
@@ -430,13 +456,27 @@ impl<S: ServerApi + 'static> Sim<S> {
             let ticks = self.config.ticks as u64;
             let rotate_at = (ticks > 0 && self.rotation_rng.next_u64() % 2 == 0)
                 .then(|| self.rotation_rng.next_u64() % ticks);
+            let full_from = (ticks > 0 && self.full_rng.next_u64() % 2 == 0)
+                .then(|| self.full_rng.next_u64() % ticks);
+            // Space returns at a later tick, or (at `ticks`) only before the settle.
+            let full_until =
+                full_from.map(|from| from + 1 + self.full_rng.next_u64() % (ticks - from));
             for at in 0..ticks {
                 if rotate_at == Some(at) {
                     self.rotate()?;
                 }
+                if full_from == Some(at) {
+                    self.fill_up();
+                }
+                if full_until == Some(at) {
+                    self.free_space();
+                }
                 self.tick += 1;
                 self.step()?;
                 self.revoked_tries()?;
+            }
+            if self.full.is_some() {
+                self.free_space();
             }
             self.settle(epoch)?;
         }
@@ -801,7 +841,41 @@ impl<S: ServerApi + 'static> Sim<S> {
         out
     }
 
+    /// The server fills up: the account quota or its disk.
+    fn fill_up(&mut self) {
+        let full = if self.full_rng.next_u64() % 2 == 0 {
+            ServerError::QuotaExceeded
+        } else {
+            ServerError::StorageFull
+        };
+        self.log(format_args!("server full: {full}"));
+        self.world.server.set_full(Some(full.clone()));
+        self.full = Some(full);
+        self.summary.full_episodes += 1;
+    }
+
+    /// Space returns. Each paused device hears it at once (the `Storage` event) or misses it
+    /// and resumes only at the settle, as the client's slow re-check would.
+    fn free_space(&mut self) {
+        self.world.server.set_full(None);
+        self.full = None;
+        let mut heard = Vec::new();
+        for (d, device) in self.devices.iter().enumerate() {
+            let mut device = lock(device);
+            if device.engine.full().is_some() && self.full_rng.next_u64() % 3 != 0 {
+                device.engine.resume_uploads();
+                heard.push(d);
+            }
+        }
+        self.log(format_args!(
+            "server has space again; resumed at once: {heard:?}"
+        ));
+    }
+
     fn count(&mut self, report: &SyncReport) {
+        if report.full.is_some() {
+            self.summary.full_syncs += 1;
+        }
         self.summary.commits += report.commits;
         self.summary.retries += report.retries;
         self.summary.conflicts += report.conflicts.len();
@@ -811,7 +885,16 @@ impl<S: ServerApi + 'static> Sim<S> {
         let Some(d) = self.online_device() else {
             return Ok(());
         };
+        // While the server is full, a device whose uploads are paused must not keep asking.
+        let paused = self.full.is_some() && lock(&self.devices[d]).engine.full().is_some();
+        let before = self.world.server.full_refusals();
         let result = self.sync_device(d);
+        let refused = self.world.server.full_refusals() - before;
+        if paused && refused > 1 {
+            return Err(self.fail(format!(
+                "d{d} had {refused} chunk requests refused while its uploads were paused"
+            )));
+        }
         self.checked(d, "sync", result, true).map(drop)
     }
 
@@ -975,6 +1058,10 @@ impl<S: ServerApi + 'static> Sim<S> {
         self.offline_until.fill(0);
         // A lagging device that never ran into the newer keys fetches them now, as the client
         // does on its periodic key check.
+        // A device that missed the space coming back finds out by its slow re-check.
+        for device in &self.devices {
+            lock(device).engine.resume_uploads();
+        }
         for d in 0..self.devices.len() {
             if self.lagging[d] && !self.revoked[d] {
                 let (keys, trusted) = self.world.keys();
@@ -1143,12 +1230,15 @@ fn live_keys<S: ServerApi>(device: &Device<S>) -> BTreeMap<NodeId, Option<Record
 
 fn brief(report: &SyncReport) -> String {
     format!(
-        "planned {}, commits {}, retries {}, conflicts {}, deferred {}",
+        "planned {}, commits {}, retries {}, conflicts {}, deferred {}{}",
         report.planned,
         report.commits,
         report.retries,
         report.conflicts.len(),
-        report.deferred
+        report.deferred,
+        report.full.map_or_else(String::new, |source| format!(
+            ", uploads paused ({source:?} full)"
+        ))
     )
 }
 

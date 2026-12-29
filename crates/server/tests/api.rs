@@ -24,7 +24,8 @@ use oxisoft_drive_proto::api::{
     AccountCreated, AppendCommit, AppendResult, Challenge, ChallengeRequest, CollectionInfo,
     CreateAccount, CreateCollection, Devices, ErrorBody, ErrorCode, Event, Head, Keys, MacBytes,
     Missing, MissingRequest, PairingApproval, PairingCreated, PairingRequest, PairingState,
-    PatchCollection, PutDevices, PutKeys, Recovery, ServerInfo, Session, SessionRequest,
+    PatchCollection, PutDevices, PutKeys, Recovery, ServerBytes, ServerInfo, Session,
+    SessionRequest, StorageUsage,
 };
 use oxisoft_drive_proto::{
     AccountId, CertificateHash, ChunkId, ChunkRef, CollectionId, Commit, CommitDraft, ContentHash,
@@ -33,7 +34,7 @@ use oxisoft_drive_proto::{
     NodeRecord, RecordContext, Signed, Version, auth_message,
 };
 use oxisoft_drive_server::{
-    Api, ApiConfig, Clock, MemBlobStore, RateLimits, Service, ServiceError, Settings, With,
+    Api, ApiConfig, Clock, MemBlobStore, RateLimits, Service, ServiceError, Settings, Space, With,
 };
 use oxisoft_drive_server_store::MetaStore;
 use rand_chacha::ChaCha20Rng;
@@ -158,6 +159,7 @@ fn envelope(
 /// A server in process, reached through its router.
 struct Fixture<M: MetaStore + 'static> {
     api: TestApi<M>,
+    blobs: Arc<MemBlobStore>,
     clock: TestClock,
     rng: ChaCha20Rng,
     _guard: Box<dyn std::any::Any + Send>,
@@ -199,9 +201,10 @@ impl<M: MetaStore + 'static> Fixture<M> {
         settings: Settings,
     ) -> Self {
         let clock = TestClock(Arc::new(AtomicU64::new(10 * DAY_MS)));
+        let blobs = Arc::new(MemBlobStore::new());
         let service = Service::new(
             store,
-            Arc::new(MemBlobStore::new()),
+            Arc::clone(&blobs),
             clock.clone(),
             ChaCha20Rng::seed_from_u64(1),
             settings,
@@ -216,6 +219,7 @@ impl<M: MetaStore + 'static> Fixture<M> {
         );
         Self {
             api,
+            blobs,
             clock,
             rng: ChaCha20Rng::seed_from_u64(2),
             _guard: guard,
@@ -1969,6 +1973,56 @@ async fn photo_inbox<M: MetaStore + 'static>(mut f: Fixture<M>) {
     assert_eq!(reply.code(), ErrorCode::NotFound);
 }
 
+/// `GET /v1/storage` (DR-134): a device session only, the server percentage for everyone,
+/// its bytes for admin accounts.
+async fn storage_usage<M: MetaStore + 'static>(mut f: Fixture<M>) {
+    let mut device = f.new_device();
+    let account = f.create_account(&device).await;
+    assert_eq!(
+        f.get("/v1/storage", None).await.code(),
+        ErrorCode::Unauthorized
+    );
+    f.sign_in(&mut device).await;
+    let token = device.token.clone();
+    // No volume to measure: the account's numbers only.
+    let usage: StorageUsage = f.get("/v1/storage", token.as_deref()).await.ok();
+    assert_eq!(
+        usage,
+        StorageUsage {
+            account_used: 0,
+            account_quota: u64::MAX,
+            server_percent: None,
+            server_bytes: None,
+        }
+    );
+    // 10 GiB volume, 2% reserve (1 GiB minimum wins): 5.3 of 9 usable GiB used = 59%.
+    let gib = 1_u64 << 30;
+    f.blobs.set_space(Some(Space {
+        total: 10 * gib,
+        available: 10 * gib - 5 * gib - gib / 3,
+    }));
+    f.advance(10_000);
+    let usage: StorageUsage = f.get("/v1/storage", token.as_deref()).await.ok();
+    assert_eq!((usage.server_percent, usage.server_bytes), (Some(59), None));
+    f.api.service().set_admin(account.id, true).await.unwrap();
+    let usage: StorageUsage = f.get("/v1/storage", token.as_deref()).await.ok();
+    assert_eq!(
+        usage.server_bytes,
+        Some(ServerBytes {
+            used: 5 * gib + gib / 3,
+            usable: 9 * gib,
+            total: 10 * gib,
+        })
+    );
+    // A failed measurement is a server error, not a made-up number.
+    f.blobs.fail_next(oxisoft_drive_server::BlobOp::Space);
+    f.advance(10_000);
+    assert_eq!(
+        f.get("/v1/storage", token.as_deref()).await.code(),
+        ErrorCode::Internal
+    );
+}
+
 fn tight_limits() -> (RateLimits, Settings) {
     let limits = RateLimits {
         info_per_minute: 2,
@@ -2010,6 +2064,10 @@ macro_rules! scenarios {
         #[tokio::test]
         async fn photo_inbox() {
             super::photo_inbox($fixture(Default::default(), Default::default()).await).await;
+        }
+        #[tokio::test]
+        async fn storage_usage() {
+            super::storage_usage($fixture(Default::default(), Default::default()).await).await;
         }
         #[tokio::test]
         async fn remote_wipe() {
@@ -2074,6 +2132,185 @@ mod postgres {
 }
 
 // ── over a real socket ──────────────────────────────────────────────────────────────
+
+/// DR-134: a socket opened while the server is at 80%+ gets `Event::Storage` at once, and
+/// later threshold crossings (either way) arrive once each.
+#[tokio::test]
+async fn storage_events_over_a_real_socket() {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = oxisoft_drive_server_sqlite::SqliteStore::open(&dir.path().join("meta.db"))
+        .await
+        .unwrap();
+    let mut f = Fixture::new(
+        store,
+        Box::new(()),
+        RateLimits::default(),
+        Settings::default(),
+    );
+    let mut device = f.new_device();
+    f.create_account(&device).await;
+    f.sign_in(&mut device).await;
+    let token = device.token.clone().unwrap();
+    // 100 GiB volume, 2 GiB reserve: 98 GiB usable.
+    let gib = 1_u64 << 30;
+    let used = |used: u64| Space {
+        total: 100 * gib,
+        available: 100 * gib - used,
+    };
+    f.blobs.set_space(Some(used(84 * gib)));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = f.api.router();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let mut request = format!("ws://{address}/v1/events")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let mut next = async || {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Binary(bytes) = frame else {
+            panic!("not a binary frame: {frame:?}");
+        };
+        uncbor::<Event>(&bytes)
+    };
+    let storage = |server: u8| Event::Storage {
+        account_percent: None,
+        server_percent: Some(server),
+    };
+    // 84 of 98 GiB = 85%: the greeting.
+    assert_eq!(next().await, storage(85));
+    // The first check records 80 (a fresh server counts from 0, so it is sent too).
+    f.api.check_storage(None).await;
+    assert_eq!(next().await, storage(85));
+    // Same band: nothing; then 97%: one event.
+    f.blobs.set_space(Some(used(86 * gib)));
+    f.advance(10_000);
+    f.api.check_storage(None).await;
+    f.blobs.set_space(Some(used(95 * gib)));
+    f.advance(10_000);
+    f.api.check_storage(None).await;
+    f.api.check_storage(None).await;
+    assert_eq!(next().await, storage(96));
+    // Space freed: back under 80, one event.
+    f.blobs.set_space(Some(used(10 * gib)));
+    f.advance(10_000);
+    f.api.check_storage(None).await;
+    f.api.check_storage(None).await;
+    assert_eq!(next().await, storage(10));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), socket.next())
+            .await
+            .is_err(),
+        "no event without a crossing"
+    );
+}
+
+/// DR-134: a server crossing found by one account's request reaches every open socket, and
+/// the caller's own socket gets it once (not once as the caller and again as a listener).
+#[tokio::test]
+async fn a_crossing_found_by_a_request_reaches_every_socket_once() {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = oxisoft_drive_server_sqlite::SqliteStore::open(&dir.path().join("meta.db"))
+        .await
+        .unwrap();
+    let mut f = Fixture::new(
+        store,
+        Box::new(()),
+        RateLimits::default(),
+        Settings::default(),
+    );
+    let mut listening = f.new_device();
+    let listener_account = f.create_account(&listening).await;
+    f.sign_in(&mut listening).await;
+    let other = f.new_device();
+    let other_account = f.create_account(&other).await;
+    let token = listening.token.clone().unwrap();
+    // 100 GiB volume, 2 GiB reserve: 98 GiB usable.
+    let gib = 1_u64 << 30;
+    let used = |used: u64| Space {
+        total: 100 * gib,
+        available: 100 * gib - used,
+    };
+    f.blobs.set_space(Some(used(10 * gib)));
+
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let router = f.api.router();
+    tokio::spawn(async move {
+        axum::serve(
+            tcp,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let mut request = format!("ws://{address}/v1/events")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let storage = |server: u8| Event::Storage {
+        account_percent: None,
+        server_percent: Some(server),
+    };
+    let quiet = std::time::Duration::from_millis(300);
+    // Under 80%: no greeting, and a check finds no crossing.
+    f.api.check_storage(Some(listener_account.id)).await;
+    assert!(
+        tokio::time::timeout(quiet, socket.next()).await.is_err(),
+        "no event under 80%"
+    );
+    let mut next = async || {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Binary(bytes) = frame else {
+            panic!("not a binary frame: {frame:?}");
+        };
+        uncbor::<Event>(&bytes)
+    };
+    // The other account's upload finds 85%: the listening socket hears it too.
+    f.blobs.set_space(Some(used(84 * gib)));
+    f.advance(10_000);
+    f.api.check_storage(Some(other_account.id)).await;
+    assert_eq!(next().await, storage(85));
+    // The listener's own upload finds 96%: one event, not two.
+    f.blobs.set_space(Some(used(95 * gib)));
+    f.advance(10_000);
+    f.api.check_storage(Some(listener_account.id)).await;
+    assert_eq!(next().await, storage(96));
+    assert!(
+        tokio::time::timeout(quiet, socket.next()).await.is_err(),
+        "the caller's socket got the crossing twice"
+    );
+}
 
 /// Sign-in, an append, its event over the WebSocket, and a long poll answered by an
 /// approval, through `reqwest` and `tokio-tungstenite` against a listening server.

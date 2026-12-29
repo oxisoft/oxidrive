@@ -35,6 +35,15 @@ impl Events {
         }
     }
 
+    /// The accounts with at least one open `WebSocket`.
+    pub(crate) fn accounts(&self) -> Vec<AccountId> {
+        self.lock()
+            .iter()
+            .filter(|(_, sender)| sender.receiver_count() > 0)
+            .map(|(account, _)| *account)
+            .collect()
+    }
+
     /// A new listener for the account's events.
     pub(crate) fn subscribe(&self, account: AccountId) -> broadcast::Receiver<Event> {
         self.lock()
@@ -45,8 +54,20 @@ impl Events {
 }
 
 /// Forwards events to one WebSocket as binary CBOR frames until either side goes away or
-/// the socket falls too far behind.
-pub(crate) async fn forward(mut socket: WebSocket, mut events: broadcast::Receiver<Event>) {
+/// the socket falls too far behind; `first` goes out before anything else.
+pub(crate) async fn forward(
+    mut socket: WebSocket,
+    first: Option<Event>,
+    mut events: broadcast::Receiver<Event>,
+) {
+    if let Some(event) = first {
+        let Ok(frame) = minicbor::to_vec(event) else {
+            return;
+        };
+        if socket.send(Message::Binary(frame.into())).await.is_err() {
+            return;
+        }
+    }
     loop {
         tokio::select! {
             event = events.recv() => {
@@ -66,5 +87,20 @@ pub(crate) async fn forward(mut socket: WebSocket, mut events: broadcast::Receiv
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accounts_lists_only_open_listeners() {
+        let events = Events::default();
+        let open = AccountId::from_bytes([1; 16]);
+        let closed = AccountId::from_bytes([2; 16]);
+        let _listener = events.subscribe(open);
+        drop(events.subscribe(closed));
+        assert_eq!(events.accounts(), vec![open]);
     }
 }

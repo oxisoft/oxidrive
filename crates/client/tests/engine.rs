@@ -148,11 +148,18 @@ fn walk(dir: &Path, prefix: &str, tree: &mut BTreeMap<String, Option<Vec<u8>>>) 
     }
 }
 
+/// The next notice, skipping storage levels: the test server keeps its blobs on the host's
+/// disk, so a runner disk over 80% full greets every socket with a Storage event (DR-134).
 async fn next_event(events: &mut Events) -> Notice {
-    tokio::time::timeout(Duration::from_secs(10), events.next())
-        .await
-        .unwrap()
-        .unwrap()
+    loop {
+        let notice = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .unwrap()
+            .unwrap();
+        if !matches!(notice, Notice::Event(Event::Storage { .. })) {
+            return notice;
+        }
+    }
 }
 
 #[test]

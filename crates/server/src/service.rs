@@ -25,11 +25,13 @@ mod accounts;
 mod admin;
 mod collections;
 mod inbox;
+mod storage;
 mod wipes;
 
 pub use accounts::Caller;
 pub use admin::{AccountSummary, RestoreReport};
 pub use inbox::InboxCaller;
+pub use storage::{SPACE_CACHE_MS, ServerStorage, reserve};
 
 /// Milliseconds since the Unix epoch, as the service sees them.
 pub trait Clock: Send + Sync {
@@ -73,6 +75,11 @@ pub struct Settings {
     /// How long a chunk stays marked as garbage before it is deleted (server binary §5,
     /// J1): a backup that finishes within this time has every object its snapshot needs.
     pub garbage_grace_ms: u64,
+    /// Share of the blob store's volume kept free, in percent (DR-134): uploads stop there so
+    /// the metadata database never runs out of disk.
+    pub reserve_percent: u8,
+    /// The least kept free, in bytes; the reserve is the larger of the two.
+    pub reserve_min: u64,
 }
 
 impl Default for Settings {
@@ -93,6 +100,8 @@ impl Default for Settings {
             default_quota: u64::MAX,
             default_retention_days: 30,
             garbage_grace_ms: 86_400_000,
+            reserve_percent: 2,
+            reserve_min: 1 << 30,
         }
     }
 }
@@ -138,6 +147,9 @@ pub enum ServiceError {
     /// The account's quota is used up.
     #[error("quota exceeded")]
     QuotaExceeded,
+    /// The server's disk is full down to its reserve (DR-134).
+    #[error("server storage full")]
+    StorageFull,
     /// The metadata store failed.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -208,6 +220,7 @@ pub struct Service<M, B, C, R> {
     clock: C,
     rng: Mutex<R>,
     settings: Settings,
+    space: Mutex<storage::SpaceCache>,
 }
 
 impl<M, B, C, R> Service<M, B, C, R>
@@ -225,6 +238,7 @@ where
             clock,
             rng: Mutex::new(rng),
             settings,
+            space: Mutex::default(),
         }
     }
 
@@ -636,7 +650,7 @@ where
     /// # Errors
     ///
     /// [`ServiceError::TooLarge`] past the batch limit; [`ServiceError::QuotaExceeded`] if
-    /// the account is full.
+    /// the account is full, [`ServiceError::StorageFull`] if the server is.
     pub async fn missing(
         &self,
         account: AccountId,
@@ -654,8 +668,11 @@ where
             }
         }
         let missing = self.meta.missing(collection, &unique).await?;
-        if !missing.is_empty() && row.used_bytes >= row.quota_bytes {
-            return Err(ServiceError::QuotaExceeded);
+        if !missing.is_empty() {
+            if row.used_bytes >= row.quota_bytes {
+                return Err(ServiceError::QuotaExceeded);
+            }
+            self.ensure_room(0).await?;
         }
         let lease = LeaseId::random(&mut *self.rng.lock().unwrap_or_else(PoisonError::into_inner));
         let expires_ms = self.clock.now_ms().saturating_add(self.settings.lease_ms);
@@ -679,7 +696,8 @@ where
     /// # Errors
     ///
     /// [`ServiceError::BadLease`], [`ServiceError::TooLarge`], [`ServiceError::Invalid`] for
-    /// something that isn't a chunk object, [`ServiceError::QuotaExceeded`].
+    /// something that isn't a chunk object, [`ServiceError::QuotaExceeded`],
+    /// [`ServiceError::StorageFull`].
     pub async fn put_chunk(
         &self,
         account: AccountId,
@@ -700,7 +718,7 @@ where
     }
 
     /// Stores a chunk object the caller may upload (checked by the caller): size, format and
-    /// quota checks, the object first, then its row. A chunk the collection has is a no-op.
+    /// quota and disk checks, the object first, then its row. A chunk the collection has is a no-op.
     async fn store_chunk(
         &self,
         row: &AccountRow,
@@ -721,10 +739,12 @@ where
         if row.used_bytes.saturating_add(size) > row.quota_bytes {
             return Err(ServiceError::QuotaExceeded);
         }
+        self.ensure_room(size).await?;
         // The object first: a row always has its object.
         self.blobs
             .put(&BlobKey::new(account, collection, id), object)
             .await?;
+        self.wrote(size);
         self.meta
             .add_chunk(&NewChunk {
                 collection,

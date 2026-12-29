@@ -147,6 +147,31 @@ pub enum FolderState {
         /// How many files the pass would have deleted.
         deletes: u64,
     },
+    /// Uploads of file content are paused because storage is full; everything else syncs.
+    /// They resume when space comes back (docs/storage-usage.md, section 5).
+    Full {
+        /// Which storage is full.
+        storage: FullStorage,
+    },
+}
+
+/// Which storage refused an upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullStorage {
+    /// The account's quota.
+    Account,
+    /// The server's disk.
+    Server,
+}
+
+impl From<oxisoft_drive_proto::api::StorageSource> for FullStorage {
+    fn from(source: oxisoft_drive_proto::api::StorageSource) -> Self {
+        match source {
+            oxisoft_drive_proto::api::StorageSource::Account => Self::Account,
+            oxisoft_drive_proto::api::StorageSource::Server => Self::Server,
+        }
+    }
 }
 
 /// Why a message couldn't be read.
@@ -335,6 +360,18 @@ mod tests {
                         error: "offline".into(),
                     },
                     last_sync: Some(1),
+                }],
+            }),
+            Response::Status(Status {
+                server: None,
+                connected: false,
+                folders: vec![FolderStatus {
+                    path: "/b".into(),
+                    collection: "01".into(),
+                    state: FolderState::Full {
+                        storage: FullStorage::Server,
+                    },
+                    last_sync: None,
                 }],
             }),
             Response::Status(Status::default()),

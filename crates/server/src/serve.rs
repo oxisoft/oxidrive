@@ -316,6 +316,7 @@ async fn heartbeat<D: Deps>(api: Arc<Api<D>>, mut stop: watch::Receiver<bool>) {
                     tracing::warn!(%error, "recording the heartbeat");
                 }
                 api.forget_idle_clients();
+                api.check_storage(None).await;
             }
         }
     }

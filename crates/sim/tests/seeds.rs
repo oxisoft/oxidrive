@@ -157,6 +157,21 @@ fn seeds_rotate_keys_under_faults() {
     );
 }
 
+/// The fixed seeds really fill the server up (DR-134): devices pause their uploads while it
+/// is full, and every run still converges with nothing lost (the SQLite, HTTP and PostgreSQL
+/// seeds below run the same episodes on the real server).
+#[test]
+fn seeds_fill_the_disk() {
+    let (mut episodes, mut paused) = (0, 0);
+    for seed in 0..10 {
+        let summary = run(seed, CONFIG).unwrap_or_else(|failure| panic!("{failure}"));
+        episodes += summary.full_episodes;
+        paused += summary.full_syncs;
+    }
+    assert!(episodes >= 10, "{episodes} disk-full episodes in 10 seeds");
+    assert!(paused >= 10, "{paused} paused syncs in 10 seeds");
+}
+
 /// Seeds on the real server with SQLite (server storage H3). The server records every
 /// rotation, so lagging devices also meet its epoch gate (DR-124): a commit under the old
 /// keys is refused with `KeyEpochMoved`, the device fetches the new keys and retries.

@@ -1803,3 +1803,130 @@ async fn commits_under_an_older_key_epoch_are_refused_after_rotation() {
     let next = f.commit_at(0, Some(plain_head), &[(3, Vec::new())], 0);
     f.append(Some(plain_head), &next).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_full_disk_refuses_uploads_above_the_reserve_and_reports_usage() {
+    use oxisoft_drive_proto::api::ServerBytes;
+    use oxisoft_drive_server::{SPACE_CACHE_MS, Space};
+    // 10% reserve of a 100 000 byte volume: 90 000 usable.
+    let settings = Settings {
+        reserve_percent: 10,
+        reserve_min: 0,
+        ..Settings::default()
+    };
+    let mut f = Fixture::with_settings(1 << 30, settings).await;
+    // No volume (the in-memory default): only the account counts.
+    let usage = f.service.storage_usage(f.account).await.unwrap();
+    assert_eq!((usage.server_percent, usage.server_bytes), (None, None));
+    assert_eq!(f.service.server_storage().await.unwrap(), None);
+
+    let (id, object) = f.chunk(&[1; 500]);
+    let size = object.len() as u64;
+    // Room for exactly one object: available = reserve + size.
+    f.blobs.set_space(Some(Space {
+        total: 100_000,
+        available: 10_000 + size,
+    }));
+    f.advance(SPACE_CACHE_MS);
+    let usage = f.service.storage_usage(f.account).await.unwrap();
+    assert_eq!(usage.server_percent, Some(99));
+    // Not an admin: no bytes.
+    assert_eq!(usage.server_bytes, None);
+    let lease = f
+        .service
+        .missing(f.account, f.collection, &[id])
+        .await
+        .unwrap();
+    f.service
+        .put_chunk(f.account, f.collection, lease.lease, id, &object)
+        .await
+        .unwrap();
+    // The cache still says the old value, but counts the write: the server is full now.
+    let storage = f.service.server_storage().await.unwrap().unwrap();
+    assert_eq!((storage.percent, storage.room()), (100, 0));
+    let (other, other_object) = f.chunk(&[2; 500]);
+    assert_eq!(
+        f.service.missing(f.account, f.collection, &[other]).await,
+        Err(ServiceError::StorageFull)
+    );
+    // Asking about a chunk the server has still works (nothing to upload).
+    let known = f
+        .service
+        .missing(f.account, f.collection, &[id])
+        .await
+        .unwrap();
+    assert_eq!(known.ids, Vec::<ChunkId>::new());
+    // An upload under an older lease is refused before anything is written.
+    let objects = f.blobs.len();
+    assert_eq!(
+        f.service
+            .put_chunk(f.account, f.collection, lease.lease, other, &other_object)
+            .await,
+        Err(ServiceError::BadLease)
+    );
+    let lease = f
+        .service
+        .missing(f.account, f.collection, &[id, other])
+        .await;
+    assert_eq!(lease, Err(ServiceError::StorageFull));
+    assert_eq!(f.blobs.len(), objects);
+
+    // Space comes back (a delete, a bigger disk): uploads work again after the cache time.
+    f.blobs.set_space(Some(Space {
+        total: 100_000,
+        available: 50_000,
+    }));
+    assert_eq!(
+        f.service.missing(f.account, f.collection, &[other]).await,
+        Err(ServiceError::StorageFull)
+    );
+    f.advance(SPACE_CACHE_MS);
+    let lease = f
+        .service
+        .missing(f.account, f.collection, &[other])
+        .await
+        .unwrap();
+    f.service
+        .put_chunk(f.account, f.collection, lease.lease, other, &other_object)
+        .await
+        .unwrap();
+
+    // An admin account sees bytes; used includes the write since the measurement.
+    f.service.meta().set_admin(f.account, true).await.unwrap();
+    let usage = f.service.storage_usage(f.account).await.unwrap();
+    assert_eq!(
+        usage.server_bytes,
+        Some(ServerBytes {
+            used: 50_000 + other_object.len() as u64,
+            usable: 90_000,
+            total: 100_000,
+        })
+    );
+    assert_eq!(usage.account_used, size + other_object.len() as u64);
+    assert_eq!(usage.account_quota, 1 << 30);
+    // 50 000 + one object of 90 000 usable: 55%, rounded down.
+    assert!(other_object.len() < 900);
+    assert_eq!(usage.server_percent, Some(55));
+}
+
+#[tokio::test]
+async fn a_failed_disk_measurement_is_an_error_not_a_free_pass() {
+    use oxisoft_drive_server::{SPACE_CACHE_MS, Space};
+    let mut f = Fixture::new().await;
+    f.blobs.set_space(Some(Space {
+        total: 1 << 40,
+        available: 1 << 39,
+    }));
+    f.advance(SPACE_CACHE_MS);
+    f.blobs.fail_next(BlobOp::Space);
+    let (id, _) = f.chunk(&[3; 100]);
+    assert!(matches!(
+        f.service.missing(f.account, f.collection, &[id]).await,
+        Err(ServiceError::Blob(_))
+    ));
+    // The next call measures again and goes through.
+    f.service
+        .missing(f.account, f.collection, &[id])
+        .await
+        .unwrap();
+}

@@ -15,6 +15,10 @@
 //! - The mass-delete brake is never lifted here: only [`Trigger::Manual`] with
 //!   `allow_mass_delete` passes it on, for that one pass.
 //! - On stop, a running pass gets [`SHUTDOWN_GRACE`] to finish, then it is dropped.
+//! - Storage full ([`PassOutcome::Full`], docs/storage-usage.md section 5): not a failure, so no
+//!   backoff and no retry storm; the engine keeps the uploads queued. They are let through
+//!   again ([`Pass::resume_uploads`]) on [`Trigger::StorageFreed`] or after [`FULL_RECHECK`]
+//!   in case an event was missed; a still-full server then costs one refused request.
 
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use crate::ipc::FolderState;
+use crate::ipc::{FolderState, FullStorage};
 
 /// Time between passes when nothing happens.
 pub const PERIODIC: Duration = Duration::from_mins(10);
@@ -34,6 +38,8 @@ pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
 pub const BACKOFF_MAX: Duration = Duration::from_mins(5);
 /// How long a running pass may take to finish after a stop.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+/// While storage is full, how long until uploads are tried again without a `Storage` event.
+pub const FULL_RECHECK: Duration = Duration::from_mins(10);
 
 /// How one pass ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,12 +53,20 @@ pub enum PassOutcome {
     },
     /// The pass failed (offline, server error, disk error).
     Failed(String),
+    /// Everything synced except file content: storage is full, those uploads wait.
+    Full {
+        /// Which storage is full.
+        storage: FullStorage,
+    },
 }
 
 /// One sync of one folder.
 pub trait Pass: Send {
     /// Runs one pass; `allow_mass_delete` lifts the brake for this pass only.
     fn run(&mut self, allow_mass_delete: bool) -> impl Future<Output = PassOutcome> + Send;
+
+    /// Lets the next pass try uploading file content again after [`PassOutcome::Full`].
+    fn resume_uploads(&mut self) {}
 }
 
 /// Why a folder should sync.
@@ -66,6 +80,8 @@ pub enum Trigger {
     Connected,
     /// The event socket went down: poll more often until it is back.
     Disconnected,
+    /// The event socket reported storage under 100 %: paused uploads may go again.
+    StorageFreed,
     /// `oxidrive sync`.
     Manual {
         /// Lift the mass-delete brake for this pass.
@@ -136,6 +152,16 @@ struct Plan {
     online: bool,
     /// When the periodic pass is due.
     periodic_at: Instant,
+    /// Set while storage is full (the engine holds the content uploads).
+    full: Option<FullPause>,
+}
+
+/// Storage is full: when the held uploads may try again.
+struct FullPause {
+    /// A `Storage` event under 100 arrived: let them through on the next pass.
+    resume_now: bool,
+    /// Without an event, let them through on the first pass from this moment.
+    recheck_at: Instant,
 }
 
 impl Plan {
@@ -159,6 +185,12 @@ impl Plan {
                 self.online = false;
                 self.periodic_at = self.periodic_at.min(Instant::now() + PERIODIC_OFFLINE);
             }
+            Trigger::StorageFreed => {
+                if let Some(full) = &mut self.full {
+                    full.resume_now = true;
+                    self.dirty = true;
+                }
+            }
             Trigger::Manual { allow_mass_delete } => {
                 self.dirty = true;
                 self.retry_at = None;
@@ -172,7 +204,9 @@ impl Plan {
         let wanted = if self.dirty {
             Instant::now()
         } else {
-            self.periodic_at
+            self.full
+                .as_ref()
+                .map_or(self.periodic_at, |f| f.recheck_at.min(self.periodic_at))
         };
         self.retry_at.map_or(wanted, |retry| wanted.max(retry))
     }
@@ -197,6 +231,7 @@ pub async fn run_folder<P: Pass>(
         retry_at: None,
         online: false,
         periodic_at: Instant::now() + PERIODIC_OFFLINE,
+        full: None,
     };
     let mut triggers_open = true;
     loop {
@@ -224,6 +259,16 @@ pub async fn run_folder<P: Pass>(
             }
         }
 
+        // Space came back (event) or the re-check is due: let the uploads try again.
+        if let Some(full) = &mut plan.full {
+            let now = Instant::now();
+            if full.resume_now || full.recheck_at <= now {
+                full.resume_now = false;
+                full.recheck_at = now + FULL_RECHECK;
+                pass.resume_uploads();
+            }
+        }
+
         // Run one pass; triggers arriving meanwhile stay queued.
         let allow = std::mem::take(&mut plan.allow_mass_delete);
         plan.dirty = false;
@@ -239,41 +284,78 @@ pub async fn run_folder<P: Pass>(
                 }
             }
         };
-        let now = Instant::now();
-        plan.periodic_at = now + plan.period();
-        match outcome {
-            PassOutcome::Synced => {
-                plan.backoff = None;
-                plan.retry_at = None;
-                view.send_modify(|v| {
-                    v.state = FolderState::Idle;
-                    v.last_sync = Some(now_secs());
-                });
-            }
-            PassOutcome::MassDeleteBlocked { deletes } => {
-                // Not an error to retry: it waits for the user (or a change that undoes it).
-                plan.backoff = None;
-                plan.retry_at = None;
-                view.send_modify(|v| v.state = FolderState::BlockedMassDelete { deletes });
-            }
-            PassOutcome::Failed(error) => {
-                let backoff = next_backoff(plan.backoff);
-                plan.backoff = Some(backoff);
-                let delay = jitter(backoff);
-                plan.retry_at = Some(now + delay);
-                plan.dirty = true;
-                tracing::warn!("sync failed, retrying in {} s: {error}", delay.as_secs());
-                view.send_modify(|v| {
-                    v.state = FolderState::Retrying {
-                        in_secs: delay.as_secs(),
-                        error,
-                    };
-                });
-            }
-        }
+        record(&mut plan, outcome, &view, &mut jitter);
         // Collect what came in during the pass: one more pass covers all of it.
         while let Ok(trigger) = triggers.try_recv() {
             plan.apply(trigger);
+        }
+    }
+}
+
+/// Updates the plan and the folder view after one pass.
+fn record(
+    plan: &mut Plan,
+    outcome: PassOutcome,
+    view: &watch::Sender<FolderView>,
+    jitter: &mut Jitter,
+) {
+    let now = Instant::now();
+    plan.periodic_at = now + plan.period();
+    match outcome {
+        PassOutcome::Synced => {
+            plan.backoff = None;
+            plan.retry_at = None;
+            if plan.full.take().is_some() {
+                tracing::info!("storage has space again: uploads resumed");
+            }
+            view.send_modify(|v| {
+                v.state = FolderState::Idle;
+                v.last_sync = Some(now_secs());
+            });
+        }
+        PassOutcome::MassDeleteBlocked { deletes } => {
+            // Not an error to retry: it waits for the user (or a change that undoes it).
+            plan.backoff = None;
+            plan.retry_at = None;
+            view.send_modify(|v| v.state = FolderState::BlockedMassDelete { deletes });
+        }
+        PassOutcome::Full { storage } => {
+            // Not an error to retry: the engine holds the uploads until space comes back.
+            plan.backoff = None;
+            plan.retry_at = None;
+            if plan.full.is_none() {
+                plan.full = Some(FullPause {
+                    resume_now: false,
+                    recheck_at: now + FULL_RECHECK,
+                });
+                // Once per episode: the hook for the desktop notifier.
+                match storage {
+                    FullStorage::Account => tracing::warn!(
+                        "storage quota full: uploads paused, everything else keeps syncing"
+                    ),
+                    FullStorage::Server => tracing::warn!(
+                        "server disk full: uploads paused, everything else keeps syncing"
+                    ),
+                }
+            }
+            view.send_modify(|v| {
+                v.state = FolderState::Full { storage };
+                v.last_sync = Some(now_secs());
+            });
+        }
+        PassOutcome::Failed(error) => {
+            let backoff = next_backoff(plan.backoff);
+            plan.backoff = Some(backoff);
+            let delay = jitter(backoff);
+            plan.retry_at = Some(now + delay);
+            plan.dirty = true;
+            tracing::warn!("sync failed, retrying in {} s: {error}", delay.as_secs());
+            view.send_modify(|v| {
+                v.state = FolderState::Retrying {
+                    in_secs: delay.as_secs(),
+                    error,
+                };
+            });
         }
     }
 }
@@ -291,6 +373,7 @@ mod tests {
         calls: Arc<Mutex<Vec<(Instant, bool)>>>,
         script: Arc<Mutex<VecDeque<PassOutcome>>>,
         took: Duration,
+        resumes: Arc<Mutex<Vec<Instant>>>,
     }
 
     impl Fake {
@@ -315,6 +398,10 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .unwrap_or(PassOutcome::Synced)
+        }
+
+        fn resume_uploads(&mut self) {
+            self.resumes.lock().unwrap().push(Instant::now());
         }
     }
 
@@ -411,6 +498,52 @@ mod tests {
         assert_eq!(calls.len(), 2, "one extra pass, not three");
         // No overlap: the second pass starts after the first one ended.
         assert!(calls[1].0 >= calls[0].0 + Duration::from_secs(5));
+        rig.stop.send(true).unwrap();
+        rig.task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_storage_pauses_without_backoff_and_resumes() {
+        let full = || PassOutcome::Full {
+            storage: FullStorage::Server,
+        };
+        let fake = Fake::scripted([full(), full(), full(), PassOutcome::Synced]);
+        let rig = rig(&fake);
+        let offsets = |times: Vec<Instant>| -> Vec<u64> {
+            times.iter().map(|at| (*at - rig.start).as_secs()).collect()
+        };
+        settle().await;
+        let paused = FolderState::Full {
+            storage: FullStorage::Server,
+        };
+        assert_eq!(rig.view.borrow().state, paused);
+        assert!(rig.view.borrow().last_sync.is_some(), "the rest synced");
+        rig.triggers.send(Trigger::Connected).await.unwrap();
+        settle().await;
+        // No backoff retries while full: nothing more until something happens.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(fake.calls().len(), 2);
+        assert!(fake.resumes.lock().unwrap().is_empty());
+
+        // A Storage event under 100: uploads are let through before the next pass (still full).
+        rig.triggers.send(Trigger::StorageFreed).await.unwrap();
+        settle().await;
+        assert_eq!(fake.calls().len(), 3);
+        assert_eq!(offsets(fake.resumes.lock().unwrap().clone()), [30]);
+        assert_eq!(rig.view.borrow().state, paused);
+
+        // No event: the re-check lets them through after FULL_RECHECK; now there is space.
+        tokio::time::sleep(FULL_RECHECK + Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(offsets(fake.resumes.lock().unwrap().clone()), [30, 630]);
+        assert_eq!(fake.calls().len(), 4);
+        assert_eq!(rig.view.borrow().state, FolderState::Idle);
+
+        // Not full any more: a Storage event costs no pass.
+        rig.triggers.send(Trigger::StorageFreed).await.unwrap();
+        settle().await;
+        assert_eq!(fake.calls().len(), 4);
+        assert_eq!(fake.resumes.lock().unwrap().len(), 2);
         rig.stop.send(true).unwrap();
         rig.task.await.unwrap();
     }

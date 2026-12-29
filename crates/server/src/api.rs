@@ -5,6 +5,7 @@
 mod events;
 mod handlers;
 mod limits;
+mod storage_watch;
 mod wire;
 
 use std::marker::PhantomData;
@@ -101,6 +102,7 @@ pub struct Api<D: Deps> {
     config: ApiConfig,
     limiters: limits::Limiters,
     events: events::Events,
+    storage: storage_watch::StorageWatch,
 }
 
 impl<D: Deps> std::fmt::Debug for Api<D> {
@@ -121,6 +123,7 @@ impl<D: Deps> Api<D> {
             config,
             limiters,
             events: events::Events::default(),
+            storage: storage_watch::StorageWatch::default(),
         })
     }
 
@@ -128,6 +131,70 @@ impl<D: Deps> Api<D> {
     #[must_use]
     pub const fn service(&self) -> &ServiceOf<D> {
         &self.service
+    }
+
+    /// Checks the storage thresholds (DR-134, `docs/storage-usage.md` §3-§4): the server's
+    /// volume, and `account` if given, else every account with an open event socket. A
+    /// crossing of 80/90/95/100 is logged once (server) and sent as `Event::Storage` (server
+    /// crossings to every socket, account crossings to that account's). Failures are logged:
+    /// a missed check is caught by the next one.
+    pub async fn check_storage(&self, account: Option<oxisoft_drive_proto::AccountId>) {
+        let server = match self.service.server_storage().await {
+            Ok(server) => server.map(|server| server.percent),
+            Err(error) => {
+                tracing::warn!(%error, "measuring server storage");
+                return;
+            }
+        };
+        let server_crossed = self.storage.server(server);
+        if let Some(crossing) = server_crossed {
+            storage_watch::log_server_crossing(crossing, server);
+        }
+        let accounts = if server_crossed.is_some() || account.is_none() {
+            let mut accounts = self.events.accounts();
+            if let Some(account) = account.filter(|account| !accounts.contains(account)) {
+                accounts.push(account);
+            }
+            accounts
+        } else {
+            account.into_iter().collect()
+        };
+        for account in accounts {
+            let usage = match self.service.storage_usage(account).await {
+                Ok(usage) => usage,
+                Err(error) => {
+                    tracing::debug!(%error, "storage usage of an account");
+                    continue;
+                }
+            };
+            let account_percent = usage.account_percent();
+            let account_crossed = self.storage.account(account, account_percent).is_some();
+            if account_crossed || server_crossed.is_some() {
+                self.events.publish(
+                    account,
+                    oxisoft_drive_proto::api::Event::Storage {
+                        account_percent,
+                        server_percent: usage.server_percent,
+                    },
+                );
+            }
+        }
+    }
+
+    /// The `Event::Storage` a newly opened socket gets at once when the account or the
+    /// server is at 80% or more (§3), so a client that was offline still learns it.
+    async fn storage_greeting(
+        &self,
+        account: oxisoft_drive_proto::AccountId,
+    ) -> Option<oxisoft_drive_proto::api::Event> {
+        let usage = self.service.storage_usage(account).await.ok()?;
+        let (percent, _) = usage.level()?;
+        (percent >= storage_watch::THRESHOLDS[0]).then(|| {
+            oxisoft_drive_proto::api::Event::Storage {
+                account_percent: usage.account_percent(),
+                server_percent: usage.server_percent,
+            }
+        })
     }
 
     /// Forgets rate-limit state of clients that have been quiet (call now and then).
@@ -212,6 +279,7 @@ impl<D: Deps> Api<D> {
                 put(handlers::put_inbox_chunk::<D>).layer(DefaultBodyLimit::max(object_body)),
             )
             .route("/v1/inbox/quota", get(handlers::inbox_quota::<D>))
+            .route("/v1/storage", get(handlers::storage::<D>))
             .route(
                 "/v1/collections/{collection}/inbox",
                 get(handlers::inbox_items::<D>),

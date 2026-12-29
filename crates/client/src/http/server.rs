@@ -42,6 +42,16 @@ fn server_error(error: ApiError) -> ServerError {
             code: ErrorCode::KeyEpochMoved,
             ..
         } => ServerError::KeyEpochMoved,
+        // Full account or server (HTTP 507): before the >= 500 rule, or the engine would
+        // retry a full account for ever (`docs/storage-usage.md` §5).
+        ApiError::Server {
+            code: ErrorCode::QuotaExceeded,
+            ..
+        } => ServerError::QuotaExceeded,
+        ApiError::Server {
+            code: ErrorCode::StorageFull,
+            ..
+        } => ServerError::StorageFull,
         ApiError::Server {
             status,
             code,
@@ -299,5 +309,22 @@ mod tests {
             server_error(refusal(404, ErrorCode::NotFound)),
             ServerError::NotFound
         );
+    }
+
+    #[test]
+    fn a_full_account_or_server_is_not_unavailable() {
+        // DR-134: both come as HTTP 507; mapped by the >= 500 rule they were retried for ever.
+        assert_eq!(
+            server_error(refusal(507, ErrorCode::QuotaExceeded)),
+            ServerError::QuotaExceeded
+        );
+        assert_eq!(
+            server_error(refusal(507, ErrorCode::StorageFull)),
+            ServerError::StorageFull
+        );
+        assert!(matches!(
+            server_error(refusal(507, ErrorCode::Internal)),
+            ServerError::Unavailable(_)
+        ));
     }
 }

@@ -18,8 +18,10 @@ pub mod tls;
 
 pub use api::{Api, ApiConfig, Deps, RateLimits, ServiceOf, With};
 
-pub use blob::{BlobError, BlobKey, BlobOp, BlobStore, ChunkBytes, FsBlobStore, MemBlobStore};
+pub use blob::{
+    BlobError, BlobKey, BlobOp, BlobStore, ChunkBytes, FsBlobStore, MemBlobStore, Space,
+};
 pub use service::{
-    AccountSummary, Caller, Clock, FsckReport, GcReport, InboxCaller, RestoreReport, Service,
-    ServiceError, Settings, SystemClock,
+    AccountSummary, Caller, Clock, FsckReport, GcReport, InboxCaller, RestoreReport,
+    SPACE_CACHE_MS, ServerStorage, Service, ServiceError, Settings, SystemClock, reserve,
 };

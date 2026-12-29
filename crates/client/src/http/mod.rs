@@ -15,7 +15,7 @@ use oxisoft_drive_proto::api::{
     Commits, CreateAccount, CreateCollection, Devices, ErrorBody, ErrorCode, Head,
     InboxChunkStored, InboxItems, InboxQuota, Keys, Missing, MissingRequest, PairingApproval,
     PairingCreated, PairingRequest, PairingState, PatchCollection, PutDevices, PutKeys, PutWipe,
-    Recovery, ServerInfo, Session as Token, SessionRequest, WipeAnswer, WipeRequest,
+    Recovery, ServerInfo, Session as Token, SessionRequest, StorageUsage, WipeAnswer, WipeRequest,
 };
 use oxisoft_drive_proto::{
     AccountId, ChunkId, CollectionId, Commit, DeviceId, HeadAttestation, InboxGrant, InboxItem,
@@ -726,6 +726,17 @@ impl Api {
             .call(Method::GET, "/v1/inbox/quota", Some(token), Body::None)
             .await?;
         Ok(quota.bytes_left)
+    }
+
+    /// `GET /v1/storage` (device session): how full the account and the server are
+    /// (DR-134).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError`].
+    pub async fn storage(&self, token: &str) -> Result<StorageUsage, ApiError> {
+        self.call(Method::GET, "/v1/storage", Some(token), Body::None)
+            .await
     }
 
     /// `GET /v1/collections/{id}/inbox`: complete items after `after` (the `created_ms` and

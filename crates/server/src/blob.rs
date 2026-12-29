@@ -61,6 +61,15 @@ pub enum BlobError {
     Io(String),
 }
 
+/// The volume holding the objects, in bytes (DR-134).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space {
+    /// Its size.
+    pub total: u64,
+    /// What the server may still write: free space less what the file system keeps for root.
+    pub available: u64,
+}
+
 /// Stores chunk objects. Objects never change once written.
 pub trait BlobStore: Send + Sync {
     /// Stores an object: atomically (all or nothing, even across a crash) and idempotently.
@@ -85,6 +94,10 @@ pub trait BlobStore: Send + Sync {
         after: Option<BlobKey>,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<BlobKey>, BlobError>> + Send;
+
+    /// The volume the objects are on, measured now; `None` if the store has no volume of its
+    /// own to measure (then only account quotas limit uploads).
+    fn space(&self) -> impl Future<Output = Result<Option<Space>, BlobError>> + Send;
 }
 
 impl<T: BlobStore> BlobStore for std::sync::Arc<T> {
@@ -114,6 +127,10 @@ impl<T: BlobStore> BlobStore for std::sync::Arc<T> {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<BlobKey>, BlobError>> + Send {
         T::list(self, after, limit)
+    }
+
+    fn space(&self) -> impl Future<Output = Result<Option<Space>, BlobError>> + Send {
+        T::space(self)
     }
 }
 
@@ -356,6 +373,18 @@ impl BlobStore for FsBlobStore {
         })
         .await
     }
+
+    async fn space(&self) -> Result<Option<Space>, BlobError> {
+        let root = self.root.clone();
+        blocking(move || {
+            let stats = fs4::statvfs(&root).map_err(|error| io_error(&error))?;
+            Ok(Some(Space {
+                total: stats.total_space(),
+                available: stats.available_space(),
+            }))
+        })
+        .await
+    }
 }
 
 /// A blob store operation, for failure injection.
@@ -371,12 +400,15 @@ pub enum BlobOp {
     Delete,
     /// `list`.
     List,
+    /// `space`.
+    Space,
 }
 
 #[derive(Debug, Default)]
 struct MemInner {
     objects: BTreeMap<BlobKey, Vec<u8>>,
     failures: Vec<BlobOp>,
+    space: Option<Space>,
 }
 
 /// Objects in memory, with injectable failures (for tests).
@@ -399,6 +431,12 @@ impl MemBlobStore {
     /// Makes the next call of `op` fail.
     pub fn fail_next(&self, op: BlobOp) {
         self.lock().failures.push(op);
+    }
+
+    /// Sets what `space` reports from now on (`None`, the default: no volume), so tests
+    /// control free space.
+    pub fn set_space(&self, space: Option<Space>) {
+        self.lock().space = space;
     }
 
     /// How many objects are stored.
@@ -486,6 +524,10 @@ impl BlobStore for MemBlobStore {
         });
         std::future::ready(result)
     }
+
+    fn space(&self) -> impl Future<Output = Result<Option<Space>, BlobError>> + Send {
+        std::future::ready(self.check(BlobOp::Space).map(|inner| inner.space))
+    }
 }
 
 #[cfg(test)]
@@ -557,6 +599,28 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0);
+        // The volume is measured: a real size, and never more free than that.
+        let space = store.space().await.unwrap().unwrap();
+        assert!(space.total > 0);
+        assert!(space.available <= space.total);
+    }
+
+    #[tokio::test]
+    async fn memory_store_space() {
+        let store = MemBlobStore::new();
+        // No volume until a test sets one; failures are injectable like the other calls.
+        assert_eq!(store.space().await, Ok(None));
+        let space = Space {
+            total: 100,
+            available: 40,
+        };
+        store.set_space(Some(space));
+        assert_eq!(store.space().await, Ok(Some(space)));
+        store.fail_next(BlobOp::Space);
+        assert!(matches!(store.space().await, Err(BlobError::Io(_))));
+        assert_eq!(store.space().await, Ok(Some(space)));
+        store.set_space(None);
+        assert_eq!(store.space().await, Ok(None));
     }
 
     /// Only a missing file or directory means "no such object"; any other failure is an error.
@@ -581,6 +645,9 @@ mod tests {
         assert!(matches!(store.get(&broken).await, Err(BlobError::Io(_))));
         assert!(matches!(store.size(&broken).await, Err(BlobError::Io(_))));
         assert!(matches!(store.delete(&broken).await, Err(BlobError::Io(_))));
+        // A root that is gone can't be measured.
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        assert!(matches!(store.space().await, Err(BlobError::Io(_))));
     }
 
     /// A passing failure is tried again, up to the limit; any other failure only once
