@@ -130,6 +130,9 @@ exclude_re = [
   # DR-134 (server): log_server_crossing only emits one log line; which level and message
   # (the decision) is crossing_log, pinned by crossings_log_warn_then_error_going_up_and_info_going_down.
   "storage_watch\\.rs:.*replace log_server_crossing with \\(\\)",
+  # DR-134 (server): StorageWatch only yields a Crossing when the band changed (`from != to`),
+  # so crossing_log's `to < from` -> `to <= from` differs only for a crossing that never exists.
+  "storage_watch\\.rs:.*replace < with <= in crossing_log",
   # DR-118 (harden): the bodies for other OSes (not_dumpable off Linux, lock_memory where
   # there is no mlockall, the whole cfg(not(unix)) module) are never compiled on the Linux
   # Daily. Line-anchored: the Linux versions carry the same mutant names and are tested.
