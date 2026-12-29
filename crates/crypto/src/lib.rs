@@ -12,6 +12,7 @@
 //!   (X25519 + ML-KEM-768).
 //! - [`keys`]: the key hierarchy, one type per key, so keys can't be mixed up.
 //! - [`recovery`]: the 24-word recovery key.
+//! - [`keystore`]: the keystore key and the sealed keystore file of headless devices.
 //! - [`pairing`]: the out-of-band secret that authenticates device pairing.
 //! - [`suite`]: the suite identifier stored with every encrypted object.
 //!
@@ -23,6 +24,7 @@ pub mod aead;
 pub mod hash;
 pub mod kem;
 pub mod keys;
+pub mod keystore;
 pub mod pairing;
 pub mod recovery;
 pub mod sign;
@@ -34,5 +36,5 @@ mod secret;
 #[cfg(test)]
 mod test_util;
 
-pub use error::{CryptoError, RecoveryPhraseError};
+pub use error::{CryptoError, KeystoreFormatError, RecoveryPhraseError};
 pub use rand_core::CryptoRng;

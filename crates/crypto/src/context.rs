@@ -17,6 +17,9 @@ pub(crate) const FILE_ID: &str = "oxidrive 2026-12-27 file id key";
 pub(crate) const FILE_CHUNKING: &str = "oxidrive 2026-12-27 file chunking key";
 pub(crate) const FILE_THUMB: &str = "oxidrive 2026-12-27 file thumbnail key";
 
+/// Keystore file key, from the keystore key (DR-116, docs/client.md "Device keystore").
+pub(crate) const KEYSTORE_WRAP: &str = "oxidrive 2026-12-29 keystore wrap key";
+
 /// Input to the keyed XOF that expands a chunking key into the gear table.
 pub(crate) const GEAR_TABLE: &[u8] = b"oxidrive 2026-09-28 gear table";
 
@@ -55,7 +58,7 @@ mod tests {
 
     #[test]
     fn contexts_are_distinct_and_contain_no_nul() {
-        let all: [&[u8]; 28] = [
+        let all: [&[u8]; 29] = [
             COLLECTION_META.as_bytes(),
             COLLECTION_ROOT_NODE.as_bytes(),
             NODE_HINT.as_bytes(),
@@ -65,6 +68,7 @@ mod tests {
             FILE_THUMB.as_bytes(),
             COLLECTION_ID.as_bytes(),
             RECOVERY_WRAP.as_bytes(),
+            KEYSTORE_WRAP.as_bytes(),
             ACCOUNT_META.as_bytes(),
             GEAR_TABLE,
             SIGN_AUTH_CHALLENGE.as_bytes(),
