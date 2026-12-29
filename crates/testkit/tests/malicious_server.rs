@@ -147,16 +147,28 @@ fn a_forked_victim_raises_the_fork_once_an_honest_device_attests_past_it() {
         ours,
     };
     assert_eq!(pass(&mut c).unwrap_err(), EngineError::Halted(alarm));
-    // Halted before publishing, and nothing more lands on its branch.
+    // Halted, it still published its verified head once; nothing more lands on its branch.
+    assert_eq!(c.engine.last_published().map(|head| head.hash), Some(ours));
     c.fs.write(&path("after.txt"), b"z");
     assert_eq!(c.sync(), Err(EngineError::Halted(alarm)));
     assert_eq!(server.branch().unwrap().commits(COLLECTION).len(), 2);
     assert!(c.fs.content(&path("main.txt")).is_none());
-    // The others only see c's old head: consistent, no alarm on main.
+    // That head is how the others learn about the fork.
     b.sync().unwrap();
     assert_eq!(b.engine.halted(), None);
-    pass(&mut b).unwrap();
-    assert_eq!(b.engine.halted(), None);
+    let seen = Alarm::Fork {
+        device: id(2),
+        seq: 2,
+        attested: ours,
+        ours: theirs,
+    };
+    assert_eq!(pass(&mut b).unwrap_err(), EngineError::Halted(seen));
+    // Later passes of a halted device publish nothing more.
+    for device in [&mut b, &mut c] {
+        let before = device.engine.last_published();
+        assert!(pass(device).is_err());
+        assert_eq!(device.engine.last_published(), before);
+    }
 }
 
 #[test]
@@ -179,6 +191,18 @@ fn the_others_raise_the_fork_when_the_victim_attests_its_branch_first() {
     assert_eq!(pass(&mut a).unwrap_err(), EngineError::Halted(alarm));
     b.sync().unwrap();
     assert_eq!(pass(&mut b).unwrap_err(), EngineError::Halted(alarm));
+    // Halted, a and b still published their head: the victim learns about the fork too.
+    let Err(EngineError::Halted(Alarm::Fork {
+        device,
+        seq: 2,
+        attested,
+        ours: victims,
+    })) = pass(&mut c)
+    else {
+        panic!("the victim must see the fork");
+    };
+    assert!(device == id(0) || device == id(1));
+    assert_eq!((attested, victims), (ours, theirs));
     // a's local change stays on disk, uncommitted.
     a.fs.write(&path("later.txt"), b"l");
     assert_eq!(a.sync(), Err(EngineError::Halted(alarm)));

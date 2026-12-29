@@ -5,6 +5,10 @@
 //! withholding alarm, and publish this device's own head (after it moved, else as a heartbeat
 //! every [`ATTEST_EVERY_MS`]).
 //!
+//! A halted device still publishes its last verified head once (no heartbeat): the statement
+//! stays true, and it is how the other side of a fork learns about it when this device caught
+//! the fork first (design §4).
+//!
 //! A failed publish never fails the pass: it is reported and tried again next time.
 
 use oxisoft_drive_crypto::CryptoRng;
@@ -62,6 +66,7 @@ where
     /// [`EngineError::BackfillAnchor`]).
     pub async fn attest_pass(&mut self) -> Result<HeadsReport, EngineError> {
         if let Some(alarm) = self.state.halted {
+            self.publish(&mut HeadsReport::default(), true).await;
             return Err(EngineError::Halted(alarm));
         }
         let mut report = HeadsReport::default();
@@ -99,10 +104,17 @@ where
         })
         .await?;
         if let Some(alarm) = halt {
+            self.publish(&mut report, true).await;
             return Err(EngineError::Halted(alarm));
         }
-        self.publish(&mut report).await;
+        self.publish(&mut report, false).await;
         Ok(report)
+    }
+
+    /// The head this device last published in this process, if any.
+    #[must_use]
+    pub fn last_published(&self) -> Option<Head> {
+        self.published.map(|(head, _)| head)
     }
 
     /// The alarm that halted this collection, if any (stored in the index, survives restarts).
@@ -179,15 +191,16 @@ where
     }
 
     /// Signs and posts this device's head when it moved since the last post or the last post
-    /// is older than [`ATTEST_EVERY_MS`]. A collection without commits attests nothing.
-    async fn publish(&mut self, report: &mut HeadsReport) {
+    /// is older than [`ATTEST_EVERY_MS`]; a `halted` device posts each head once, without the
+    /// heartbeat. A collection without commits attests nothing.
+    async fn publish(&mut self, report: &mut HeadsReport, halted: bool) {
         let Some(head) = self.state.head else {
             return;
         };
         let now = self.clock.now_ms();
-        let due = self
-            .published
-            .is_none_or(|(last, at)| last != head || now.saturating_sub(at) >= ATTEST_EVERY_MS);
+        let due = self.published.is_none_or(|(last, at)| {
+            last != head || (!halted && now.saturating_sub(at) >= ATTEST_EVERY_MS)
+        });
         if !due {
             return;
         }

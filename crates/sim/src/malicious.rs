@@ -19,9 +19,10 @@
 //!    victim's head after the split.
 //!
 //! At the end an honest device commits and attests once more, and the victim must be halted
-//! (unless the evidence is hidden or the server was honest, or the others already caught the
-//! fork: halted devices publish nothing, so the victim then learns nothing); the honest
-//! devices that are not halted hold the same tree.
+//! (unless the evidence is hidden or the server was honest, or the others caught the fork
+//! before any honest head past the split: a halted device publishes only the head it already
+//! had, so the victim then has nothing to compare); the honest devices that are not halted
+//! hold the same tree.
 
 use std::fmt;
 use std::sync::Arc;
@@ -321,6 +322,7 @@ impl Malicious {
     fn pass(&mut self, d: usize, checked: bool) -> Result<Option<HeadsReport>, Failure> {
         let victim = d == self.victim();
         let was_halted = self.devices[d].engine.halted().is_some();
+        let published_before = self.devices[d].engine.last_published();
         if checked {
             self.views[d].cancel_failures();
         }
@@ -353,8 +355,22 @@ impl Malicious {
                 Ok(Some(report))
             }
             Err(EngineError::Halted(alarm)) => {
-                self.log(format!("pass: d{d} halted {alarm:?}"));
+                let published = self.devices[d].engine.last_published();
+                self.log(format!(
+                    "pass: d{d} halted {alarm:?} published {published:?}"
+                ));
                 self.on_alarm(d, alarm)?;
+                // A halted honest device still publishes its head once: past the split it is
+                // evidence for the victim like any other.
+                if !victim
+                    && published != published_before
+                    && let (Some(split), Some(head)) = (self.split, published)
+                    && head.seq > split.seq
+                    && self.summary.episode != Episode::Honest
+                    && self.summary.episode != Episode::FreezeHidden
+                {
+                    self.due = true;
+                }
                 Ok(None)
             }
             Err(error) => {
@@ -462,10 +478,11 @@ impl Malicious {
         let report = self.pass(victim, true)?;
         let expect_alarm = matches!(self.summary.episode, Episode::Freeze | Episode::Fork);
         let halted = self.devices[victim].engine.halted();
-        // A fork the others caught first (the victim attested its branch before any honest
-        // head past the split) halts them before they publish: the victim then has no
-        // evidence, and the others' alarm is the detection.
+        // A fork the others caught before any honest head past the split was published (the
+        // victim attested its branch first): the halted others publish only the head they
+        // had, so the victim has no evidence, and the others' alarm is the detection.
         let caught_by_others = self.summary.episode == Episode::Fork
+            && !self.due
             && honest
                 .iter()
                 .any(|d| self.devices[*d].engine.halted().is_some());

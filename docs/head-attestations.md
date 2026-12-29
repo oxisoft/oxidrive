@@ -101,6 +101,10 @@ function in core (`crates/core/src/attest.rs`), so every case is a unit test:
   device, seq, both hashes) and returns `EngineError::ServerFork` / `ServerWithheld`. A halted
   collection makes no commits, applies no remote changes and deletes nothing locally; the files
   on disk stay as they are. It survives restarts (stored, not in memory).
+- A halted device still publishes its last verified head once (no heartbeat). The statement
+  stays true, and it is the only way the other side of a fork learns about it when this
+  device caught the fork first (the victim attested its branch early, the honest devices halt
+  on it, and without their heads the victim would never see a different hash at a seq it knows).
 - `oxidrive status` shows the halted collection with the evidence and the device names;
   `Event`/notifier raises it like a full disk (DR-134). The daemon keeps polling attestations
   so the status stays current.
@@ -132,11 +136,16 @@ function in core (`crates/core/src/attest.rs`), so every case is a unit test:
   index verifies links and refuses a broken one.
 - engine: publishes after refresh and append and on the heartbeat, not on every pass; a halted
   collection commits nothing, survives a restart; post failures don't fail a sync.
-- testkit: `FreezingServer` (stops serving commits after a seq to one device) and
-  `ForkingServer` (serves one device a different chain after a seq) wrap the in-memory server.
-- sim: freeze and fork scenarios with 3 devices under the usual faults; invariants: the victim
-  raises the alarm within one pass after an honest device attests past the split, never writes
-  a commit after it, and honest seeds (200 random) raise no alarm.
+- testkit: `MaliciousServer` (one shared in-memory server; `freeze` stops serving one device
+  commits after its current head, `fork` gives it its own copy, `hide_attestations` keeps the
+  signed heads apart); `tests/malicious_server.rs` covers freeze, hidden freeze, a fork caught
+  by the victim and a fork caught by the others first (and passed on to the victim by their
+  halted heads).
+- sim: `--scenario malicious` (3 devices, random victim and episode: honest, freeze, hidden
+  freeze, fork, under injected failures, crashes and clock steps); invariants: the victim
+  raises the alarm within one pass after an honest device (halted or not) publishes past the
+  split, never writes a commit after it, and nobody raises a false alarm. The sync scenario's
+  invariant 6 checks that an honest server raises no alarm (200 random seeds).
 - client HTTP: attest + fetch against the real server (SQLite).
 - mutants on the diff, as for DR-121/DR-123/DR-124.
 
