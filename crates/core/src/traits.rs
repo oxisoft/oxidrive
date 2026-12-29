@@ -9,7 +9,8 @@ use std::future::Future;
 
 use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, Missing, StorageSource};
 use oxisoft_drive_proto::{
-    ChunkId, CollectionId, Commit, InboxItem, InboxItemId, LeaseId, Name, NodeId, Seq, Signed,
+    ChunkId, CollectionId, Commit, CommitHash, DeviceId, InboxItem, InboxItemId, LeaseId, Name,
+    NodeId, Seq, Signed,
 };
 
 use crate::model::{BaseEntry, Stat};
@@ -281,6 +282,33 @@ pub struct IndexState {
     pub head: Option<Head>,
     /// The device's version counter (sync protocol §1).
     pub counter: u64,
+    /// The hash of every commit this device verified, by sequence number (DR-136): compares
+    /// another device's attestation of an older head with the chain this device saw.
+    pub chain: std::collections::BTreeMap<Seq, CommitHash>,
+    /// Per trusted device, the newest verified head attestation (DR-136). The server may
+    /// serve an older one later or none at all; the remembered one stays the evidence.
+    pub attested: std::collections::BTreeMap<DeviceId, Attested>,
+}
+
+/// What another device signed about its view of a collection (a verified head attestation,
+/// DR-136).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attested {
+    /// Sequence number of the head it saw.
+    pub seq: Seq,
+    /// Hash of that head.
+    pub hash: CommitHash,
+    /// When it signed, by its clock (milliseconds since the Unix epoch).
+    pub time_ms: u64,
+}
+
+impl Attested {
+    /// Whether it is newer evidence than `other`: a higher head, or the same head confirmed
+    /// later.
+    #[must_use]
+    pub fn newer_than(&self, other: &Self) -> bool {
+        (self.seq, self.time_ms) > (other.seq, other.time_ms)
+    }
 }
 
 /// A change to the index, applied atomically.
@@ -296,6 +324,10 @@ pub struct IndexTxn {
     pub head: Option<Head>,
     /// New version counter.
     pub counter: Option<u64>,
+    /// Verified commits to remember in the chain (DR-136), usually each one up to `head`.
+    pub chain: Vec<Head>,
+    /// Attestations to remember, replacing the device's previous one.
+    pub attested: Vec<(DeviceId, Attested)>,
 }
 
 impl IndexTxn {
@@ -307,6 +339,8 @@ impl IndexTxn {
             && self.remote.is_empty()
             && self.head.is_none()
             && self.counter.is_none()
+            && self.chain.is_empty()
+            && self.attested.is_empty()
     }
 
     /// Applies it to an in-memory state (what an index store does on disk).
@@ -325,6 +359,12 @@ impl IndexTxn {
         }
         if let Some(counter) = self.counter {
             state.counter = counter;
+        }
+        for head in &self.chain {
+            state.chain.insert(head.seq, head.hash);
+        }
+        for (device, attested) in &self.attested {
+            state.attested.insert(*device, *attested);
         }
     }
 }
@@ -564,5 +604,39 @@ mod tests {
             ..IndexTxn::default()
         };
         assert!(!counter.is_empty());
+        let head = Head {
+            seq: 3,
+            hash: CommitHash(oxisoft_drive_crypto::hash::Digest::from_bytes([3; 32])),
+        };
+        let chain = IndexTxn {
+            chain: vec![head],
+            ..IndexTxn::default()
+        };
+        assert!(!chain.is_empty());
+        let attested = IndexTxn {
+            attested: vec![(
+                DeviceId::from_bytes([1; 16]),
+                Attested {
+                    seq: head.seq,
+                    hash: head.hash,
+                    time_ms: 0,
+                },
+            )],
+            ..IndexTxn::default()
+        };
+        assert!(!attested.is_empty());
+    }
+
+    #[test]
+    fn newer_evidence_is_a_higher_head_or_a_later_confirmation() {
+        let at = |seq, time_ms| Attested {
+            seq,
+            hash: CommitHash(oxisoft_drive_crypto::hash::Digest::from_bytes([0; 32])),
+            time_ms,
+        };
+        assert!(at(5, 1).newer_than(&at(4, 9)));
+        assert!(at(5, 2).newer_than(&at(5, 1)));
+        assert!(!at(5, 1).newer_than(&at(5, 1)));
+        assert!(!at(4, 9).newer_than(&at(5, 1)));
     }
 }

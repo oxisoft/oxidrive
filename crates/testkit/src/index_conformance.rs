@@ -9,8 +9,8 @@
 )]
 
 use oxisoft_drive_core::{
-    BaseEntry, BaseKind, FileMeta, IndexState, IndexStore, IndexTxn, RelPath, RemoteEntry,
-    RemoteKind, RemoteNode, Stat,
+    Attested, BaseEntry, BaseKind, FileMeta, IndexState, IndexStore, IndexTxn, RelPath,
+    RemoteEntry, RemoteKind, RemoteNode, Stat,
 };
 use oxisoft_drive_crypto::hash::Digest;
 use oxisoft_drive_crypto::keys::FileKey;
@@ -25,7 +25,8 @@ use oxisoft_drive_proto::{
 macro_rules! index_conformance_tests {
     ($fresh:expr) => {
         $crate::index_conformance_tests!(@cases $fresh;
-            starts_empty, round_trips_every_kind, replaces_and_removes, empty_changes_nothing);
+            starts_empty, round_trips_every_kind, replaces_and_removes, empty_changes_nothing,
+            remembers_chain_and_attestations);
     };
     (@cases $fresh:expr; $($case:ident),*) => {
         $(
@@ -123,6 +124,19 @@ fn head(seq: u64) -> Head {
     }
 }
 
+fn device(n: u8) -> DeviceId {
+    DeviceId::from_bytes([n; 16])
+}
+
+fn attested(seq: u64, time_ms: u64) -> Attested {
+    let head = head(seq);
+    Attested {
+        seq,
+        hash: head.hash,
+        time_ms,
+    }
+}
+
 /// What the index should hold after `txns`.
 fn expected(txns: &[&IndexTxn]) -> IndexState {
     let mut state = IndexState::default();
@@ -158,6 +172,8 @@ pub async fn round_trips_every_kind<I: IndexStore>(index: &I) {
         ],
         head: Some(head(300)),
         counter: Some(41),
+        chain: vec![head(299), head(300)],
+        attested: vec![(device(7), attested(298, 1_790_000_000_123))],
     };
     index.apply(txn.clone()).await.unwrap();
     assert_eq!(index.load().await.unwrap(), expected(&[&txn]));
@@ -182,6 +198,7 @@ pub async fn replaces_and_removes<I: IndexStore>(index: &I) {
         remote: vec![(node(1), remote(1, RemoteKind::Deleted))],
         head: Some(head(2)),
         counter: None,
+        ..IndexTxn::default()
     };
     index.apply(first.clone()).await.unwrap();
     index.apply(second.clone()).await.unwrap();
@@ -200,4 +217,32 @@ pub async fn empty_changes_nothing<I: IndexStore>(index: &I) {
     index.apply(txn.clone()).await.unwrap();
     index.apply(IndexTxn::default()).await.unwrap();
     assert_eq!(index.load().await.unwrap(), expected(&[&txn]));
+}
+
+/// The chain grows by sequence number and a device's newer attestation replaces its older one
+/// (DR-136); other devices' stay.
+pub async fn remembers_chain_and_attestations<I: IndexStore>(index: &I) {
+    let first = IndexTxn {
+        head: Some(head(2)),
+        chain: vec![head(1), head(2)],
+        attested: vec![(device(7), attested(1, 10)), (device(8), attested(2, 20))],
+        ..IndexTxn::default()
+    };
+    let second = IndexTxn {
+        chain: vec![head(3)],
+        attested: vec![(device(7), attested(3, u64::from(u32::MAX) * 1_000))],
+        ..IndexTxn::default()
+    };
+    index.apply(first.clone()).await.unwrap();
+    index.apply(second.clone()).await.unwrap();
+    let loaded = index.load().await.unwrap();
+    assert_eq!(loaded, expected(&[&first, &second]));
+    assert_eq!(loaded.chain.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(loaded.chain[&3], head(3).hash);
+    assert_eq!(loaded.attested.len(), 2);
+    assert_eq!(
+        loaded.attested[&device(7)],
+        attested(3, u64::from(u32::MAX) * 1_000)
+    );
+    assert_eq!(loaded.attested[&device(8)], attested(2, 20));
 }

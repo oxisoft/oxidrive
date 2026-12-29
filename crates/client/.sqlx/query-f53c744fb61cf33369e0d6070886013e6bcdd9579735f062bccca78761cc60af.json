@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO chain (seq, hash) VALUES (?, ?)\n             ON CONFLICT (seq) DO UPDATE SET hash = excluded.hash",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "f53c744fb61cf33369e0d6070886013e6bcdd9579735f062bccca78761cc60af"
+}

@@ -12,12 +12,14 @@ use std::time::Duration;
 
 use minicbor::{Decode, Encode};
 use oxisoft_drive_core::{
-    BaseEntry, BaseKind, FileMeta, IndexError, IndexState, IndexStore, IndexTxn, RelPath,
+    Attested, BaseEntry, BaseKind, FileMeta, IndexError, IndexState, IndexStore, IndexTxn, RelPath,
     RemoteEntry, RemoteKind, RemoteNode, Stat,
 };
 use oxisoft_drive_crypto::hash::Digest;
 use oxisoft_drive_proto::api::Head;
-use oxisoft_drive_proto::{ChunkRef, CommitHash, ContentHash, Name, NodeId, RecordKey, Version};
+use oxisoft_drive_proto::{
+    ChunkRef, CommitHash, ContentHash, DeviceId, Name, NodeId, RecordKey, Version,
+};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
 };
@@ -103,6 +105,30 @@ impl SqliteIndex {
             let entry: StoredRemote = minicbor::decode(&row.entry).map_err(index_error)?;
             loaded.remote.insert(node_id(&row.node)?, entry.into_core());
         }
+        for row in sqlx::query!("SELECT seq, hash FROM chain")
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(index_error)?
+        {
+            loaded.chain.insert(
+                u64::try_from(row.seq).map_err(index_error)?,
+                CommitHash(digest(&row.hash)?),
+            );
+        }
+        for row in sqlx::query!("SELECT device, seq, hash, time_ms FROM attested")
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(index_error)?
+        {
+            loaded.attested.insert(
+                device_id(&row.device)?,
+                Attested {
+                    seq: u64::try_from(row.seq).map_err(index_error)?,
+                    hash: CommitHash(digest(&row.hash)?),
+                    time_ms: u64::try_from(row.time_ms).map_err(index_error)?,
+                },
+            );
+        }
         Ok(loaded)
     }
 
@@ -173,6 +199,7 @@ impl SqliteIndex {
                 .await
                 .map_err(index_error)?;
         }
+        put_chain_and_attestations(&mut tx, &txn).await?;
         tx.commit().await.map_err(index_error)
     }
 }
@@ -187,6 +214,49 @@ impl IndexStore for SqliteIndex {
     }
 }
 
+/// Writes the chain hashes and attestations of `txn` (DR-136), inside the caller's transaction.
+async fn put_chain_and_attestations(
+    connection: &mut sqlx::SqliteConnection,
+    txn: &IndexTxn,
+) -> Result<(), IndexError> {
+    for head in &txn.chain {
+        let (seq, hash) = (
+            i64::try_from(head.seq).map_err(index_error)?,
+            head.hash.0.as_bytes().as_slice(),
+        );
+        sqlx::query!(
+            "INSERT INTO chain (seq, hash) VALUES (?, ?)
+             ON CONFLICT (seq) DO UPDATE SET hash = excluded.hash",
+            seq,
+            hash
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(index_error)?;
+    }
+    for (device, attested) in &txn.attested {
+        let (key, seq, hash, time_ms) = (
+            device.as_bytes().as_slice(),
+            i64::try_from(attested.seq).map_err(index_error)?,
+            attested.hash.0.as_bytes().as_slice(),
+            i64::try_from(attested.time_ms).map_err(index_error)?,
+        );
+        sqlx::query!(
+            "INSERT INTO attested (device, seq, hash, time_ms) VALUES (?, ?, ?, ?)
+             ON CONFLICT (device) DO UPDATE
+             SET seq = excluded.seq, hash = excluded.hash, time_ms = excluded.time_ms",
+            key,
+            seq,
+            hash,
+            time_ms
+        )
+        .execute(&mut *connection)
+        .await
+        .map_err(index_error)?;
+    }
+    Ok(())
+}
+
 fn digest(bytes: &[u8]) -> Result<Digest, IndexError> {
     let fixed: [u8; 32] = bytes
         .try_into()
@@ -199,6 +269,13 @@ fn node_id(bytes: &[u8]) -> Result<NodeId, IndexError> {
         .try_into()
         .map_err(|_| IndexError(format!("{} bytes where a node ID belongs", bytes.len())))?;
     Ok(NodeId::from_bytes(fixed))
+}
+
+fn device_id(bytes: &[u8]) -> Result<DeviceId, IndexError> {
+    let fixed = bytes
+        .try_into()
+        .map_err(|_| IndexError(format!("{} bytes where a device ID belongs", bytes.len())))?;
+    Ok(DeviceId::from_bytes(fixed))
 }
 
 // ── the stored forms ────────────────────────────────────────────────────────────────

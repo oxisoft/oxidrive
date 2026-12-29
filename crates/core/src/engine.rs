@@ -1282,6 +1282,7 @@ where
             // The counter is already stored (above): only the head moves on.
             let mut txn = IndexTxn {
                 head: Some(new_head),
+                chain: vec![new_head],
                 ..IndexTxn::default()
             };
             txn.put = self.carried_descendants(batch);
