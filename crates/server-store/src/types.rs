@@ -50,6 +50,9 @@ pub struct AccountRow {
     pub quota_bytes: u64,
     /// Stored bytes used: the sizes of its collections' chunks.
     pub used_bytes: u64,
+    /// Marked as admin with `oxidrive-server user admin`: its devices see the server's storage
+    /// in bytes, not only as a percentage (DR-134). Grants nothing else.
+    pub admin: bool,
     /// Milliseconds since the Unix epoch.
     pub created_ms: u64,
 }

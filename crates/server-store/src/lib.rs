@@ -78,6 +78,14 @@ pub trait MetaStore: Send + Sync {
         quota_bytes: u64,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
+    /// Marks an account as admin or not (DR-134). [`StoreError::NotFound`] if it doesn't
+    /// exist.
+    fn set_admin(
+        &self,
+        id: AccountId,
+        admin: bool,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
     /// Deletes a disabled account at `now_ms`: it is marked deleted and every collection of
     /// it goes to the trash with no retention, so garbage collection frees its data. The row
     /// stays, so the ID can't come back. [`StoreError::NotFound`] if it doesn't exist,
