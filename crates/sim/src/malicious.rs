@@ -550,6 +550,25 @@ mod tests {
         assert_eq!(seen.len(), 4, "{seen:?}");
     }
 
+    /// A longer search for the daily stress job (`cargo xtask stress`): 300 seeds outside the
+    /// fixed ones above, every episode drawn often enough that a rare interleaving of a
+    /// fault, a crash and the split shows up. A failure prints its seed; replay it with
+    /// `cargo xtask sim --scenario malicious --seed N`.
+    #[test]
+    #[ignore = "long: about 300 malicious runs, daily stress job"]
+    fn many_seeds() {
+        let mut caught = 0;
+        for seed in 1000..1300 {
+            let summary = run_malicious(seed, Config::default()).unwrap_or_else(|failure| {
+                panic!("{failure}");
+            });
+            if summary.alarm.is_some() || summary.honest_halted > 0 {
+                caught += 1;
+            }
+        }
+        assert!(caught >= 100, "only {caught} of 300 runs caught an episode");
+    }
+
     #[test]
     fn a_seed_reproduces_its_run() {
         let config = Config {

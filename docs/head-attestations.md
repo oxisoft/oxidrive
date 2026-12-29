@@ -146,6 +146,12 @@ function in core (`crates/core/src/attest.rs`), so every case is a unit test:
   raises the alarm within one pass after an honest device (halted or not) publishes past the
   split, never writes a commit after it, and nobody raises a false alarm. The sync scenario's
   invariant 6 checks that an honest server raises no alarm (200 random seeds).
+  Seed counts: every push runs seeds 0..40 (`every_episode_passes_on_some_seeds`, all four
+  episodes drawn); the daily stress job (`cargo xtask stress`) runs seeds 1000..1300
+  (`many_seeds`, `#[ignore]`, about 40 s in debug) and requires at least 100 of them to catch
+  an episode. A failure prints its seed and trace; replay with
+  `cargo xtask sim --scenario malicious --seed N`, search more with
+  `cargo xtask sim --scenario malicious --runs K --from S` (memory server only).
 - client HTTP: attest + fetch against the real server (SQLite).
 - mutants on the diff, as for DR-121/DR-123/DR-124.
 
