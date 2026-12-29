@@ -271,3 +271,86 @@ fn garbage_and_untrusted_attestations_raise_nothing() {
     assert_eq!(report.dropped, 1);
     assert_eq!(b.engine.halted(), None);
 }
+
+#[test]
+fn a_device_with_its_whole_chain_fetches_no_commits_and_remembers_the_evidence() {
+    let (world, mut a, mut b) = synced();
+    pass(&mut a).unwrap();
+    let before = world.server.calls(ServerOp::CommitsAfter);
+    let report = pass(&mut b).unwrap();
+    assert_eq!(report.backfilled, 0, "{report:?}");
+    assert_eq!(
+        world.server.calls(ServerOp::CommitsAfter),
+        before,
+        "nothing to backfill, no ahead device: no commit request"
+    );
+    // a's confirmation is kept (index and engine), so a server that later hides it can't
+    // erase the evidence.
+    assert_eq!(
+        b.engine.state().attested.get(&id(0)).map(|held| held.seq),
+        Some(1)
+    );
+    assert_eq!(
+        b.index.snapshot().attested.get(&id(0)).map(|held| held.seq),
+        Some(1)
+    );
+}
+
+#[test]
+fn a_backfill_asks_for_exactly_the_commits_below_its_anchor() {
+    let (world, mut a, mut b) = synced();
+    a.fs.write(&path("two.txt"), b"x");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    let chain = b.engine.state().chain.clone();
+    // a moves on (seq 3) without b: the server holds more than b's anchor (its head, seq 2).
+    a.fs.write(&path("three.txt"), b"x");
+    a.sync().unwrap();
+    b.index.forget_chain();
+    world.reopen(&mut b).unwrap();
+    forge(
+        &world,
+        0,
+        1,
+        chain[&1],
+        oxisoft_drive_core::Clock::now_ms(&*world.clock),
+    );
+    let before = world.server.commit_limits().len();
+    let report = pass(&mut b).unwrap();
+    assert_eq!(report.backfilled, 2, "{report:?}");
+    assert_eq!(
+        world.server.commit_limits()[before..],
+        [2],
+        "one request for seq 1..=2, none past the anchor"
+    );
+}
+
+#[test]
+fn a_backfill_longer_than_a_page_fetches_every_page() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    for n in 0..300 {
+        a.fs.write(&path("count.txt"), format!("{n}").as_bytes());
+        a.sync().unwrap();
+    }
+    a.fs.write(&path("last.txt"), b"x");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    let chain = b.engine.state().chain.clone();
+    assert_eq!(chain.len(), 301);
+    b.index.forget_chain();
+    world.reopen(&mut b).unwrap();
+    forge(
+        &world,
+        0,
+        5,
+        chain[&5],
+        oxisoft_drive_core::Clock::now_ms(&*world.clock),
+    );
+    let before = world.server.commit_limits().len();
+    let report = pass(&mut b).unwrap();
+    assert_eq!(report.backfilled, 301, "{report:?}");
+    assert_eq!(b.engine.state().chain, chain);
+    assert_eq!(world.server.commit_limits()[before..], [256, 45]);
+}

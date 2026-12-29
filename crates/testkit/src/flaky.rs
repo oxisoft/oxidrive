@@ -73,6 +73,7 @@ struct State {
     hook_at: Option<(usize, PendingHook)>,
     full: Option<ServerError>,
     refusals: usize,
+    limits: Vec<u32>,
 }
 
 /// A server whose requests fail on demand.
@@ -172,6 +173,11 @@ impl<S> Flaky<S> {
         self.lock().operations
     }
 
+    /// The `limit` of every `commits_after` call so far, in order.
+    pub fn commit_limits(&self) -> Vec<u32> {
+        self.lock().limits.clone()
+    }
+
     /// How many calls of `op` ran so far.
     #[must_use]
     pub fn calls(&self, op: ServerOp) -> usize {
@@ -238,6 +244,7 @@ impl<S: ServerApi> ServerApi for Flaky<S> {
         limit: u32,
     ) -> impl Future<Output = Result<Commits, ServerError>> + Send {
         let failed = self.failure(ServerOp::CommitsAfter).is_some();
+        self.lock().limits.push(limit);
         async move {
             if failed {
                 return Err(unavailable());
