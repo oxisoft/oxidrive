@@ -5,8 +5,8 @@
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use oxisoft_drive_core::{HeadAttestApi, InboxClaimApi, ServerApi, ServerError};
-use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, Missing};
+use oxisoft_drive_core::{DevicesApi, HeadAttestApi, InboxClaimApi, ServerApi, ServerError};
+use oxisoft_drive_proto::api::{AppendResult, Commits, Devices, Head, InboxItems, Missing};
 use oxisoft_drive_proto::{
     ChunkId, CollectionId, Commit, HeadAttestation, InboxItemId, LeaseId, Seq, Signed,
 };
@@ -34,6 +34,8 @@ pub enum ServerOp {
     Attest,
     /// `attestations` (DR-136).
     Attestations,
+    /// `devices` (DR-137).
+    Devices,
 }
 
 /// How an injected failure behaves.
@@ -67,7 +69,7 @@ impl std::fmt::Debug for PendingHook {
 struct State {
     failures: Vec<(ServerOp, ServerFailure)>,
     operations: usize,
-    calls: [usize; 10],
+    calls: [usize; ServerOp::Devices as usize + 1],
     fail_at: Option<(usize, ServerFailure)>,
     fail_call: Option<(ServerOp, usize, ServerFailure)>,
     hook_at: Option<(usize, PendingHook)>,
@@ -368,6 +370,18 @@ impl<S: HeadAttestApi> HeadAttestApi for Flaky<S> {
                 return Err(unavailable());
             }
             self.inner.attestations(collection).await
+        }
+    }
+}
+
+impl<S: DevicesApi> DevicesApi for Flaky<S> {
+    fn devices(&self) -> impl Future<Output = Result<Devices, ServerError>> + Send {
+        let failed = self.failure(ServerOp::Devices).is_some();
+        async move {
+            if failed {
+                return Err(unavailable());
+            }
+            self.inner.devices().await
         }
     }
 }

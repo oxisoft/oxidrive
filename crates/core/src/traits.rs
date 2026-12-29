@@ -249,6 +249,15 @@ pub trait HeadAttestApi: ServerApi {
     ) -> impl Future<Output = Result<Vec<Signed<HeadAttestation>>, ServerError>> + Send;
 }
 
+/// The account's device list (DR-137, `docs/device-list.md`): what a full device needs besides
+/// [`ServerApi`] to learn which devices the account trusts. The server only stores the signed
+/// list and the certificates; the answer is untrusted input for [`crate::verify_devices`].
+pub trait DevicesApi: ServerApi {
+    /// The current signed device list with the certificates of every listed device (trusted
+    /// and revoked), as the server has them (`GET /v1/devices`).
+    fn devices(&self) -> impl Future<Output = Result<Devices, ServerError>> + Send;
+}
+
 /// The claiming side of the photo inbox (DR-123, docs/photo-inbox.md): what an unlocked
 /// device needs besides [`ServerApi`] to list complete inbox items and drop them after the
 /// claim commit. Full sessions only; the locked uploader never gets this.

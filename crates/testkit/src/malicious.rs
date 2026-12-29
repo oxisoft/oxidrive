@@ -11,8 +11,8 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use oxisoft_drive_core::{HeadAttestApi, ServerApi, ServerError};
-use oxisoft_drive_proto::api::{AppendResult, Commits, Head, Missing};
+use oxisoft_drive_core::{DevicesApi, HeadAttestApi, ServerApi, ServerError};
+use oxisoft_drive_proto::api::{AppendResult, Commits, Devices, Head, Missing};
 use oxisoft_drive_proto::{
     ChunkId, CollectionId, Commit, DeviceId, HeadAttestation, LeaseId, Seq, Signed,
 };
@@ -241,6 +241,13 @@ impl ServerApi for MaliciousServer {
             Route::Main | Route::Frozen(_) => self.shared.main.get_chunk(collection, id).await,
             Route::Branch(branch) => branch.get_chunk(collection, id).await,
         }
+    }
+}
+
+impl DevicesApi for MaliciousServer {
+    /// Honest for now: everyone sees the main server's list (DR-137 adds the old-list fault).
+    fn devices(&self) -> impl Future<Output = Result<Devices, ServerError>> + Send {
+        self.shared.main.devices()
     }
 }
 

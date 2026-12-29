@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use oxisoft_drive_core::{HeadAttestApi, InboxClaimApi, ServerApi, ServerError};
-use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, InboxListing, Missing};
+use oxisoft_drive_core::{DevicesApi, HeadAttestApi, InboxClaimApi, ServerApi, ServerError};
+use oxisoft_drive_proto::api::{
+    AppendResult, Commits, Devices, Head, InboxItems, InboxListing, Missing,
+};
 use oxisoft_drive_proto::{
     ChunkId, CollectionId, Commit, DeviceId, HeadAttestation, InboxItemId, LeaseId, ProtoError,
     Seq, Signed,
@@ -25,6 +27,8 @@ struct Collection {
 struct Inner {
     collections: BTreeMap<CollectionId, Collection>,
     next_lease: u128,
+    /// The account's device list (DR-137), as given, unchecked.
+    devices: Option<Devices>,
 }
 
 /// An in-memory server, shared by several devices through `Arc` (core executor §5). Wrap it
@@ -270,6 +274,20 @@ impl MemServer {
             .get(&collection)
             .and_then(|c| c.chunks.get(id.0.as_bytes()).cloned())
             .ok_or(ServerError::NotFound)
+    }
+}
+
+impl MemServer {
+    /// Serves `devices` from now on, checking nothing (DR-137): the reader must verify.
+    pub fn set_devices(&self, devices: Devices) {
+        self.lock().devices = Some(devices);
+    }
+}
+
+impl DevicesApi for MemServer {
+    /// The list last given to [`MemServer::set_devices`], or [`ServerError::NotFound`].
+    fn devices(&self) -> impl Future<Output = Result<Devices, ServerError>> + Send {
+        std::future::ready(self.lock().devices.clone().ok_or(ServerError::NotFound))
     }
 }
 

@@ -7,11 +7,14 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use oxisoft_drive_core::{HeadAttestApi, InboxClaimApi, InboxUploadApi, ServerApi, ServerError};
+use oxisoft_drive_core::{
+    DevicesApi, HeadAttestApi, InboxClaimApi, InboxUploadApi, ServerApi, ServerError,
+};
 use oxisoft_drive_crypto::keys::{AccountKey, AccountSigningKey, DeviceIdentity};
 use oxisoft_drive_crypto::sign::{SignContext, SigningKey};
 use oxisoft_drive_proto::api::{
-    AppendResult, Commits, CreateCollection, Head, InboxItems, InboxListing, Missing, PutKeys,
+    AppendResult, Commits, CreateCollection, Devices, Head, InboxItems, InboxListing, Missing,
+    PutKeys,
 };
 use oxisoft_drive_proto::{
     AccountId, CertificateHash, ChunkId, CollectionId, Commit, DEVICE_FORMAT, DeviceCertificate,
@@ -462,6 +465,13 @@ impl<M: MetaStore> ServiceServer<M> {
 /// Decodes a stored `Signed<..>`, as the HTTP handler does.
 fn decode<T: for<'b> minicbor::Decode<'b, ()>>(bytes: &[u8]) -> Result<T, ServerError> {
     minicbor::decode(bytes).map_err(|error| ServerError::Rejected(error.to_string()))
+}
+
+impl<M: MetaStore> DevicesApi for ServiceServer<M> {
+    fn devices(&self) -> impl Future<Output = Result<Devices, ServerError>> + Send {
+        let result = self.run(self.service.devices(self.account));
+        std::future::ready(result.map_err(server_error))
+    }
 }
 
 impl<M: MetaStore> HeadAttestApi for ServiceServer<M> {

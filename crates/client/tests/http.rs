@@ -9,7 +9,7 @@ use std::time::Duration;
 use oxisoft_drive_client::http::{
     Api, ApiError, Events, HttpServer, Notice, Session, Trust, key_pin,
 };
-use oxisoft_drive_core::{HeadAttestApi, ServerApi, ServerError};
+use oxisoft_drive_core::{DevicesApi, HeadAttestApi, ServerApi, ServerError};
 use oxisoft_drive_crypto::hash::Digest;
 use oxisoft_drive_crypto::keys::DeviceIdentity;
 use oxisoft_drive_proto::api::{
@@ -380,6 +380,28 @@ fn the_engine_publishes_and_reads_head_attestations() {
             first.attestations(foreign).await,
             Err(ServerError::Rejected(_) | ServerError::NotFound)
         ));
+        stop(server).await;
+    });
+}
+
+#[test]
+fn the_engine_reads_the_device_list() {
+    // DR-137: core's DevicesApi over HTTP. Every device reads the same signed list, which
+    // names both devices, with a certificate for each.
+    let prepared = prepare(1, None, "");
+    runtime().block_on(async {
+        let server = start(&prepared).await;
+        let first = HttpServer::new(session(&prepared, 0));
+        let second = HttpServer::new(session(&prepared, 1));
+        let given = first.devices().await.unwrap();
+        assert_eq!(second.devices().await.unwrap(), given);
+        let list = given.list.decode_unverified().unwrap();
+        let mut listed: Vec<_> = list.devices.iter().map(|entry| entry.device).collect();
+        listed.sort();
+        let mut expected = vec![first.session().device(), second.session().device()];
+        expected.sort();
+        assert_eq!(listed, expected);
+        assert_eq!(given.certificates.len(), 2);
         stop(server).await;
     });
 }
