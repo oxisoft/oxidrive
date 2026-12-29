@@ -583,11 +583,21 @@ fn the_event_socket_follows_tls_and_reports_losing_the_server() {
     });
 }
 
+/// The next notice, skipping storage levels: the test server keeps its blobs on the host's
+/// disk, so a runner disk over 80% full greets every socket with a Storage event (DR-134).
 async fn notice(events: &mut Events) -> Notice {
-    tokio::time::timeout(Duration::from_secs(10), events.next())
-        .await
-        .expect("a notice within 10 s")
-        .expect("the socket task is running")
+    loop {
+        let notice = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("a notice within 10 s")
+            .expect("the socket task is running");
+        if !matches!(
+            notice,
+            Notice::Event(oxisoft_drive_proto::api::Event::Storage { .. })
+        ) {
+            return notice;
+        }
+    }
 }
 
 #[test]
