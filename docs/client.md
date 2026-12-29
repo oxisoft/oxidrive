@@ -153,6 +153,10 @@ a 0700 directory, written atomically (temp file, sync, rename).
   for the admin's backup. The daemon reads the key file named by
   `OXIDRIVE_KEYSTORE_KEY_FILE` (a systemd credential or a docker secret fits); the file
   may hold the words, 64 hex digits or the 32 raw bytes.
+- Where the key file lives decides what the sealing buys. The default `keystore.key` sits
+  on the same disk as the keystore, which guards against a copied keystore file but not
+  against a stolen disk. For at-rest protection keep the key on another medium (systemd
+  credential, docker secret, removable media) and keep the 24 words offline.
 - There is no passphrase and no password hashing (no Argon2): the key already has full
   strength, so there is nothing to stretch.
 - File format v1: `"OXKS"` (4) | version 1 (1) | nonce (24) | ciphertext | tag (16). The

@@ -13,6 +13,7 @@ use oxisoft_drive_crypto::keys::{
     AccountKemKey, AccountKey, AccountSigningKey, CollectionKey, DeviceIdentity, FileKey,
     RecoveryWrapKey,
 };
+use oxisoft_drive_crypto::keystore::KeystoreKey;
 use oxisoft_drive_crypto::recovery::RecoveryKey;
 use oxisoft_drive_crypto::sign::{VERIFYING_KEY_LEN, VerifyingKey};
 use oxisoft_drive_crypto::suite::Suite;
@@ -124,6 +125,8 @@ pub struct Keys {
     /// The file the chunk target seals and opens chunk objects of (DR-121: chunk keys are
     /// per file).
     pub file: FileKey,
+    /// Opens hostile keystore files (DR-116).
+    pub keystore: KeystoreKey,
 }
 
 /// The fixed keys, derived from a seeded RNG so a crash reproduces.
@@ -137,8 +140,23 @@ pub fn keys() -> &'static Keys {
             recovery: RecoveryKey::generate(&mut rng).wrap_key(),
             collection: CollectionKey::generate(&mut rng, 0),
             file: FileKey::generate(&mut rng),
+            keystore: KeystoreKey::generate(&mut rng),
         }
     })
+}
+
+/// Reads `data[1..]` as a keystore key file (`data[0]` even) or opens it as a keystore file
+/// with the fixed keystore key (`data[0]` odd). Both read bytes from disk the admin or an
+/// attacker with file access controls (DR-116).
+pub fn keystore_open(data: &[u8]) {
+    let Some((&sel, bytes)) = data.split_first() else {
+        return;
+    };
+    if sel % 2 == 0 {
+        drop(KeystoreKey::from_key_file(bytes));
+    } else {
+        drop(keys().keystore.open(bytes));
+    }
 }
 
 /// Associated data the unwrap target uses for every open.

@@ -13,6 +13,7 @@ use oxisoft_drive_crypto::kem::{self, WrapContext};
 use oxisoft_drive_crypto::keys::{
     AccountKemKey, AccountKey, AccountSigningKey, CollectionKey, DeviceIdentity, FileKey,
 };
+use oxisoft_drive_crypto::keystore::KeystoreKey;
 use oxisoft_drive_crypto::pairing::PairingSecret;
 use oxisoft_drive_crypto::recovery::RecoveryKey;
 use oxisoft_drive_fuzz::{AAD, CHUNK_COLLECTION, CHUNK_CONTENT, chunk_keys, frame_inner, keys};
@@ -222,6 +223,23 @@ fn main() -> Result<(), Error> {
         &fresh,
     )?;
     write(&dir, t, "to-account", Some(6), &sealed)?;
+
+    // Keystore key files (raw, hex, words) and a keystore file sealed with the fixed key.
+    let t = "keystore_open";
+    let raw: [u8; 32] = std::array::from_fn(|i| u8::try_from(i).unwrap_or(0));
+    write(&dir, t, "key-raw", Some(0), &raw)?;
+    let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    write(&dir, t, "key-hex", Some(0), format!("{hex}\n").as_bytes())?;
+    let words = KeystoreKey::generate(&mut rng).to_words()?;
+    write(&dir, t, "key-words", Some(0), words.as_bytes())?;
+    let payload = [
+        account.as_bytes().as_slice(),
+        device.to_keystore_bytes().as_slice(),
+    ]
+    .concat();
+    let file = k.keystore.seal(&mut rng, &payload)?;
+    write(&dir, t, "file", Some(1), &file)?;
+    write(&dir, t, "file-header", Some(1), &file[..5])?;
 
     // Chunk objects (mode 0: whole objects under the ID of CHUNK_CONTENT) and authenticated
     // inner content (mode 1: padded content, mode 2: flags + original length + stored bytes).
