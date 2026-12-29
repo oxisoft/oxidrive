@@ -213,6 +213,54 @@ fn a_signed_head_the_server_never_serves_is_withholding() {
 }
 
 #[test]
+fn an_index_older_than_head_attestations_backfills_its_chain() {
+    let (world, mut a, mut b) = synced();
+    for name in ["two.txt", "three.txt"] {
+        a.fs.write(&path(name), b"x");
+        a.sync().unwrap();
+    }
+    b.sync().unwrap();
+    let chain = b.engine.state().chain.clone();
+    assert_eq!(chain.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+    b.index.forget_chain();
+    world.reopen(&mut b).unwrap();
+    assert!(b.engine.state().chain.is_empty());
+    // a attests an older head honestly: b needs its own hash at seq 2 to compare.
+    forge(
+        &world,
+        0,
+        2,
+        chain[&2],
+        oxisoft_drive_core::Clock::now_ms(&*world.clock),
+    );
+    let report = pass(&mut b).unwrap();
+    assert_eq!(report.backfilled, 3, "{report:?}");
+    assert_eq!(b.engine.state().chain, chain);
+    assert_eq!(b.index.snapshot().chain, chain);
+    assert_eq!(b.engine.halted(), None);
+    // The same older head with another hash is a fork, found through the backfilled chain.
+    b.index.forget_chain();
+    world.reopen(&mut b).unwrap();
+    let other = CommitHash(Digest::from_bytes([6; 32]));
+    forge(
+        &world,
+        0,
+        2,
+        other,
+        oxisoft_drive_core::Clock::now_ms(&*world.clock) + 1,
+    );
+    assert_eq!(
+        pass(&mut b).unwrap_err(),
+        EngineError::Halted(Alarm::Fork {
+            device: id(0),
+            seq: 2,
+            attested: other,
+            ours: chain[&2],
+        })
+    );
+}
+
+#[test]
 fn garbage_and_untrusted_attestations_raise_nothing() {
     let (world, _a, mut b) = synced();
     // Device 5 is not trusted (the world trusts 0 and 1).
