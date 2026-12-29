@@ -78,6 +78,7 @@ impl From<ServiceError> for ApiError {
             ServiceError::KeyEpochMoved(_) => ErrorCode::KeyEpochMoved,
             ServiceError::TooLarge => ErrorCode::TooLarge,
             ServiceError::QuotaExceeded => ErrorCode::QuotaExceeded,
+            ServiceError::StorageFull => ErrorCode::StorageFull,
             ServiceError::Store(_) | ServiceError::Blob(_) => ErrorCode::Internal,
         };
         let message = if code == ErrorCode::Internal {

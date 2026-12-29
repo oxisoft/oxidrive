@@ -217,6 +217,7 @@ where
     ///
     /// [`ServiceError::Invalid`] for a bad signature or header, [`ServiceError::TooLarge`]
     /// past the batch limit, [`ServiceError::QuotaExceeded`] for a full account,
+    /// [`ServiceError::StorageFull`] for a full server,
     /// [`ServiceError::Conflict`] for an item ID in use.
     pub async fn create_inbox_item(
         &self,
@@ -239,6 +240,7 @@ where
         if row.used_bytes >= row.quota_bytes {
             return Err(ServiceError::QuotaExceeded);
         }
+        self.ensure_room(0).await?;
         let now = self.clock.now_ms();
         self.meta
             .create_inbox_item(&NewInboxItem {
@@ -268,7 +270,7 @@ where
     /// [`ServiceError::NotFound`] for no such open item of this device,
     /// [`ServiceError::BadLease`] for a chunk the item doesn't declare, and the errors of a
     /// chunk upload ([`ServiceError::TooLarge`], [`ServiceError::Invalid`],
-    /// [`ServiceError::QuotaExceeded`]).
+    /// [`ServiceError::QuotaExceeded`], [`ServiceError::StorageFull`]).
     pub async fn put_inbox_chunk(
         &self,
         caller: InboxCaller,
