@@ -495,6 +495,101 @@ pub enum Event {
         #[n(0)]
         collection: CollectionId,
     },
+    /// The account or the server crossed 80, 90, 95 or 100 percent, either way
+    /// (`docs/storage-usage.md` §3). Also sent once on connect when either is at 80 or more.
+    #[n(6)]
+    Storage {
+        /// The account's percentage (`None`: unlimited quota).
+        #[n(0)]
+        account_percent: Option<u8>,
+        /// The server's percentage (`None`: nothing to measure).
+        #[n(1)]
+        server_percent: Option<u8>,
+    },
+}
+
+/// Which limit a storage percentage comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cbor(index_only)]
+pub enum StorageSource {
+    /// The account quota.
+    #[n(0)]
+    Account,
+    /// The server's disk.
+    #[n(1)]
+    Server,
+}
+
+/// The server's disk in bytes: only for accounts the admin marked as admin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct ServerBytes {
+    /// Bytes used on the volume (`total - free`).
+    #[n(0)]
+    pub used: u64,
+    /// Bytes uploads may fill: `total - reserve`.
+    #[n(1)]
+    pub usable: u64,
+    /// The volume's size.
+    #[n(2)]
+    pub total: u64,
+}
+
+/// `GET /v1/storage`: how full the account and the server are (`docs/storage-usage.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct StorageUsage {
+    /// Bytes the account stores.
+    #[n(0)]
+    pub account_used: u64,
+    /// Bytes the account may store; `u64::MAX` = unlimited.
+    #[n(1)]
+    pub account_quota: u64,
+    /// The server's percentage, whole percent (`None`: the store has no volume to measure).
+    #[n(2)]
+    pub server_percent: Option<u8>,
+    /// The server in bytes (admins only).
+    #[n(3)]
+    pub server_bytes: Option<ServerBytes>,
+}
+
+/// `used` of `limit` in whole percent, rounded down, but 100 at or past the limit; a zero
+/// limit is full.
+#[must_use]
+pub fn storage_percent(used: u64, limit: u64) -> u8 {
+    if used >= limit {
+        return 100;
+    }
+    let percent = u128::from(used) * 100 / u128::from(limit);
+    // used < limit, so percent < 100.
+    u8::try_from(percent).unwrap_or(99).min(99)
+}
+
+impl StorageUsage {
+    /// The account's percentage; `None` for an unlimited quota.
+    #[must_use]
+    pub fn account_percent(&self) -> Option<u8> {
+        (self.account_quota != u64::MAX)
+            .then(|| storage_percent(self.account_used, self.account_quota))
+    }
+
+    /// The percentage to show and where it comes from: the higher of account and server
+    /// (the account on a tie); `None` when neither has a limit.
+    #[must_use]
+    pub fn level(&self) -> Option<(u8, StorageSource)> {
+        level(self.account_percent(), self.server_percent)
+    }
+}
+
+/// The higher of the two percentages and its source (the account on a tie).
+#[must_use]
+pub fn level(account: Option<u8>, server: Option<u8>) -> Option<(u8, StorageSource)> {
+    match (account, server) {
+        (None, None) => None,
+        (None, Some(s)) => Some((s, StorageSource::Server)),
+        (Some(a), Some(s)) if s > a => Some((s, StorageSource::Server)),
+        (Some(a), _) => Some((a, StorageSource::Account)),
+    }
 }
 
 /// `PUT /v1/inbox/items/{item}/chunks/{chunk}`: whether the item is complete now.
@@ -579,6 +674,10 @@ pub enum ErrorCode {
     /// the same commit.
     #[n(10)]
     KeyEpochMoved,
+    /// The server's disk is down to its reserve (`docs/storage-usage.md` §4): pause uploads
+    /// and keep them queued until space returns. Never retry at once.
+    #[n(11)]
+    StorageFull,
 }
 
 /// The body of every error response.
@@ -838,6 +937,13 @@ mod tests {
             Event::Attestation {
                 collection: CollectionId::from_bytes([1; 16]),
             },
+            Event::Inbox {
+                collection: CollectionId::from_bytes([1; 16]),
+            },
+            Event::Storage {
+                account_percent: Some(81),
+                server_percent: None,
+            },
         ] {
             round_trip(&event);
         }
@@ -853,6 +959,7 @@ mod tests {
             ErrorCode::Unsupported,
             ErrorCode::Internal,
             ErrorCode::KeyEpochMoved,
+            ErrorCode::StorageFull,
         ] {
             round_trip(&ErrorBody {
                 code,
@@ -888,9 +995,92 @@ mod tests {
         assert_eq!(new.note, None);
     }
 
+    #[test]
+    fn storage_usage_round_trips_and_is_frozen() {
+        let usage = StorageUsage {
+            account_used: 5,
+            account_quota: 10,
+            server_percent: Some(42),
+            server_bytes: Some(ServerBytes {
+                used: 1,
+                usable: 2,
+                total: 3,
+            }),
+        };
+        round_trip(&usage);
+        round_trip(&StorageSource::Server);
+        // Wire shape: a map with keys 0..3; changing it breaks every client.
+        assert_eq!(
+            hex(&minicbor::to_vec(usage).unwrap()),
+            "a4000501\
+             0a02182a03a3000101020203"
+        );
+        assert_eq!(
+            hex(&minicbor::to_vec(Event::Storage {
+                account_percent: Some(90),
+                server_percent: None,
+            })
+            .unwrap()),
+            "820681185a"
+        );
+        assert_eq!(
+            hex(&minicbor::to_vec(ErrorCode::StorageFull).unwrap()),
+            "0b"
+        );
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        bytes.iter().fold(String::new(), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+    }
+
+    #[test]
+    fn storage_percent_rounds_down_and_is_100_at_the_limit() {
+        assert_eq!(storage_percent(0, 100), 0);
+        assert_eq!(storage_percent(799, 1000), 79);
+        assert_eq!(storage_percent(800, 1000), 80);
+        assert_eq!(storage_percent(999, 1000), 99);
+        assert_eq!(storage_percent(1000, 1000), 100);
+        assert_eq!(storage_percent(1001, 1000), 100);
+        assert_eq!(storage_percent(0, 0), 100);
+        assert_eq!(storage_percent(u64::MAX - 1, u64::MAX), 99);
+    }
+
+    #[test]
+    fn level_takes_the_higher_and_names_it() {
+        let mut usage = StorageUsage {
+            account_used: 85,
+            account_quota: 100,
+            server_percent: None,
+            server_bytes: None,
+        };
+        assert_eq!(usage.account_percent(), Some(85));
+        assert_eq!(usage.level(), Some((85, StorageSource::Account)));
+        usage.server_percent = Some(85);
+        assert_eq!(usage.level(), Some((85, StorageSource::Account)));
+        usage.server_percent = Some(86);
+        assert_eq!(usage.level(), Some((86, StorageSource::Server)));
+        usage.account_quota = u64::MAX;
+        assert_eq!(usage.account_percent(), None);
+        assert_eq!(usage.level(), Some((86, StorageSource::Server)));
+        usage.server_percent = None;
+        assert_eq!(usage.level(), None);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
         /// Hostile bytes produce errors, never panics or unbounded allocation.
+        #[test]
+        fn storage_percent_is_bounded_and_monotonic(used in any::<u64>(), more in any::<u64>(), limit in any::<u64>()) {
+            let p = storage_percent(used, limit);
+            prop_assert!(p <= 100);
+            prop_assert_eq!(p == 100, used >= limit);
+            prop_assert!(storage_percent(used.saturating_add(more), limit) >= p);
+        }
+
         #[test]
         fn random_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
             let _ = minicbor::decode::<CreateAccount>(&bytes);
@@ -898,6 +1088,7 @@ mod tests {
             let _ = minicbor::decode::<PairingState>(&bytes);
             let _ = minicbor::decode::<Event>(&bytes);
             let _ = minicbor::decode::<ErrorBody>(&bytes);
+            let _ = minicbor::decode::<StorageUsage>(&bytes);
             let _ = minicbor::decode::<crate::NodeRecord>(&bytes);
             let _ = crate::PairingCode::from_bytes(&bytes);
         }
