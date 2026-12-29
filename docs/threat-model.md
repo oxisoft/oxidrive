@@ -55,6 +55,17 @@ Cannot (by design):
   claimers check grant and item against the device certificate and the current device list
   (`crates/core/src/inbox.rs:72`); the payload is sealed to the account's X-Wing key with AAD
   binding account, collection, device, item and epochs (`crates/proto/src/inbox.rs:247`);
+- **freeze** a device ("no new commits" forever) or **fork** devices (different chains after a
+  common prefix) unnoticed once another device attests past the split: every device publishes a
+  signed head attestation after a refresh or commit, and after each refresh checks the
+  attestations of trusted devices against its own hash chain (`crates/core/src/attest.rs:158`).
+  A different hash at a seq it knows is a fork, a seq above what the server serves (after a
+  second refresh) is withholding; either halts that collection, stored in the index, with no
+  commit, apply or delete, across restarts (`crates/core/src/engine.rs:255`; resuming is a
+  user decision, no command for it yet). A halted
+  device still publishes its last verified head once, so the other side of a fork learns too.
+  Tested by `crates/testkit/tests/malicious_server.rs` and `oxidrive-sim --scenario malicious`
+  (DR-136);
 - make a claimed or user-deleted photo come back by replaying its inbox item: the node ID is
   derived from the item ID under the collection's ID key (`crates/proto/src/inbox.rs:362`), so
   the claimer finds the node (live or tombstone) and only deletes the item
@@ -62,12 +73,11 @@ Cannot (by design):
 
 Can today (gaps):
 
-- **freeze** a device: answer "no new commits" forever. The client does not compare its head
-  with other devices' signed head attestations (`crates/core/src/remote.rs:160`), so it can't
-  tell "nothing changed" from "the server hides changes". Ticket DR-136.
-- **fork** devices: show device A one chain and device B another after a common prefix. Head
-  attestations exist in the format (`crates/proto/src/device.rs:226`) and the server stores
-  them, but no client checks them yet. Ticket DR-136.
+- **freeze** a device unnoticed only if it also keeps every other device's head attestations
+  from it (and its own from them): then no alarm is possible, only the freshness age grows
+  ("confirmed current by another device <age> ago" in `oxidrive status`, warned after 24 h). A
+  freeze or fork the other devices do attest is caught, see below (DR-136,
+  `docs/head-attestations.md` §5). One device alone has nothing to compare with.
 - **roll back the device list** on the client: the engine takes a static trusted-device map
   (`crates/core/src/engine.rs:59`); nothing on the client verifies the signed device list or
   remembers the highest version seen, so a revoked device could be presented as trusted again.
@@ -374,7 +384,7 @@ Accepted risks:
 
 New from this review:
 
-- DR-136: client freshness and fork detection with head attestations.
+- DR-136: client freshness and fork detection with head attestations. Done (`docs/head-attestations.md`).
 - DR-137: client verifies the signed device list and refuses version rollback; binds each revoke
   to a chain position so commits a revoked device signs later are refused by clients too.
 - DR-138: index file private (0600) and deleted names wiped from disk (`secure_delete`).
