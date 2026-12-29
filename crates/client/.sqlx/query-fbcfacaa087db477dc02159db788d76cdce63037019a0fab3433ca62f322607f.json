@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO attested (device, seq, hash, time_ms) VALUES (?, ?, ?, ?)\n             ON CONFLICT (device) DO UPDATE\n             SET seq = excluded.seq, hash = excluded.hash, time_ms = excluded.time_ms",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "fbcfacaa087db477dc02159db788d76cdce63037019a0fab3433ca62f322607f"
+}

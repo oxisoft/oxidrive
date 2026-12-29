@@ -6,6 +6,7 @@
 //! [`Plan`]. Every sync decision, including conflict handling, lives there, so it can be
 //! tested exhaustively. An executor (next step) carries plans out.
 
+mod attest;
 mod engine;
 mod error;
 mod inbox;
@@ -21,9 +22,12 @@ mod scan;
 mod traits;
 mod wipe;
 
+pub use attest::{
+    Alarm, AttestInput, AttestReport, BackfillError, backfill_chain, check_attestations,
+};
 pub use engine::{
-    ClaimReport, ConflictTag, Engine, EngineConfig, IgnoreRule, InboxAuthority, SyncReport,
-    UploadCheck,
+    ATTEST_EVERY_MS, ClaimReport, ConflictTag, Engine, EngineConfig, HeadsReport, IgnoreRule,
+    InboxAuthority, SyncReport, UploadCheck,
 };
 pub use error::EngineError;
 pub use inbox::{Claim, InboxUploader, Photo, Uploaded, check_item, claim_item, item_node};
@@ -40,7 +44,7 @@ pub use remote::{CollectionKeys, FileMeta, RemoteEntry, RemoteState};
 pub use rotation::{RotatedKeys, RotationError, RotationInput, rotate_keys};
 pub use scan::{ENGINE_DIR, MARKER, Scan, content_hash, is_engine_path, marker_path, scan};
 pub use traits::{
-    Clock, DirEntry, DirList, FileSystem, FsEntry, FsError, InboxClaimApi, InboxUploadApi,
-    IndexError, IndexState, IndexStore, IndexTxn, ServerApi, ServerError, TempId,
+    Attested, Clock, DirEntry, DirList, FileSystem, FsEntry, FsError, HeadAttestApi, InboxClaimApi,
+    InboxUploadApi, IndexError, IndexState, IndexStore, IndexTxn, ServerApi, ServerError, TempId,
 };
 pub use wipe::{WipeError, WipeOutcome, WipeScope, Wiper, apply_wipe, resume_wipe};

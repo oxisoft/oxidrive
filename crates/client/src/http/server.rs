@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use oxisoft_drive_core::{InboxClaimApi, InboxUploadApi, ServerApi, ServerError};
+use oxisoft_drive_core::{HeadAttestApi, InboxClaimApi, InboxUploadApi, ServerApi, ServerError};
 use oxisoft_drive_proto::api::{AppendResult, Commits, ErrorCode, Head, InboxItems, Missing};
 use oxisoft_drive_proto::{
-    ChunkId, CollectionId, Commit, InboxItem, InboxItemId, LeaseId, Seq, Signed,
+    ChunkId, CollectionId, Commit, HeadAttestation, InboxItem, InboxItemId, LeaseId, Seq, Signed,
 };
 
 use super::{ApiError, Scope, Session};
@@ -165,6 +165,36 @@ impl ServerApi for HttpServer {
             .with_token(|token| {
                 let session = Arc::clone(&self.session);
                 async move { session.api().get_chunk(&token, collection, id).await }
+            })
+            .await
+            .map_err(server_error)
+    }
+}
+
+impl HeadAttestApi for HttpServer {
+    async fn attest(
+        &self,
+        collection: CollectionId,
+        attestation: &Signed<HeadAttestation>,
+    ) -> Result<(), ServerError> {
+        self.session
+            .with_token(|token| {
+                let session = Arc::clone(&self.session);
+                let attestation = attestation.clone();
+                async move { session.api().attest(&token, collection, &attestation).await }
+            })
+            .await
+            .map_err(server_error)
+    }
+
+    async fn attestations(
+        &self,
+        collection: CollectionId,
+    ) -> Result<Vec<Signed<HeadAttestation>>, ServerError> {
+        self.session
+            .with_token(|token| {
+                let session = Arc::clone(&self.session);
+                async move { session.api().attestations(&token, collection).await }
             })
             .await
             .map_err(server_error)

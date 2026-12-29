@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT device, seq, hash, time_ms FROM attested",
+  "describe": {
+    "columns": [
+      {
+        "name": "device",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "attested",
+            "name": "device"
+          }
+        }
+      },
+      {
+        "name": "seq",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "attested",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "name": "hash",
+        "ordinal": 2,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "attested",
+            "name": "hash"
+          }
+        }
+      },
+      {
+        "name": "time_ms",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "attested",
+            "name": "time_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "509250e19252c86bd436c122acc38d40e6ec11649b6cf6adbe5be465a7aa84bc"
+}

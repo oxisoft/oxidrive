@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO alarm (one, kind, device, seq, attested, ours_hash, ours_seq)\n         VALUES (1, ?, ?, ?, ?, ?, ?)\n         ON CONFLICT (one) DO UPDATE SET kind = excluded.kind, device = excluded.device,\n         seq = excluded.seq, attested = excluded.attested, ours_hash = excluded.ours_hash,\n         ours_seq = excluded.ours_seq",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "d80abd708b3d4c3b196444bd334e3683c25cd2229ed70acc2401bc1390d25d73"
+}

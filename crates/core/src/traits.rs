@@ -9,7 +9,8 @@ use std::future::Future;
 
 use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, Missing, StorageSource};
 use oxisoft_drive_proto::{
-    ChunkId, CollectionId, Commit, InboxItem, InboxItemId, LeaseId, Name, NodeId, Seq, Signed,
+    ChunkId, CollectionId, Commit, CommitHash, DeviceId, HeadAttestation, InboxItem, InboxItemId,
+    LeaseId, Name, NodeId, Seq, Signed,
 };
 
 use crate::model::{BaseEntry, Stat};
@@ -227,6 +228,25 @@ pub trait ServerApi: Send + Sync {
     ) -> impl Future<Output = Result<Vec<u8>, ServerError>> + Send;
 }
 
+/// Head attestations (DR-136, `docs/head-attestations.md`): what a full device needs besides
+/// [`ServerApi`] to publish the head it verified and to read the other devices' ones. The
+/// server stores and serves them but can drop, withhold or roll them back, so the answer of
+/// [`HeadAttestApi::attestations`] is untrusted input for [`crate::check_attestations`].
+pub trait HeadAttestApi: ServerApi {
+    /// Publishes this device's signed attestation of its verified head of `collection`.
+    fn attest(
+        &self,
+        collection: CollectionId,
+        attestation: &Signed<HeadAttestation>,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send;
+
+    /// Every device's latest attestation of `collection`, as the server has them.
+    fn attestations(
+        &self,
+        collection: CollectionId,
+    ) -> impl Future<Output = Result<Vec<Signed<HeadAttestation>>, ServerError>> + Send;
+}
+
 /// The claiming side of the photo inbox (DR-123, docs/photo-inbox.md): what an unlocked
 /// device needs besides [`ServerApi`] to list complete inbox items and drop them after the
 /// claim commit. Full sessions only; the locked uploader never gets this.
@@ -281,6 +301,36 @@ pub struct IndexState {
     pub head: Option<Head>,
     /// The device's version counter (sync protocol §1).
     pub counter: u64,
+    /// The hash of every commit this device verified, by sequence number (DR-136): compares
+    /// another device's attestation of an older head with the chain this device saw.
+    pub chain: std::collections::BTreeMap<Seq, CommitHash>,
+    /// Per trusted device, the newest verified head attestation (DR-136). The server may
+    /// serve an older one later or none at all; the remembered one stays the evidence.
+    pub attested: std::collections::BTreeMap<DeviceId, Attested>,
+    /// The fork or withholding alarm that halted this collection (DR-136): stored so the halt
+    /// survives a restart; only the user lifts it.
+    pub halted: Option<crate::attest::Alarm>,
+}
+
+/// What another device signed about its view of a collection (a verified head attestation,
+/// DR-136).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attested {
+    /// Sequence number of the head it saw.
+    pub seq: Seq,
+    /// Hash of that head.
+    pub hash: CommitHash,
+    /// When it signed, by its clock (milliseconds since the Unix epoch).
+    pub time_ms: u64,
+}
+
+impl Attested {
+    /// Whether it is newer evidence than `other`: a higher head, or the same head confirmed
+    /// later.
+    #[must_use]
+    pub fn newer_than(&self, other: &Self) -> bool {
+        (self.seq, self.time_ms) > (other.seq, other.time_ms)
+    }
 }
 
 /// A change to the index, applied atomically.
@@ -296,6 +346,13 @@ pub struct IndexTxn {
     pub head: Option<Head>,
     /// New version counter.
     pub counter: Option<u64>,
+    /// Verified commits to remember in the chain (DR-136), usually each one up to `head`.
+    pub chain: Vec<Head>,
+    /// Attestations to remember, replacing the device's previous one.
+    pub attested: Vec<(DeviceId, Attested)>,
+    /// Halts the collection with this alarm (DR-136). Boxed: rare, and it would double the
+    /// size of every transaction.
+    pub halt: Option<Box<crate::attest::Alarm>>,
 }
 
 impl IndexTxn {
@@ -307,6 +364,9 @@ impl IndexTxn {
             && self.remote.is_empty()
             && self.head.is_none()
             && self.counter.is_none()
+            && self.chain.is_empty()
+            && self.attested.is_empty()
+            && self.halt.is_none()
     }
 
     /// Applies it to an in-memory state (what an index store does on disk).
@@ -325,6 +385,15 @@ impl IndexTxn {
         }
         if let Some(counter) = self.counter {
             state.counter = counter;
+        }
+        for head in &self.chain {
+            state.chain.insert(head.seq, head.hash);
+        }
+        for (device, attested) in &self.attested {
+            state.attested.insert(*device, *attested);
+        }
+        if let Some(alarm) = &self.halt {
+            state.halted = Some(**alarm);
         }
     }
 }
@@ -481,6 +550,23 @@ impl<T: ServerApi> ServerApi for std::sync::Arc<T> {
     }
 }
 
+impl<T: HeadAttestApi> HeadAttestApi for std::sync::Arc<T> {
+    fn attest(
+        &self,
+        collection: CollectionId,
+        attestation: &Signed<HeadAttestation>,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send {
+        (**self).attest(collection, attestation)
+    }
+
+    fn attestations(
+        &self,
+        collection: CollectionId,
+    ) -> impl Future<Output = Result<Vec<Signed<HeadAttestation>>, ServerError>> + Send {
+        (**self).attestations(collection)
+    }
+}
+
 impl<T: InboxClaimApi> InboxClaimApi for std::sync::Arc<T> {
     fn inbox_items(
         &self,
@@ -564,5 +650,57 @@ mod tests {
             ..IndexTxn::default()
         };
         assert!(!counter.is_empty());
+        let head = Head {
+            seq: 3,
+            hash: CommitHash(oxisoft_drive_crypto::hash::Digest::from_bytes([3; 32])),
+        };
+        let chain = IndexTxn {
+            chain: vec![head],
+            ..IndexTxn::default()
+        };
+        assert!(!chain.is_empty());
+        let attested = IndexTxn {
+            attested: vec![(
+                DeviceId::from_bytes([1; 16]),
+                Attested {
+                    seq: head.seq,
+                    hash: head.hash,
+                    time_ms: 0,
+                },
+            )],
+            ..IndexTxn::default()
+        };
+        assert!(!attested.is_empty());
+        let alarm = IndexTxn {
+            halt: Some(Box::new(crate::attest::Alarm::Withheld {
+                device: DeviceId::from_bytes([1; 16]),
+                seq: 4,
+                ours: None,
+            })),
+            ..IndexTxn::default()
+        };
+        assert!(!alarm.is_empty());
+        let mut state = IndexState::default();
+        alarm.apply_to(&mut state);
+        assert_eq!(state.halted, alarm.halt.as_deref().copied());
+        IndexTxn::default().apply_to(&mut state);
+        assert_eq!(
+            state.halted,
+            alarm.halt.as_deref().copied(),
+            "a later txn without one keeps it"
+        );
+    }
+
+    #[test]
+    fn newer_evidence_is_a_higher_head_or_a_later_confirmation() {
+        let at = |seq, time_ms| Attested {
+            seq,
+            hash: CommitHash(oxisoft_drive_crypto::hash::Digest::from_bytes([0; 32])),
+            time_ms,
+        };
+        assert!(at(5, 1).newer_than(&at(4, 9)));
+        assert!(at(5, 2).newer_than(&at(5, 1)));
+        assert!(!at(5, 1).newer_than(&at(5, 1)));
+        assert!(!at(4, 9).newer_than(&at(5, 1)));
     }
 }

@@ -9,7 +9,7 @@ use std::time::Duration;
 use oxisoft_drive_client::http::{
     Api, ApiError, Events, HttpServer, Notice, Session, Trust, key_pin,
 };
-use oxisoft_drive_core::{ServerApi, ServerError};
+use oxisoft_drive_core::{HeadAttestApi, ServerApi, ServerError};
 use oxisoft_drive_crypto::hash::Digest;
 use oxisoft_drive_crypto::keys::DeviceIdentity;
 use oxisoft_drive_proto::api::{
@@ -297,6 +297,88 @@ fn sessions_renew_and_errors_map_for_the_engine() {
         assert!(matches!(
             other.head(COLLECTION).await,
             Err(ServerError::Rejected(_))
+        ));
+        stop(server).await;
+    });
+}
+
+/// A head attestation of `device`'s view of [`COLLECTION`], signed with `key`.
+fn head_attestation(
+    key: &oxisoft_drive_crypto::sign::SigningKey,
+    device: oxisoft_drive_proto::DeviceId,
+    seq: u64,
+) -> Signed<HeadAttestation> {
+    Signed::sign(
+        key,
+        &HeadAttestation {
+            format: DEVICE_FORMAT,
+            collection: COLLECTION,
+            seq,
+            hash: CommitHash(Digest::from_bytes([7; 32])),
+            device,
+            time_ms: 1_000 + seq,
+        },
+    )
+}
+
+#[test]
+fn the_engine_publishes_and_reads_head_attestations() {
+    // DR-136: core's HeadAttestApi over HTTP. Each device posts its own attestation, every
+    // device reads all of them, a newer one replaces the device's older one, and a device
+    // can't post another device's attestation.
+    let prepared = prepare(1, None, "");
+    runtime().block_on(async {
+        let server = start(&prepared).await;
+        let first = HttpServer::new(session(&prepared, 0));
+        let second = HttpServer::new(session(&prepared, 1));
+        let first_id = first.session().device();
+        let second_id = second.session().device();
+        assert_eq!(first.attestations(COLLECTION).await.unwrap(), Vec::new());
+
+        first
+            .attest(COLLECTION, &head_attestation(&device_key(0), first_id, 3))
+            .await
+            .unwrap();
+        let newer = head_attestation(&device_key(1), second_id, 5);
+        second
+            .attest(COLLECTION, &head_attestation(&device_key(1), second_id, 4))
+            .await
+            .unwrap();
+        second.attest(COLLECTION, &newer).await.unwrap();
+        let mut seen: Vec<_> = first
+            .attestations(COLLECTION)
+            .await
+            .unwrap()
+            .iter()
+            .map(|signed| {
+                let stated = signed.decode_unverified().unwrap();
+                (stated.device, stated.seq)
+            })
+            .collect();
+        seen.sort();
+        let mut expected = vec![(first_id, 3), (second_id, 5)];
+        expected.sort();
+        assert_eq!(seen, expected);
+        assert!(
+            second
+                .attestations(COLLECTION)
+                .await
+                .unwrap()
+                .contains(&newer)
+        );
+
+        // Another device's attestation, even validly signed by it, is refused.
+        assert!(matches!(
+            first
+                .attest(COLLECTION, &head_attestation(&device_key(1), second_id, 9))
+                .await,
+            Err(ServerError::Rejected(_))
+        ));
+        // A collection the account doesn't own is refused, not listed.
+        let foreign = CollectionId::from_bytes([0x42; 16]);
+        assert!(matches!(
+            first.attestations(foreign).await,
+            Err(ServerError::Rejected(_) | ServerError::NotFound)
         ));
         stop(server).await;
     });

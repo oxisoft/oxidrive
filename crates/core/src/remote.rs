@@ -239,6 +239,7 @@ impl RemoteState {
                 };
                 self.head = Some(head);
                 txn.head = Some(head);
+                txn.chain.push(head);
             }
             if !page.more {
                 break;

@@ -58,12 +58,23 @@
 //! refuse its commit. A commit it lands fails the run at once, and its edits never count as
 //! written, so content leaking to the others fails invariant 3. Settling and the invariants
 //! cover the live devices only.
+//!
+//! **Head attestations (DR-136):** once quiet, every live device runs two attestation passes
+//! (publish its signed head, check the others'), as the daemon does after each sync. 6. **An
+//! honest server raises no alarm:** no fork or withholding alarm, nothing fetched counted as
+//! garbage (a revoked device's last head aside), no failed publish, and with two or more live
+//! devices each is confirmed current by another. The passes draw nothing from the random
+//! streams, so older seeds keep their timelines. Over HTTP one session carries every device,
+//! and the server rightly takes only that device's own attestation, so the check is skipped
+//! there; a malicious server is the testkit's `malicious_server.rs`.
 
 mod http;
 mod inbox;
+mod malicious;
 
 pub use http::HttpBackend;
 pub use inbox::{InboxSummary, run_inbox};
+pub use malicious::{Episode, MaliciousSummary, run_malicious};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
@@ -72,12 +83,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use oxisoft_drive_core::ServerApi;
 use oxisoft_drive_core::{
-    EngineError, FileSystem, FsError, FsRules, RelPath, RemoteKind, ServerError, SyncReport,
+    EngineError, FileSystem, FsError, FsRules, HeadAttestApi, HeadsReport, RelPath, RemoteKind,
+    ServerError, SyncReport,
 };
 use oxisoft_drive_proto::{DeviceId, Name, NodeId, RecordKey};
 use oxisoft_drive_testkit::{
-    Device, MemFs, MemServer, ServerFailure, ServiceServer, Tree, World, collection_keys, contents,
-    trusted_keys,
+    Device, MemFs, MemServer, ServerFailure, ServiceServer, Tree, World, block_on, collection_keys,
+    contents, trusted_keys,
 };
 use rand_chacha::ChaCha20Rng;
 use rand_core::{Rng, SeedableRng};
@@ -141,6 +153,8 @@ pub struct Summary {
     pub full_episodes: usize,
     /// Syncs that ended with content uploads paused because the server was full.
     pub full_syncs: usize,
+    /// Attestation passes once quiet (DR-136; none over HTTP).
+    pub attest_passes: usize,
 }
 
 impl fmt::Display for Summary {
@@ -150,7 +164,7 @@ impl fmt::Display for Summary {
             "{} devices{}, {} edits, {} syncs, {} interleaved, {} faults, {} crashes, \
              {} commits, {} retries, {} conflicts, {} rotations, {} key fetches \
              ({} after an epoch refusal), {} revokes ({} refused syncs, {} blind), \
-             {} full episodes ({} paused syncs)",
+             {} full episodes ({} paused syncs), {} attestation passes",
             self.devices,
             if self.case_insensitive {
                 " (case-insensitive)"
@@ -172,7 +186,8 @@ impl fmt::Display for Summary {
             self.revoked_refusals,
             self.revoked_blind,
             self.full_episodes,
-            self.full_syncs
+            self.full_syncs,
+            self.attest_passes
         )
     }
 }
@@ -244,13 +259,21 @@ pub fn run(seed: u64, config: Config) -> Result<Summary, Failure> {
 /// As [`run`], and if the server can't be set up.
 pub fn run_on(seed: u64, config: Config, backend: Backend<'_>) -> Result<Summary, Failure> {
     match backend {
-        Backend::Memory => guarded(seed, config, |_| Ok(MemServer::new()), no_gate, None),
+        Backend::Memory => guarded(
+            seed,
+            config,
+            |_| Ok(MemServer::new()),
+            no_gate,
+            None,
+            Some(attest),
+        ),
         Backend::Sqlite => guarded(
             seed,
             config,
             |trusted| ServiceServer::sqlite(trusted).map_err(|error| error.to_string()),
             service_rotated,
             Some(service_revoke),
+            Some(attest),
         ),
         Backend::Postgres(url) => guarded(
             seed,
@@ -258,8 +281,9 @@ pub fn run_on(seed: u64, config: Config, backend: Backend<'_>) -> Result<Summary
             |trusted| ServiceServer::postgres(url, trusted).map_err(|error| error.to_string()),
             service_rotated,
             Some(service_revoke),
+            Some(attest),
         ),
-        Backend::Http => guarded(seed, config, HttpBackend::start, no_gate, None),
+        Backend::Http => guarded(seed, config, HttpBackend::start, no_gate, None, None),
     }
 }
 
@@ -299,6 +323,14 @@ fn service_revoke<M: oxisoft_drive_server_store::MetaStore>(
         .map_err(|error| error.to_string())
 }
 
+/// One attestation pass of a device (DR-136), on servers that keep attestations for every
+/// device.
+type Attest<S> = fn(&mut Device<S>) -> Result<HeadsReport, EngineError>;
+
+fn attest<S: HeadAttestApi>(device: &mut Device<S>) -> Result<HeadsReport, EngineError> {
+    block_on(device.engine.attest_pass())
+}
+
 /// Runs a simulation, turning a panic into a [`Failure`].
 fn guarded<S: ServerApi + 'static>(
     seed: u64,
@@ -306,9 +338,10 @@ fn guarded<S: ServerApi + 'static>(
     server: impl FnOnce(usize) -> Result<S, String>,
     rotated: Rotated<S>,
     revoke: Option<Revoke<S>>,
+    attest: Option<Attest<S>>,
 ) -> Result<Summary, Failure> {
     panic::catch_unwind(AssertUnwindSafe(|| {
-        Sim::new(seed, config, server, rotated, revoke)?.run()
+        Sim::new(seed, config, server, rotated, revoke, attest)?.run()
     }))
     .unwrap_or_else(|payload| {
         let message = payload
@@ -369,6 +402,8 @@ struct Sim<S> {
     rotated: Rotated<S>,
     /// Revokes a device on the server, where the server can.
     revoke: Option<Revoke<S>>,
+    /// Runs an attestation pass, where the server takes every device's attestation.
+    attest: Option<Attest<S>>,
     devices: Vec<Shared<S>>,
     /// Devices the account revoked: they take no part any more, keep the keys they had and
     /// now and then try to commit, which the server must refuse.
@@ -400,6 +435,7 @@ impl<S: ServerApi + 'static> Sim<S> {
         server: impl FnOnce(usize) -> Result<S, String>,
         rotated: Rotated<S>,
         revoke: Option<Revoke<S>>,
+        attest: Option<Attest<S>>,
     ) -> Result<Self, Failure> {
         let mut rng = ChaCha20Rng::seed_from_u64(seed);
         let count = 2 + usize::try_from(rng.next_u64() % 3).unwrap_or(0);
@@ -425,6 +461,7 @@ impl<S: ServerApi + 'static> Sim<S> {
             full: None,
             rotated,
             revoke,
+            attest,
             devices: Vec::new(),
             revoked: vec![false; count],
             revoke_epoch: vec![0; count],
@@ -1119,6 +1156,7 @@ impl<S: ServerApi + 'static> Sim<S> {
             )));
         }
         self.check_settled_keys(&live, &fresh)?;
+        self.check_attestations(&live)?;
         if let Some(leftover) = first.keys().find(|path| {
             path.to_string()
                 .split('/')
@@ -1143,6 +1181,40 @@ impl<S: ServerApi + 'static> Sim<S> {
             "epoch {epoch} settled: {} entries",
             first.len()
         ));
+        Ok(())
+    }
+
+    /// Once quiet, on an honest server: two attestation passes of every live device raise no
+    /// alarm (invariant 6, DR-136).
+    fn check_attestations(&mut self, live: &[usize]) -> Result<(), Failure> {
+        let Some(attest) = self.attest else {
+            return Ok(());
+        };
+        for round in 0..2 {
+            for &d in live {
+                let result = attest(&mut lock(&self.devices[d]));
+                let report = result.map_err(|error| {
+                    self.fail(format!("d{d} attestation pass {round} failed: {error}"))
+                })?;
+                if let Some(error) = &report.publish_error {
+                    return Err(self.fail(format!("d{d} failed to publish its head: {error}")));
+                }
+                // A revoked device's last head stays on the server, signed by a device the
+                // others no longer trust.
+                if report.dropped > 0 && self.summary.revokes == 0 {
+                    return Err(self.fail(format!(
+                        "d{d} dropped {} attestations from an honest server",
+                        report.dropped
+                    )));
+                }
+                if round == 1 && live.len() > 1 && report.confirmed_ms.is_none() {
+                    return Err(self.fail(format!(
+                        "d{d} was not confirmed current by any other device"
+                    )));
+                }
+                self.summary.attest_passes += 1;
+            }
+        }
         Ok(())
     }
 

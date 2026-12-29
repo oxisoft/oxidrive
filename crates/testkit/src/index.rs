@@ -41,6 +41,11 @@ impl MemIndex {
     pub fn fail_next_applies(&self, count: usize) {
         *lock(&self.fail_applies) = count;
     }
+
+    /// Forgets the chain hashes, as in an index written before DR-136 (tests of the backfill).
+    pub fn forget_chain(&self) {
+        lock(&self.state).chain.clear();
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

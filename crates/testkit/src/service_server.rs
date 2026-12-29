@@ -7,7 +7,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use oxisoft_drive_core::{InboxClaimApi, InboxUploadApi, ServerApi, ServerError};
+use oxisoft_drive_core::{HeadAttestApi, InboxClaimApi, InboxUploadApi, ServerApi, ServerError};
 use oxisoft_drive_crypto::keys::{AccountKey, AccountSigningKey, DeviceIdentity};
 use oxisoft_drive_crypto::sign::{SignContext, SigningKey};
 use oxisoft_drive_proto::api::{
@@ -15,8 +15,8 @@ use oxisoft_drive_proto::api::{
 };
 use oxisoft_drive_proto::{
     AccountId, CertificateHash, ChunkId, CollectionId, Commit, DEVICE_FORMAT, DeviceCertificate,
-    DeviceEntry, DeviceId, DeviceList, Envelope, EnvelopeKind, InboxItem, InboxItemId, LeaseId,
-    Seq, Signed, auth_message,
+    DeviceEntry, DeviceId, DeviceList, Envelope, EnvelopeKind, HeadAttestation, InboxItem,
+    InboxItemId, LeaseId, Seq, Signed, auth_message,
 };
 use oxisoft_drive_server::{
     Caller, FsBlobStore, InboxCaller, Service, ServiceError, Settings, SystemClock,
@@ -462,6 +462,40 @@ impl<M: MetaStore> ServiceServer<M> {
 /// Decodes a stored `Signed<..>`, as the HTTP handler does.
 fn decode<T: for<'b> minicbor::Decode<'b, ()>>(bytes: &[u8]) -> Result<T, ServerError> {
     minicbor::decode(bytes).map_err(|error| ServerError::Rejected(error.to_string()))
+}
+
+impl<M: MetaStore> HeadAttestApi for ServiceServer<M> {
+    /// Signed in as the device the attestation names: one server serves every device here,
+    /// and the service checks the signature against that device's certificate.
+    fn attest(
+        &self,
+        collection: CollectionId,
+        attestation: &Signed<HeadAttestation>,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send {
+        let result = attestation
+            .decode_unverified()
+            .map_err(|error| ServerError::Rejected(error.to_string()))
+            .and_then(|stated| {
+                let caller = Caller {
+                    account: self.account,
+                    device: stated.device,
+                };
+                self.run(
+                    self.service
+                        .put_attestation(caller, collection, attestation),
+                )
+                .map_err(server_error)
+            });
+        std::future::ready(result)
+    }
+
+    fn attestations(
+        &self,
+        collection: CollectionId,
+    ) -> impl Future<Output = Result<Vec<Signed<HeadAttestation>>, ServerError>> + Send {
+        let result = self.run(self.service.attestations(self.account, collection));
+        std::future::ready(result.map_err(server_error))
+    }
 }
 
 impl<M: MetaStore> InboxClaimApi for ServiceServer<M> {
