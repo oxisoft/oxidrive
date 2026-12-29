@@ -389,6 +389,7 @@ pub(crate) async fn put_chunk<D: Deps>(
     api.service
         .put_chunk(caller.account, collection, lease, chunk, &object)
         .await?;
+    api.check_storage(Some(caller.account)).await;
     Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }
 
@@ -439,7 +440,8 @@ pub(crate) async fn events<D: Deps>(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let receiver = api.events.subscribe(caller.account);
-    upgrade.on_upgrade(move |socket| events::forward(socket, receiver))
+    let first = api.storage_greeting(caller.account).await;
+    upgrade.on_upgrade(move |socket| events::forward(socket, first, receiver))
 }
 
 // ── photo inbox (docs/photo-inbox.md) ────────────────────────────────────────────────
@@ -499,6 +501,7 @@ pub(crate) async fn put_inbox_chunk<D: Deps>(
         .service
         .put_inbox_chunk(caller, item, chunk, &object)
         .await?;
+    api.check_storage(Some(caller.account)).await;
     if complete {
         api.events.publish(
             caller.account,

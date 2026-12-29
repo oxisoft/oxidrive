@@ -2133,6 +2133,97 @@ mod postgres {
 
 // ── over a real socket ──────────────────────────────────────────────────────────────
 
+/// DR-134: a socket opened while the server is at 80%+ gets `Event::Storage` at once, and
+/// later threshold crossings (either way) arrive once each.
+#[tokio::test]
+async fn storage_events_over_a_real_socket() {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = oxisoft_drive_server_sqlite::SqliteStore::open(&dir.path().join("meta.db"))
+        .await
+        .unwrap();
+    let mut f = Fixture::new(
+        store,
+        Box::new(()),
+        RateLimits::default(),
+        Settings::default(),
+    );
+    let mut device = f.new_device();
+    f.create_account(&device).await;
+    f.sign_in(&mut device).await;
+    let token = device.token.clone().unwrap();
+    // 100 GiB volume, 2 GiB reserve: 98 GiB usable.
+    let gib = 1_u64 << 30;
+    let used = |used: u64| Space {
+        total: 100 * gib,
+        available: 100 * gib - used,
+    };
+    f.blobs.set_space(Some(used(84 * gib)));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = f.api.router();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let mut request = format!("ws://{address}/v1/events")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let mut next = async || {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Binary(bytes) = frame else {
+            panic!("not a binary frame: {frame:?}");
+        };
+        uncbor::<Event>(&bytes)
+    };
+    let storage = |server: u8| Event::Storage {
+        account_percent: None,
+        server_percent: Some(server),
+    };
+    // 84 of 98 GiB = 85%: the greeting.
+    assert_eq!(next().await, storage(85));
+    // The first check records 80 (a fresh server counts from 0, so it is sent too).
+    f.api.check_storage(None).await;
+    assert_eq!(next().await, storage(85));
+    // Same band: nothing; then 97%: one event.
+    f.blobs.set_space(Some(used(86 * gib)));
+    f.advance(10_000);
+    f.api.check_storage(None).await;
+    f.blobs.set_space(Some(used(95 * gib)));
+    f.advance(10_000);
+    f.api.check_storage(None).await;
+    f.api.check_storage(None).await;
+    assert_eq!(next().await, storage(96));
+    // Space freed: back under 80, one event.
+    f.blobs.set_space(Some(used(10 * gib)));
+    f.advance(10_000);
+    f.api.check_storage(None).await;
+    f.api.check_storage(None).await;
+    assert_eq!(next().await, storage(10));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), socket.next())
+            .await
+            .is_err(),
+        "no event without a crossing"
+    );
+}
+
 /// Sign-in, an append, its event over the WebSocket, and a long poll answered by an
 /// approval, through `reqwest` and `tokio-tungstenite` against a listening server.
 #[tokio::test]

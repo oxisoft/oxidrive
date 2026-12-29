@@ -712,6 +712,9 @@ async fn fsck<M: MetaStore + 'static>(
     } else {
         0
     };
+    // DR-134: how full the blob store's volume is; a warning, never a problem (the exit
+    // code means integrity only).
+    let storage = service.server_storage().await?;
     let keys = |keys: &[BlobKey]| keys.iter().map(key_text).collect::<Vec<_>>();
     if json {
         writeln!(
@@ -723,6 +726,13 @@ async fn fsck<M: MetaStore + 'static>(
                 "orphan_objects": keys(&report.orphan_objects),
                 "wrong_sizes": keys(&report.wrong_sizes),
                 "orphans_removed": removed,
+                "storage": storage.map(|storage| serde_json::json!({
+                    "total": storage.total,
+                    "used": storage.used,
+                    "reserve": storage.reserve,
+                    "usable": storage.usable,
+                    "percent": storage.percent,
+                })),
             })
         )?;
     } else {
@@ -737,6 +747,9 @@ async fn fsck<M: MetaStore + 'static>(
         }
         if removed > 0 {
             writeln!(out, "orphan objects removed: {removed}")?;
+        }
+        if let Some(storage) = storage {
+            writeln!(out, "{}", storage_line(&storage))?;
         }
         if report.is_clean() {
             writeln!(out, "clean")?;
@@ -756,6 +769,24 @@ async fn fsck<M: MetaStore + 'static>(
     } else {
         Outcome::Problems
     })
+}
+
+/// `storage: 81% of usable (…)` plus a warning from 80%.
+fn storage_line(storage: &crate::service::ServerStorage) -> String {
+    let warning = match storage.percent {
+        100.. => "; FULL: uploads are refused, free space or grow the volume",
+        90..=99 => "; warning: almost full, uploads stop at 100%",
+        80..=89 => "; warning: filling up",
+        _ => "",
+    };
+    format!(
+        "storage: {}% of usable ({} used, {} usable, {} reserve, {} total){warning}",
+        storage.percent,
+        size(storage.used),
+        size(storage.usable),
+        size(storage.reserve),
+        size(storage.total),
+    )
 }
 
 // ── backup, restore, config ─────────────────────────────────────────────────────────
@@ -870,6 +901,30 @@ fn check_config(config: &Config, out: &mut dyn Write) -> Result<Outcome, CliErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_storage_line_warns_from_80_percent() {
+        let gib = 1_u64 << 30;
+        let line = |used: u64| {
+            storage_line(&crate::service::ServerStorage::new(
+                crate::blob::Space {
+                    total: 100 * gib,
+                    available: 100 * gib - used,
+                },
+                2,
+                gib,
+            ))
+        };
+        assert!(
+            line(49 * gib).starts_with("storage: 50% of usable ("),
+            "{}",
+            line(49 * gib)
+        );
+        assert!(!line(49 * gib).contains("warning"));
+        assert!(line(79 * gib).ends_with("; warning: filling up"));
+        assert!(line(89 * gib).ends_with("almost full, uploads stop at 100%"));
+        assert!(line(98 * gib).contains("FULL"));
+    }
 
     #[test]
     fn postgres_notices_are_quiet_unless_the_level_names_sqlx() {

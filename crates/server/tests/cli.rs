@@ -332,7 +332,12 @@ async fn maintenance<S: MetaStore>(server: &Server, store: &S) {
     assert_eq!(json["deleted_chunks"], 0);
     let clean = server.run(&["fsck"]);
     ok(&clean);
-    assert_eq!(clean.out, "clean\n");
+    // DR-134: a storage line for the real volume of the temp dir, then the verdict.
+    let lines: Vec<&str> = clean.out.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", clean.out);
+    assert!(lines[0].starts_with("storage: "), "{}", clean.out);
+    assert!(lines[0].contains("% of usable ("), "{}", clean.out);
+    assert_eq!(lines[1], "clean");
 
     let (signing, _, _) = signed_list(ALICE, 3);
     store
@@ -368,6 +373,8 @@ async fn maintenance<S: MetaStore>(server: &Server, store: &S) {
         serde_json::from_str(&server.run(&["fsck", "--json"]).out).unwrap();
     assert_eq!(json["clean"], false);
     assert_eq!(json["orphan_objects"].as_array().unwrap().len(), 1);
+    assert!(json["storage"]["percent"].as_u64().unwrap() <= 100, "{json}");
+    assert!(json["storage"]["usable"].as_u64().unwrap() > 0, "{json}");
 
     // Not while a server runs.
     store.beat("serve", now_ms()).await.unwrap();
@@ -381,7 +388,14 @@ async fn maintenance<S: MetaStore>(server: &Server, store: &S) {
     store.stop_beat("serve").await.unwrap();
     let removed = server.run(&["fsck", "--remove-orphans"]);
     ok(&removed);
-    assert_eq!(removed.out, "orphan objects removed: 1\nclean\n");
+    assert!(
+        removed
+            .out
+            .starts_with("orphan objects removed: 1\nstorage: "),
+        "{}",
+        removed.out
+    );
+    assert!(removed.out.ends_with("\nclean\n"), "{}", removed.out);
     assert_eq!(
         objects.size(&orphan).await,
         Err(oxisoft_drive_server::BlobError::NotFound)
