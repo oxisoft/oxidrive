@@ -84,6 +84,8 @@ fn devices_publish_and_confirm_each_other() {
 
 #[test]
 fn a_device_publishes_when_its_head_moves_or_the_heartbeat_is_due() {
+    // Design §1: the heartbeat is every 15 minutes (pinned: the steps below follow the constant).
+    assert_eq!(ATTEST_EVERY_MS, 15 * 60 * 1000);
     let (world, mut a, _b) = synced();
     assert!(pass(&mut a).unwrap().published);
     assert!(!pass(&mut a).unwrap().published, "not on every pass");
