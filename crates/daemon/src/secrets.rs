@@ -162,6 +162,65 @@ impl SecretStore for MemoryStore {
 /// Length of a [`FileStore`] payload: the account id, then the device identity.
 const PAYLOAD_LEN: usize = 16 + DEVICE_IDENTITY_LEN;
 
+/// Makes a new keystore key and writes it to `key_file` as the 24 words (one line),
+/// readable only by this user. Returns the words, for showing to the admin once.
+///
+/// An existing key file is kept unless `replace` is set: a keystore sealed under the old
+/// key can't be opened without it.
+///
+/// # Errors
+///
+/// [`SecretError::Store`] if the file exists (and `replace` is not set) or can't be
+/// written.
+pub fn init_key_file<R: CryptoRng>(
+    rng: &mut R,
+    key_file: &Path,
+    replace: bool,
+) -> Result<Zeroizing<String>, SecretError> {
+    let words = KeystoreKey::generate(rng)
+        .to_words()
+        .map_err(|error| SecretError::Store(error.to_string()))?;
+    let io = |error: std::io::Error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            SecretError::Store(format!(
+                "the keystore key file {} already exists; it may seal this device's \
+                 keystore, so it is kept (pass --replace to overwrite it)",
+                key_file.display()
+            ))
+        } else {
+            SecretError::Store(format!(
+                "can't write the keystore key file {}: {error}",
+                key_file.display()
+            ))
+        }
+    };
+    write_private(key_file, &[words.as_bytes(), b"\n"], replace).map_err(io)?;
+    Ok(words)
+}
+
+/// Writes `parts` to `path` atomically (a temporary file in the same directory, synced,
+/// renamed over), creating the directory 0700. `NamedTempFile` makes the file 0600 on Unix
+/// before any byte is written. Without `replace` an existing file is kept
+/// (`AlreadyExists`).
+fn write_private(path: &Path, parts: &[&[u8]], replace: bool) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    crate::config::create_private_dir(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    for part in parts {
+        temp.write_all(part)?;
+    }
+    temp.as_file().sync_all()?;
+    if replace {
+        temp.persist(path).map_err(|error| error.error)?;
+    } else {
+        temp.persist_noclobber(path).map_err(|error| error.error)?;
+    }
+    Ok(())
+}
+
 fn encode_payload(secrets: &DeviceSecrets) -> Zeroizing<Vec<u8>> {
     let mut payload = Zeroizing::new(Vec::with_capacity(PAYLOAD_LEN));
     payload.extend_from_slice(secrets.account.as_bytes());
@@ -251,18 +310,7 @@ impl FileStore {
                 self.path.display()
             ))
         };
-        let dir = self
-            .path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        crate::config::create_private_dir(dir).map_err(io)?;
-        // NamedTempFile creates the file 0600 on Unix, before any byte is written.
-        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
-        temp.write_all(&file).map_err(io)?;
-        temp.as_file().sync_all().map_err(io)?;
-        temp.persist(&self.path).map_err(|error| io(error.error))?;
-        Ok(())
+        write_private(&self.path, &[&file], true).map_err(io)
     }
 }
 
@@ -493,6 +541,46 @@ mod tests {
         let err = FileStore::with_key_file(path, &missing).unwrap_err();
         assert!(matches!(err, SecretError::Store(_)));
         assert!(err.to_string().contains("missing"));
+    }
+
+    #[test]
+    fn init_key_file_writes_words_that_open_a_store_and_keeps_an_old_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("etc").join("key");
+        let mut rng = ChaCha20Rng::from_seed([7; 32]);
+        let words = init_key_file(&mut rng, &key_file, false).unwrap();
+        assert_eq!(words.split(' ').count(), 24);
+        assert_eq!(
+            std::fs::read_to_string(&key_file).unwrap(),
+            format!("{}\n", *words)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&key_file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let path = dir.path().join(KEYSTORE_FILE);
+        FileStore::with_key_file(path.clone(), &key_file)
+            .unwrap()
+            .save(&secrets(5))
+            .unwrap();
+        // A second init without --replace keeps the key that seals the keystore.
+        let err = init_key_file(&mut rng, &key_file, false).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert!(err.to_string().contains("--replace"), "{err}");
+        let store = FileStore::with_key_file(path.clone(), &key_file).unwrap();
+        assert_same(&store.load().unwrap().unwrap(), &secrets(5));
+        // With replace a new key is written, and it no longer opens the old keystore.
+        let new_words = init_key_file(&mut rng, &key_file, true).unwrap();
+        assert_ne!(*new_words, *words);
+        let store = FileStore::with_key_file(path, &key_file).unwrap();
+        assert!(matches!(store.load(), Err(SecretError::WrongKey)));
+        let names: Vec<_> = std::fs::read_dir(key_file.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("key")]);
     }
 
     #[test]
