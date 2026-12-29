@@ -36,8 +36,10 @@ use crate::traits::{
 };
 
 mod claim;
+mod heads;
 
 pub use claim::{ClaimReport, InboxAuthority, UploadCheck};
+pub use heads::{ATTEST_EVERY_MS, HeadsReport};
 
 /// How often a sync attempt fetches and plans again after losing a commit race.
 const MAX_ATTEMPTS: usize = 8;
@@ -149,6 +151,10 @@ pub struct Engine<F, S, I, C, R> {
     remote: RemoteState,
     /// Uploads of file content are paused: the account or the server is full.
     full: Option<StorageSource>,
+    /// A fork or withholding alarm stopped this collection (DR-136): no sync until resumed.
+    halted: Option<crate::attest::Alarm>,
+    /// The head this device last attested and when (DR-136 heartbeat).
+    published: Option<(Head, u64)>,
 }
 
 impl<F, S, I, C, R> fmt::Debug for Engine<F, S, I, C, R> {
@@ -197,6 +203,8 @@ where
             state,
             remote,
             full: None,
+            halted: None,
+            published: None,
         })
     }
 
@@ -247,6 +255,10 @@ where
     /// Any failure of the traits or of verification. The index stays consistent: completed
     /// steps are recorded, the rest is planned again next time.
     pub async fn sync_once(&mut self, allow_mass_delete: bool) -> Result<SyncReport, EngineError> {
+        if let Some(alarm) = self.halted {
+            // A halted collection commits nothing, applies nothing and deletes nothing.
+            return Err(EngineError::Halted(alarm));
+        }
         let mut result = self.sync_attempts(allow_mass_delete).await;
         if let Ok(report) = &mut result {
             report.full = self.full;

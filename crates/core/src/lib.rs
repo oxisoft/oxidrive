@@ -26,8 +26,8 @@ pub use attest::{
     Alarm, AttestInput, AttestReport, BackfillError, backfill_chain, check_attestations,
 };
 pub use engine::{
-    ClaimReport, ConflictTag, Engine, EngineConfig, IgnoreRule, InboxAuthority, SyncReport,
-    UploadCheck,
+    ATTEST_EVERY_MS, ClaimReport, ConflictTag, Engine, EngineConfig, HeadsReport, IgnoreRule,
+    InboxAuthority, SyncReport, UploadCheck,
 };
 pub use error::EngineError;
 pub use inbox::{Claim, InboxUploader, Photo, Uploaded, check_item, claim_item, item_node};

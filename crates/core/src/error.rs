@@ -55,6 +55,18 @@ pub enum EngineError {
         /// The server's limit.
         max: usize,
     },
+    /// Another trusted device signed a head that shows the server forks or withholds this
+    /// collection (DR-136): it is halted, nothing syncs until the user resumes it.
+    #[error(
+        "collection halted, the server serves a different chain than another device signed: {0:?}"
+    )]
+    Halted(crate::attest::Alarm),
+    /// A chain backfill (DR-136) didn't end at the commit this device recorded at `seq`.
+    #[error("chain backfill does not end at the recorded commit {seq}")]
+    BackfillAnchor {
+        /// The recorded sequence number.
+        seq: oxisoft_drive_proto::Seq,
+    },
     /// Other devices kept committing first; try again later.
     #[error("gave up after repeated commit conflicts")]
     TooManyRetries,
