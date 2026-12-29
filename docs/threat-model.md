@@ -105,10 +105,22 @@ leaked database does not yield usable sessions.
   files. Nothing can protect data already on the device. What we must guarantee: once the user
   revokes the device from another one, it learns nothing **new**. That needs a key rotation on
   revocation (new account key epoch, new collection key epochs) so future data is under keys the
-  revoked device never had. The protocol has the operation (`PUT /v1/keys`,
-  `crates/proto/src/api.rs:173`) and old epochs stay readable through the chain of envelopes
-  (`crates/proto/src/envelope.rs:23`), but no client performs the rotation on revoke yet.
-  Ticket DR-124 (revoke protocol; per-folder keys DR-121).
+  revoked device never had. Done in DR-124 (`docs/device-revoke.md`): the revoking device puts
+  a new account-signed device list, then rotates the account and collection keys
+  (`crates/core/src/rotation.rs:99`, envelopes for every trusted device and the recovery key,
+  none for the revoked one; old epochs stay readable through the chain of envelopes,
+  `crates/proto/src/envelope.rs:23`) and the node keys of every folder and file it could read
+  (`crates/core/src/node_rotation.rs:94`, resumable, finished by whichever device syncs next,
+  `crates/core/src/engine.rs:309`). The server ends the revoked device's sessions, refuses its
+  sign-in and its commits (`Untrusted`, `crates/server/src/service.rs:534`) and refuses commits
+  under an old epoch (`KeyEpochMoved`). A signed `DeviceWipe` makes the lost device erase its
+  keys, index, cache and optionally its files on next contact (`crates/core/src/wipe.rs:88`).
+  The sim revokes devices mid-run and keeps the revoked one syncing with old and stolen keys.
+  **Gap left (DR-137):** `DeviceList.revoked` carries no cut-off, and clients must keep a revoked
+  device's verifying key so a fresh device can still verify its old commits. A malicious server
+  holding a stolen device key could therefore append commits that device signs after its
+  revoke; today only the server's `Untrusted` gate stops that. Clients will reject them once
+  they verify the device list themselves and bind the revoke to a chain position (DR-137).
 - **Memory**: secret types wipe on drop and never print (`crates/crypto/src/secret.rs:1`,
   `crates/crypto/src/keys.rs:55`). `oxidrived` and `oxidrive-server` harden themselves first
   thing in `main` (`crates/harden`, DR-118): `RLIMIT_CORE` 0 on Unix, `PR_SET_DUMPABLE` 0 on
@@ -363,7 +375,8 @@ Accepted risks:
 New from this review:
 
 - DR-136: client freshness and fork detection with head attestations.
-- DR-137: client verifies the signed device list and refuses version rollback.
+- DR-137: client verifies the signed device list and refuses version rollback; binds each revoke
+  to a chain position so commits a revoked device signs later are refused by clients too.
 - DR-138: index file private (0600) and deleted names wiped from disk (`secure_delete`).
 
 Already filed, confirmed by this review:
@@ -373,4 +386,5 @@ Already filed, confirmed by this review:
 - DR-120: hybrid post-quantum signatures, Ed25519 + ML-DSA-65 (done, signature suite 2).
 - DR-121: per-folder and per-file keys (so revocation can rotate only what a device could read);
   design in `docs/node-keys.md`.
-- DR-124: remote wipe + revoke protocol, including key rotation on revoke.
+- DR-124: remote wipe + revoke protocol, including key rotation on revoke (done; the client-side
+  revoke cut-off is part of DR-137).
