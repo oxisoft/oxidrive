@@ -5,9 +5,11 @@
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use oxisoft_drive_core::{InboxClaimApi, ServerApi, ServerError};
+use oxisoft_drive_core::{HeadAttestApi, InboxClaimApi, ServerApi, ServerError};
 use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, Missing};
-use oxisoft_drive_proto::{ChunkId, CollectionId, Commit, InboxItemId, LeaseId, Seq};
+use oxisoft_drive_proto::{
+    ChunkId, CollectionId, Commit, HeadAttestation, InboxItemId, LeaseId, Seq, Signed,
+};
 
 /// A server operation, for failure injection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +30,10 @@ pub enum ServerOp {
     InboxItems,
     /// `delete_inbox_item` (DR-123).
     DeleteInboxItem,
+    /// `attest` (DR-136).
+    Attest,
+    /// `attestations` (DR-136).
+    Attestations,
 }
 
 /// How an injected failure behaves.
@@ -61,7 +67,7 @@ impl std::fmt::Debug for PendingHook {
 struct State {
     failures: Vec<(ServerOp, ServerFailure)>,
     operations: usize,
-    calls: [usize; 8],
+    calls: [usize; 10],
     fail_at: Option<(usize, ServerFailure)>,
     fail_call: Option<(ServerOp, usize, ServerFailure)>,
     hook_at: Option<(usize, PendingHook)>,
@@ -322,6 +328,39 @@ impl<S: ServerApi> ServerApi for Flaky<S> {
                 return Err(unavailable());
             }
             self.inner.get_chunk(collection, id).await
+        }
+    }
+}
+
+impl<S: HeadAttestApi> HeadAttestApi for Flaky<S> {
+    fn attest(
+        &self,
+        collection: CollectionId,
+        attestation: &Signed<HeadAttestation>,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send {
+        let failure = self.failure(ServerOp::Attest);
+        async move {
+            match failure {
+                Some(ServerFailure::LostResponse) => {
+                    self.inner.attest(collection, attestation).await?;
+                    Err(unavailable())
+                }
+                Some(_) => Err(unavailable()),
+                None => self.inner.attest(collection, attestation).await,
+            }
+        }
+    }
+
+    fn attestations(
+        &self,
+        collection: CollectionId,
+    ) -> impl Future<Output = Result<Vec<Signed<HeadAttestation>>, ServerError>> + Send {
+        let failed = self.failure(ServerOp::Attestations).is_some();
+        async move {
+            if failed {
+                return Err(unavailable());
+            }
+            self.inner.attestations(collection).await
         }
     }
 }

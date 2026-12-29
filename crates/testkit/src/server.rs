@@ -4,9 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use oxisoft_drive_core::{InboxClaimApi, ServerApi, ServerError};
+use oxisoft_drive_core::{HeadAttestApi, InboxClaimApi, ServerApi, ServerError};
 use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, InboxListing, Missing};
-use oxisoft_drive_proto::{ChunkId, CollectionId, Commit, InboxItemId, LeaseId, ProtoError, Seq};
+use oxisoft_drive_proto::{
+    ChunkId, CollectionId, Commit, DeviceId, HeadAttestation, InboxItemId, LeaseId, ProtoError,
+    Seq, Signed,
+};
 
 #[derive(Debug, Default)]
 struct Collection {
@@ -14,6 +17,8 @@ struct Collection {
     chunks: BTreeMap<[u8; 32], Vec<u8>>,
     /// Complete photo inbox items (DR-123), by `(created_ms, item)`: listing order.
     inbox: BTreeMap<(u64, InboxItemId), InboxListing>,
+    /// The latest head attestation per device (DR-136), unchecked like everything here.
+    attestations: BTreeMap<DeviceId, Signed<HeadAttestation>>,
 }
 
 #[derive(Debug, Default)]
@@ -99,6 +104,15 @@ impl MemServer {
             .collections
             .get(&collection)
             .map_or(0, |c| c.inbox.len())
+    }
+
+    /// Every stored head attestation of a collection (DR-136), by device.
+    #[must_use]
+    pub fn stored_attestations(&self, collection: CollectionId) -> Vec<Signed<HeadAttestation>> {
+        self.lock()
+            .collections
+            .get(&collection)
+            .map_or_default(|c| c.attestations.values().cloned().collect())
     }
 
     fn head_of(collection: &Collection) -> Option<Head> {
@@ -246,6 +260,36 @@ impl MemServer {
             .get(&collection)
             .and_then(|c| c.chunks.get(id.0.as_bytes()).cloned())
             .ok_or(ServerError::NotFound)
+    }
+}
+
+impl HeadAttestApi for MemServer {
+    /// Keeps the attestation as its device's latest, checking nothing but that it decodes,
+    /// like a server that stores whatever it is given: the reader must verify.
+    fn attest(
+        &self,
+        collection: CollectionId,
+        attestation: &Signed<HeadAttestation>,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send {
+        let result = attestation
+            .decode_unverified()
+            .map_err(|error| ServerError::Rejected(error.to_string()))
+            .map(|stated| {
+                self.lock()
+                    .collections
+                    .entry(collection)
+                    .or_default()
+                    .attestations
+                    .insert(stated.device, attestation.clone());
+            });
+        std::future::ready(result)
+    }
+
+    fn attestations(
+        &self,
+        collection: CollectionId,
+    ) -> impl Future<Output = Result<Vec<Signed<HeadAttestation>>, ServerError>> + Send {
+        std::future::ready(Ok(self.stored_attestations(collection)))
     }
 }
 

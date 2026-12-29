@@ -9,8 +9,8 @@ use std::future::Future;
 
 use oxisoft_drive_proto::api::{AppendResult, Commits, Head, InboxItems, Missing, StorageSource};
 use oxisoft_drive_proto::{
-    ChunkId, CollectionId, Commit, CommitHash, DeviceId, InboxItem, InboxItemId, LeaseId, Name,
-    NodeId, Seq, Signed,
+    ChunkId, CollectionId, Commit, CommitHash, DeviceId, HeadAttestation, InboxItem, InboxItemId,
+    LeaseId, Name, NodeId, Seq, Signed,
 };
 
 use crate::model::{BaseEntry, Stat};
@@ -226,6 +226,25 @@ pub trait ServerApi: Send + Sync {
         collection: CollectionId,
         id: ChunkId,
     ) -> impl Future<Output = Result<Vec<u8>, ServerError>> + Send;
+}
+
+/// Head attestations (DR-136, `docs/head-attestations.md`): what a full device needs besides
+/// [`ServerApi`] to publish the head it verified and to read the other devices' ones. The
+/// server stores and serves them but can drop, withhold or roll them back, so the answer of
+/// [`HeadAttestApi::attestations`] is untrusted input for [`crate::check_attestations`].
+pub trait HeadAttestApi: ServerApi {
+    /// Publishes this device's signed attestation of its verified head of `collection`.
+    fn attest(
+        &self,
+        collection: CollectionId,
+        attestation: &Signed<HeadAttestation>,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send;
+
+    /// Every device's latest attestation of `collection`, as the server has them.
+    fn attestations(
+        &self,
+        collection: CollectionId,
+    ) -> impl Future<Output = Result<Vec<Signed<HeadAttestation>>, ServerError>> + Send;
 }
 
 /// The claiming side of the photo inbox (DR-123, docs/photo-inbox.md): what an unlocked
@@ -518,6 +537,23 @@ impl<T: ServerApi> ServerApi for std::sync::Arc<T> {
         id: ChunkId,
     ) -> impl Future<Output = Result<Vec<u8>, ServerError>> + Send {
         (**self).get_chunk(collection, id)
+    }
+}
+
+impl<T: HeadAttestApi> HeadAttestApi for std::sync::Arc<T> {
+    fn attest(
+        &self,
+        collection: CollectionId,
+        attestation: &Signed<HeadAttestation>,
+    ) -> impl Future<Output = Result<(), ServerError>> + Send {
+        (**self).attest(collection, attestation)
+    }
+
+    fn attestations(
+        &self,
+        collection: CollectionId,
+    ) -> impl Future<Output = Result<Vec<Signed<HeadAttestation>>, ServerError>> + Send {
+        (**self).attestations(collection)
     }
 }
 
