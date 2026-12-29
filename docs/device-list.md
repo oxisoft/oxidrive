@@ -64,6 +64,17 @@ the very first pass of a device that has no remembered list (its own enrolment l
 The daemon (DR-113) then builds no trusted map itself: it hands the account verifying key to
 the engine. Until DR-113 lands, this works through the engine API and the tests.
 
+**As built (session 5):** the pass is its own method, `Engine::devices_pass` (like
+`attest_pass`), so `sync_once` keeps its plain `ServerApi` bound; the daemon runs it before
+each sync. `EngineConfig.account: Option<AccountTrust>` (account id + verifying key; `None` =
+static map only, `devices_pass` then fails with `EngineError::NoAccountKey`). A refused list is
+kept in memory and `sync_once` returns `EngineError::DeviceList` until a pass accepts a list;
+on open the engine rebuilds its maps from the remembered list (a remembered list that no longer
+verifies refuses syncing the same way). Revoked devices' keys live in the engine (`revoked()`)
+and verify only chain commits (sync, claims, backfill), never attestations or inbox items.
+The index keeps the certificates in list order, not in the order the server sent them.
+Tests: `crates/testkit/tests/engine_devices.rs`.
+
 **Tests:** unit tests for every refusal (bad signature, other account, rollback, same version
 other contents, unrevoke, missing/forged/mismatched certificate) and for unchanged/changed;
 engine tests with a testkit `MaliciousServer` that serves an older list (pass halts, the

@@ -28,8 +28,8 @@ pub use attest::{
 };
 pub use devices::{DeviceListError, DevicesInput, VerifiedDevices, verify_devices};
 pub use engine::{
-    ATTEST_EVERY_MS, ClaimReport, ConflictTag, Engine, EngineConfig, HeadsReport, IgnoreRule,
-    InboxAuthority, SyncReport, UploadCheck,
+    ATTEST_EVERY_MS, AccountTrust, ClaimReport, ConflictTag, DevicesReport, Engine, EngineConfig,
+    HeadsReport, IgnoreRule, InboxAuthority, SyncReport, UploadCheck,
 };
 pub use error::EngineError;
 pub use inbox::{Claim, InboxUploader, Photo, Uploaded, check_item, claim_item, item_node};

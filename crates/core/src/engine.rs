@@ -36,9 +36,11 @@ use crate::traits::{
 };
 
 mod claim;
+mod devices;
 mod heads;
 
 pub use claim::{ClaimReport, InboxAuthority, UploadCheck};
+pub use devices::{AccountTrust, DevicesReport};
 pub use heads::{ATTEST_EVERY_MS, HeadsReport};
 
 /// How often a sync attempt fetches and plans again after losing a commit race.
@@ -75,6 +77,10 @@ pub struct EngineConfig {
     pub is_ignored: IgnoreRule,
     /// The mass-delete brake.
     pub brake: MassDeleteBrake,
+    /// The account whose signed device list decides which devices are trusted (DR-137). With
+    /// it, [`Engine::devices_pass`] replaces `trusted` with the verified list; `trusted` is then
+    /// only the starting map of a device that remembers no list yet.
+    pub account: Option<AccountTrust>,
 }
 
 impl fmt::Debug for EngineConfig {
@@ -85,6 +91,7 @@ impl fmt::Debug for EngineConfig {
             .field("trusted", &self.trusted.len())
             .field("chunk_params", &self.chunk_params)
             .field("brake", &self.brake)
+            .field("account", &self.account.as_ref().map(|trust| trust.account))
             .finish_non_exhaustive()
     }
 }
@@ -153,6 +160,11 @@ pub struct Engine<F, S, I, C, R> {
     full: Option<StorageSource>,
     /// The head this device last attested and when (DR-136 heartbeat).
     published: Option<(Head, u64)>,
+    /// Revoked devices' keys from the accepted device list (DR-137): they verify the chain's
+    /// earlier commits, nothing else.
+    revoked: BTreeMap<DeviceId, VerifyingKey>,
+    /// Why the last device list pass refused the served list; `sync_once` refuses while set.
+    refused: Option<crate::devices::DeviceListError>,
 }
 
 impl<F, S, I, C, R> fmt::Debug for Engine<F, S, I, C, R> {
@@ -191,7 +203,7 @@ where
             head: state.head,
             entries: state.remote.clone(),
         };
-        Ok(Self {
+        let mut engine = Self {
             fs,
             server,
             index,
@@ -202,7 +214,11 @@ where
             remote,
             full: None,
             published: None,
-        })
+            revoked: BTreeMap::new(),
+            refused: None,
+        };
+        engine.adopt_remembered();
+        Ok(engine)
     }
 
     /// Which storage is full while uploads of file content are paused (`None`: not paused).
@@ -256,6 +272,10 @@ where
             // A halted collection commits nothing, applies nothing and deletes nothing.
             return Err(EngineError::Halted(alarm));
         }
+        if let Some(error) = &self.refused {
+            // A refused device list (DR-137): which devices to trust is unknown.
+            return Err(EngineError::DeviceList(error.clone()));
+        }
         let mut result = self.sync_attempts(allow_mass_delete).await;
         if let Ok(report) = &mut result {
             report.full = self.full;
@@ -278,15 +298,17 @@ where
         let mut report = SyncReport::default();
         for attempt in 0..MAX_ATTEMPTS {
             report.retries = attempt;
+            let chain_keys = devices::chain_keys(&self.config.trusted, &self.revoked);
             let txn = self
                 .remote
                 .refresh(
                     &self.server,
                     self.config.collection,
                     &self.config.keys,
-                    &self.config.trusted,
+                    &chain_keys,
                 )
                 .await?;
+            drop(chain_keys);
             self.commit_index(txn).await?;
             if !self.rotate_nodes(&mut report).await? {
                 continue;

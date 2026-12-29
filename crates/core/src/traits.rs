@@ -589,6 +589,12 @@ impl<T: HeadAttestApi> HeadAttestApi for std::sync::Arc<T> {
     }
 }
 
+impl<T: DevicesApi> DevicesApi for std::sync::Arc<T> {
+    fn devices(&self) -> impl Future<Output = Result<Devices, ServerError>> + Send {
+        (**self).devices()
+    }
+}
+
 impl<T: InboxClaimApi> InboxClaimApi for std::sync::Arc<T> {
     fn inbox_items(
         &self,

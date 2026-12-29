@@ -118,7 +118,7 @@ where
                     &self.server,
                     collection,
                     &self.config.keys,
-                    &self.config.trusted,
+                    &super::devices::chain_keys(&self.config.trusted, &self.revoked),
                 )
                 .await?;
             self.commit_index(txn).await?;
@@ -341,7 +341,7 @@ where
                 &self.server,
                 collection,
                 &self.config.keys,
-                &self.config.trusted,
+                &super::devices::chain_keys(&self.config.trusted, &self.revoked),
             )
             .await?;
         self.commit_index(txn).await?;

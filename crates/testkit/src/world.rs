@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use oxisoft_drive_chunking::ChunkParams;
 use oxisoft_drive_core::{
-    CollectionKeys, Engine, EngineConfig, EngineError, FsRules, MassDeleteBrake, RelPath,
-    ServerApi, SyncReport,
+    AccountTrust, CollectionKeys, DevicesApi, DevicesReport, Engine, EngineConfig, EngineError,
+    FsRules, MassDeleteBrake, RelPath, ServerApi, SyncReport,
 };
 use oxisoft_drive_crypto::keys::CollectionKey;
 use oxisoft_drive_crypto::sign::{SigningKey, VerifyingKey};
@@ -47,6 +47,9 @@ pub struct World<S = MemServer> {
     /// Devices that talk to another server than [`World::server`] (a malicious server's
     /// view for one victim, DR-136), by device number; see [`World::set_view`].
     views: std::sync::Mutex<BTreeMap<usize, Arc<Flaky<S>>>>,
+    /// The account whose signed device list devices follow (DR-137); see
+    /// [`World::with_account`]. `None`: the static trusted map only.
+    account: Option<AccountTrust>,
 }
 
 /// One device.
@@ -86,7 +89,16 @@ impl<S: ServerApi> World<S> {
             epochs: std::sync::atomic::AtomicU32::new(1),
             opened: std::sync::atomic::AtomicU64::new(0),
             views: std::sync::Mutex::default(),
+            account: None,
         }
+    }
+
+    /// The same world with devices that follow `account`'s signed device list
+    /// ([`Engine::devices_pass`], DR-137). Set before opening devices.
+    #[must_use]
+    pub fn with_account(mut self, account: AccountTrust) -> Self {
+        self.account = Some(account);
+        self
     }
 
     /// The same world after `epochs - 1` key rotations: every device holds the collection
@@ -165,6 +177,7 @@ impl<S: ServerApi> World<S> {
             conflict_tag: Box::new(move |_| format!("conflict {label}")),
             is_ignored: Box::new(|_, _| false),
             brake: MassDeleteBrake::default(),
+            account: self.account.clone(),
         };
         let instance = self
             .opened
@@ -222,6 +235,17 @@ impl<S: ServerApi> Device<S> {
     #[must_use]
     pub fn tree(&self) -> Tree {
         self.fs.tree()
+    }
+}
+
+impl<S: DevicesApi> Device<S> {
+    /// One device list pass (DR-137).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the engine reports.
+    pub fn devices_pass(&mut self) -> Result<DevicesReport, EngineError> {
+        block_on(self.engine.devices_pass())
     }
 }
 
