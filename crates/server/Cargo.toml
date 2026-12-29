@@ -13,6 +13,7 @@ categories.workspace = true
 axum.workspace = true
 bytesize.workspace = true
 clap.workspace = true
+fs4.workspace = true
 getrandom.workspace = true
 governor.workspace = true
 hyper.workspace = true
