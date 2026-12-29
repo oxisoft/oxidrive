@@ -79,8 +79,11 @@ Tests: `crates/testkit/tests/engine_devices.rs`.
 other contents, unrevoke, missing/forged/mismatched certificate) and for unchanged/changed;
 engine tests with a testkit `MaliciousServer` that serves an older list (pass halts, the
 remembered list stays); sim: the real-server backends already revoke devices mid-run
-(DR-124 s9b-2), the malicious scenario gains a "serve the list from before the revoke" fault
-that must be refused on every device. Mutants on the diff.
+(DR-124 s9b-2); `--scenario devices` (`crates/sim/src/devices.rs`) revokes one of three devices
+mid-run and serves another the list from before the revoke for a while: a victim that followed
+the revoke refuses it on every fault-free pass and syncs nothing until the real list is back,
+across crashes and injected failures (replay `cargo xtask sim --scenario devices --seed N`).
+Mutants on the diff.
 
 ## Part 2: a revoke cut-off (decision needed)
 

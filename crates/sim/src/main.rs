@@ -12,15 +12,17 @@
 //! `--scenario inbox` runs the photo inbox simulation (DR-123, `docs/photo-inbox.md`)
 //! instead of the sync one; it runs on the in-memory server only. `--scenario malicious`
 //! runs three devices against a server that freezes or forks one of them (DR-136,
-//! `docs/head-attestations.md`), also on the in-memory server only.
+//! `docs/head-attestations.md`), also on the in-memory server only. `--scenario devices`
+//! revokes a device and serves another one the old signed device list (DR-137,
+//! `docs/device-list.md`), in-memory server only.
 
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oxisoft_drive_sim::{Backend, Config, run_inbox, run_malicious, run_on};
+use oxisoft_drive_sim::{Backend, Config, run_devices, run_inbox, run_malicious, run_on};
 
 const USAGE: &str = "usage: oxidrive-sim [--seed N | --runs K [--from S]] [--epochs E] \
-                     [--ticks T] [--server memory|sqlite|postgres|http] [--scenario sync|inbox|malicious]";
+                     [--ticks T] [--server memory|sqlite|postgres|http] [--scenario sync|inbox|malicious|devices]";
 
 /// Which server to run on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +39,7 @@ enum Scenario {
     Sync,
     Inbox,
     Malicious,
+    Devices,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -75,6 +78,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 "sync" => Scenario::Sync,
                 "inbox" => Scenario::Inbox,
                 "malicious" => Scenario::Malicious,
+                "devices" => Scenario::Devices,
                 other => return Err(format!("--scenario: unknown scenario {other}")),
             };
             continue;
@@ -100,6 +104,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             Scenario::Malicious => {
                 return Err("--scenario malicious runs on the in-memory server only".into());
+            }
+            Scenario::Devices => {
+                return Err("--scenario devices runs on the in-memory server only".into());
             }
         }
     }
@@ -142,6 +149,7 @@ fn main() -> ExitCode {
             Scenario::Sync => run_on(seed, args.config, backend).map(|s| s.to_string()),
             Scenario::Inbox => run_inbox(seed, args.config).map(|s| s.to_string()),
             Scenario::Malicious => run_malicious(seed, args.config).map(|s| s.to_string()),
+            Scenario::Devices => run_devices(seed, args.config).map(|s| s.to_string()),
         };
         match result {
             Ok(summary) if runs == 1 => say(&format!("seed {seed}: {summary}")),
@@ -250,6 +258,14 @@ mod tests {
         assert_eq!(
             parse_all(&["--scenario", "malicious", "--server", "http"]).unwrap_err(),
             "--scenario malicious runs on the in-memory server only"
+        );
+        assert_eq!(
+            parse_all(&["--scenario", "devices", "--server", "sqlite"]).unwrap_err(),
+            "--scenario devices runs on the in-memory server only"
+        );
+        assert_eq!(
+            parse_all(&["--scenario", "devices"]).unwrap().scenario,
+            Scenario::Devices
         );
     }
 
