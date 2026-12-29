@@ -116,6 +116,13 @@ learns it.
   10 minutes) in case an event was missed.
 - The daemon reports it in `oxidrive status` and to the desktop notifier (one notification per
   threshold); the banner rules (5 points or 7 days for a closed yellow banner) live in the apps.
+- As built (daemon `schedule.rs`): a pass that ends full is `PassOutcome::Full`, not a failure
+  (no backoff); the folder shows `uploads paused: ...` with the source in `oxidrive status`
+  (`state: full`, `storage: account|server` in `--json`). `Trigger::StorageFreed` (the event
+  socket's `Storage` event under 100) or `FULL_RECHECK` (10 min) without one lets the uploads
+  through on the next pass; the re-check simply tries the upload (one refused request per
+  10 min if still full) instead of a separate `GET /v1/storage`. Entering the full state logs
+  one warning per episode: that log line is the notifier hook until the desktop notifier exists.
 
 ## 6. Tests
 

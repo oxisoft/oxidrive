@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 
 use crate::config::Paths;
-use crate::ipc::{self, FolderState, Request, Response, Status};
+use crate::ipc::{self, FolderState, FullStorage, Request, Response, Status};
 use crate::socket;
 
 /// oxidrive: controls the background sync daemon `oxidrived`.
@@ -292,6 +292,14 @@ fn write_status(status: &Status, now: u64, out: &mut dyn Write) -> io::Result<()
                 "blocked: mass delete of {deletes} files (oxidrive sync --allow-mass-delete {})",
                 folder.path.display()
             ),
+            FolderState::Full {
+                storage: FullStorage::Account,
+            } => {
+                "uploads paused: your storage quota is full (free space or ask for more)".to_owned()
+            }
+            FolderState::Full {
+                storage: FullStorage::Server,
+            } => "uploads paused: the server's disk is full (tell the server admin)".to_owned(),
         };
         let last = folder.last_sync.map_or_else(
             || "never synced".to_owned(),
@@ -474,6 +482,20 @@ mod tests {
                     FolderState::BlockedMassDelete { deletes: 42 },
                     Some(0),
                 ),
+                folder(
+                    "/e",
+                    FolderState::Full {
+                        storage: FullStorage::Account,
+                    },
+                    Some(9_990),
+                ),
+                folder(
+                    "/f",
+                    FolderState::Full {
+                        storage: FullStorage::Server,
+                    },
+                    Some(9_990),
+                ),
             ],
         };
         let (code, text, _) = printed(&Response::Status(status.clone()), false);
@@ -483,7 +505,9 @@ mod tests {
             "server: https://d.example (connected)\nfolders:\n  /a  idle, last sync 10 s ago\n  \
              /b  syncing, last sync 2 h ago\n  /c  retrying in 30 s: offline, never synced\n  \
              /d  blocked: mass delete of 42 files (oxidrive sync --allow-mass-delete /d), last \
-             sync 2 h ago\n"
+             sync 2 h ago\n  /e  uploads paused: your storage quota is full (free space or ask \
+             for more), last sync 10 s ago\n  /f  uploads paused: the server's disk is full \
+             (tell the server admin), last sync 10 s ago\n"
         );
         let (_, json, _) = printed(&Response::Status(status.clone()), true);
         assert_eq!(serde_json::from_str::<Status>(&json).unwrap(), status);

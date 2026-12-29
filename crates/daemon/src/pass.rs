@@ -19,12 +19,18 @@ use crate::schedule::{Pass, PassOutcome};
 /// - A missing folder marker or a malformed remote tree also need the user, but retrying
 ///   is harmless (a drive that was unmounted comes back), so they are failures with a
 ///   message that says what to check; the backoff keeps the retries rare.
+/// - Storage full (the engine paused content uploads, the rest synced) becomes
+///   [`PassOutcome::Full`]: no retries, the scheduler resumes the uploads later.
 /// - Any engine error is a failure with its message.
 #[must_use]
 pub fn outcome(result: &Result<SyncReport, EngineError>) -> PassOutcome {
     match result {
         Ok(report) => match &report.paused {
-            None => PassOutcome::Synced,
+            None => report
+                .full
+                .map_or(PassOutcome::Synced, |source| PassOutcome::Full {
+                    storage: source.into(),
+                }),
             Some(Pause::MassDelete { deletions }) => PassOutcome::MassDeleteBlocked {
                 deletes: u64::try_from(*deletions).unwrap_or(u64::MAX),
             },
@@ -90,14 +96,24 @@ where
                 );
             }
             PassOutcome::Failed(message) => tracing::warn!(%message, "pass failed"),
+            PassOutcome::Full { storage } => {
+                tracing::info!(?storage, "pass done, uploads paused: storage full");
+            }
         }
         outcome
+    }
+
+    fn resume_uploads(&mut self) {
+        self.engine.resume_uploads();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use oxisoft_drive_core::FsError;
+    use oxisoft_drive_proto::api::StorageSource;
+
+    use crate::ipc::FullStorage;
 
     use super::*;
 
@@ -111,6 +127,29 @@ mod tests {
     #[test]
     fn a_clean_report_is_synced() {
         assert_eq!(outcome(&Ok(SyncReport::default())), PassOutcome::Synced);
+    }
+
+    #[test]
+    fn a_full_storage_is_full_not_failed() {
+        for (source, storage) in [
+            (StorageSource::Account, FullStorage::Account),
+            (StorageSource::Server, FullStorage::Server),
+        ] {
+            let report = SyncReport {
+                full: Some(source),
+                ..SyncReport::default()
+            };
+            assert_eq!(outcome(&Ok(report)), PassOutcome::Full { storage });
+        }
+        // A brake in the same pass wins: it needs the user.
+        let report = SyncReport {
+            full: Some(StorageSource::Server),
+            ..paused(Pause::MassDelete { deletions: 3 })
+        };
+        assert_eq!(
+            outcome(&Ok(report)),
+            PassOutcome::MassDeleteBlocked { deletes: 3 }
+        );
     }
 
     #[test]
