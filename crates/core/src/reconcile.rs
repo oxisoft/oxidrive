@@ -1511,6 +1511,9 @@ mod tests {
             remote: [
                 (id(1), remote_file(None, "x", 5, 1)),
                 (id(2), remote_folder(None, "d", 1)),
+                // DR-144: a remote file with no local twin; binding the others must keep
+                // its download (merge_new drops only the merged node's own steps).
+                (id(3), remote_file(None, "y", 7, 1)),
             ]
             .into(),
         };
@@ -1523,7 +1526,8 @@ mod tests {
             path: path("d"),
             node: id(2)
         }));
-        assert_eq!(plan.steps.len(), 2);
+        assert!(plan.steps.contains(&Step::Download { node: id(3) }));
+        assert_eq!(plan.steps.len(), 3);
         // Different content: the local file is set aside.
         let clash = Setup {
             base: Base::new(),

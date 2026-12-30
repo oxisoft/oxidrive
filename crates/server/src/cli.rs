@@ -398,9 +398,14 @@ async fn wait_for_stop<D: crate::api::Deps>(running: &serve::Running<D>) {
     tracing::info!("stopping");
 }
 
-/// Waits for Ctrl-C (Windows has no Unix signals).
+/// Waits for Ctrl-C (Windows has no Unix signals). Named apart from the Unix
+/// `wait_for_stop` so the Linux mutation run can leave out this never-compiled body by
+/// name, not by line (DR-144).
 #[cfg(not(unix))]
-async fn wait_for_stop<D: crate::api::Deps>(_running: &serve::Running<D>) {
+use wait_for_ctrl_c as wait_for_stop;
+
+#[cfg(not(unix))]
+async fn wait_for_ctrl_c<D: crate::api::Deps>(_running: &serve::Running<D>) {
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("stopping");
 }

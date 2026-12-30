@@ -517,6 +517,9 @@ mod tests {
         let public = VerifyingKey::from_bytes(&key.verifying_key().to_bytes()).unwrap();
         assert_eq!(public, key.verifying_key());
         let signature = Signature::from_bytes(key.sign(SignContext::DeviceList, b"x").to_bytes());
+        // DR-144: the borrowed form is the stored bytes, the same as the copy.
+        assert_eq!(signature.as_bytes(), &signature.to_bytes());
+        assert!(signature.as_bytes().iter().any(|&byte| byte > 1));
         assert!(
             public
                 .verify(SignContext::DeviceList, b"x", &signature)

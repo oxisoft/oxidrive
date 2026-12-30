@@ -2181,6 +2181,22 @@ mod tests {
         ));
     }
 
+    /// DR-144: the schema version a backup manifest records is the newest migration the
+    /// database actually ran, not a constant.
+    #[tokio::test]
+    async fn schema_version_is_the_newest_applied_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("meta.db"))
+            .await
+            .unwrap();
+        let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert!(applied > 1, "{applied}");
+        assert_eq!(SqliteStore::schema_version(), applied);
+    }
+
     /// Only unique and foreign-key violations get a meaning of their own; any other database
     /// error (here: a missing table) stays a backend error, never a `NotFound`.
     #[tokio::test]

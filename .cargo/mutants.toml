@@ -78,7 +78,9 @@ exclude_re = [
   # reads one more block when the buffer holds exactly one maximum chunk; the cut never passes
   # max and every block is read until EOF either way, so the same reads (earlier), the same
   # chunks and the same hash. Only peak memory differs by one 1 MiB block.
-  "engine\\.rs:935:40: replace < with <= in Engine<F, S, I, C, R>::upload_content",
+  # DR-144: anchored by column (the `buffer.len() <` bound sits at column 40; the EOF
+  # test below it is at another column), not by line, which drifted (935 -> 1117).
+  "engine\\.rs:[0-9]+:40: replace < with <= in Engine<F, S, I, C, R>::upload_content",
   # DR-70 (client): bodies behind cfg(windows) / cfg(not(unix)) (file_id on Windows, the
   # executable bit and change time where there are none). cargo-mutants mutates them but the
   # Linux build never compiles them, so no Linux test can see them. Line-anchored: the Unix
@@ -117,12 +119,13 @@ exclude_re = [
   "backup\\.rs:.*replace sync_dir -> Result<\\(\\), BackupError> with Ok\\(\\(\\)\\)",
   "blob\\.rs:.*replace sync_dir -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
   # DR-85: the cfg(windows) transient() (which Windows errors pass) is never compiled on the
-  # Linux Daily; the Windows CI leg checks its codes. Line-anchored: the Unix version carries
-  # the same mutant names and is caught.
-  "blob\\.rs:170:5: replace transient -> bool with ",
+  # Linux Daily; the Windows CI leg checks its codes. DR-144: named windows_transient so the
+  # exclusion matches by name (the old line anchor drifted 170 -> 187).
+  "blob\\.rs:.*replace windows_transient -> bool with ",
   # DR-81: the cfg(not(unix)) wait_for_stop (Ctrl-C on Windows) is never compiled on the
-  # Linux Daily. Line-anchored: the Unix version carries the same mutant name.
-  "cli\\.rs:384:5: replace wait_for_stop with \\(\\)",
+  # Linux Daily. DR-144: named wait_for_ctrl_c so the exclusion matches by name (the old
+  # line anchor drifted 384 -> 404).
+  "cli\\.rs:.*replace wait_for_ctrl_c with \\(\\)",
   # DR-81: fsck's "only orphans" hint. `(orphans && !missing) && !wrong` -> `(orphans ||
   # !missing) && !wrong` differs only when there are no orphans, no missing objects and no
   # wrong sizes: a clean report, which the `is_clean()` branch above already took.

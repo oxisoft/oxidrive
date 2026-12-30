@@ -598,8 +598,19 @@ fn is_empty_dir(dir: &PathBuf) -> Result<bool, BackupError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BackupError, MANIFEST, now_ms, percent_decode, read_manifest, split_password, too_slow,
+        BackupError, MANIFEST, now_ms, percent_decode, read_manifest, schema_version,
+        split_password, too_slow,
     };
+    use crate::config::Database;
+    use oxisoft_drive_server_sqlite::SqliteStore;
+
+    /// DR-144: a SQLite backup records SQLite's own schema version (a restore compares it).
+    #[test]
+    fn the_manifest_schema_version_is_the_stores() {
+        let expected = SqliteStore::schema_version();
+        assert!(expected > 1, "{expected}");
+        assert_eq!(schema_version(&Database::Sqlite), expected);
+    }
 
     #[test]
     fn a_manifest_that_cant_be_read_is_an_error_not_a_missing_one() {

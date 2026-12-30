@@ -182,8 +182,13 @@ fn retry_transient<T>(
 /// Windows answers for a moment with "access denied" (5), "sharing violation" (32) or
 /// "delete pending" (303) when a file is being deleted by garbage collection, or is held by
 /// a virus scanner or the indexer (DR-85): a file being deleted then reads as gone.
+/// Named apart from the other platforms' `transient` so the Linux mutation run can leave
+/// out this never-compiled body by name, not by line (DR-144).
 #[cfg(windows)]
-fn transient(error: &io::Error) -> bool {
+use windows_transient as transient;
+
+#[cfg(windows)]
+fn windows_transient(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(5 | 32 | 303))
 }
 
