@@ -11,6 +11,7 @@
 //! | `stress` | the long-running stress tests marked `#[ignore]` (daily CI job) |
 //! | `sim`  | the deterministic simulator, optimised: `--seed N` replays a run, `--runs K [--from S]` searches (options as `oxidrive-sim`) |
 //! | `sqlx-prepare` | rewrites the store crates' compile-time query data (`.sqlx/`) |
+//! | `it-bins` | builds the binaries for the integration tests (nextest setup script, crates/it) |
 //! | `rerun-capacity <run-id> [--dry-run]` | re-runs a CI/Daily run GitHub cancelled for runner capacity (rerun-capacity workflow) |
 //!
 //! Builds use the committed query data (`SQLX_OFFLINE=true`). `ci` needs a PostgreSQL
@@ -21,6 +22,7 @@
 
 mod coverage;
 mod db;
+mod itbins;
 mod rerun;
 
 use std::env;
@@ -31,7 +33,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <ci | test | deny | vet | stress | sim [options] | sqlx-prepare | rerun-capacity <run-id> [--dry-run]>";
+const USAGE: &str = "usage: cargo xtask <ci | test | deny | vet | stress | sim [options] | sqlx-prepare | rerun-capacity <run-id> [--dry-run] | it-bins>";
 const COVERAGE_JSON: &str = "target/llvm-cov/summary.json";
 
 fn main() -> ExitCode {
@@ -43,6 +45,7 @@ fn main() -> ExitCode {
         Some("deny") => deny(&root),
         Some("vet") => vet(&root),
         Some("stress") => stress(&root),
+        Some("it-bins") => itbins::it_bins(&root),
         Some("sim") => sim(&root, &env::args().skip(2).collect::<Vec<_>>()),
         Some("rerun-capacity") => {
             rerun::rerun_capacity(&root, &env::args().skip(2).collect::<Vec<_>>())

@@ -2081,6 +2081,10 @@ dependencies = [
 [[package]]
 name = "oxisoft-drive-it"
 version = "0.2.3"
+dependencies = [
+ "oxisoft-drive-daemon",
+ "tempfile",
+]
 
 [[package]]
 name = "oxisoft-drive-proto"
