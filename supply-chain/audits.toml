@@ -1,12 +1,28 @@
 
 # cargo-vet audits file
 
-[audits]
+[[audits.data-encoding]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "2.11.1 -> 2.12.0"
+notes = "Docs, lint-name renames, checked_add + SAFETY comment in encode_append, bounded 128-byte stack fast path in encode_write, precomputed Vec capacity in Specification::encoding. No new unsafe, no build script, no I/O. (DR-146)"
 
 [[trusted.async-trait]]
 criteria = "safe-to-deploy"
 user-id = 3618 # David Tolnay (dtolnay)
 start = "2019-07-23"
+end = "2027-12-29"
+
+[[trusted.bitflags]]
+criteria = "safe-to-deploy"
+user-id = 3204 # Ashley Mannix (KodrAus)
+start = "2019-05-02"
+end = "2027-12-29"
+
+[[trusted.hyper-util]]
+criteria = "safe-to-deploy"
+user-id = 359 # Sean McArthur (seanmonstar)
+start = "2022-01-15"
 end = "2027-12-29"
 
 [[trusted.num]]
@@ -33,16 +49,52 @@ user-id = 539 # Josh Stone (cuviper)
 start = "2019-06-11"
 end = "2027-12-29"
 
+[[trusted.proc-macro2]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-04-23"
+end = "2027-12-29"
+
 [[trusted.regex]]
 criteria = "safe-to-deploy"
 user-id = 189 # Andrew Gallant (BurntSushi)
 start = "2019-02-27"
 end = "2027-12-29"
 
+[[trusted.reqwest]]
+criteria = "safe-to-deploy"
+user-id = 359 # Sean McArthur (seanmonstar)
+start = "2019-03-04"
+end = "2027-12-29"
+
 [[trusted.serde_repr]]
 criteria = "safe-to-deploy"
 user-id = 3618 # David Tolnay (dtolnay)
 start = "2019-04-26"
+end = "2027-12-29"
+
+[[trusted.syn]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-03-01"
+end = "2027-12-29"
+
+[[trusted.thiserror]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-10-09"
+end = "2027-12-29"
+
+[[trusted.thiserror-impl]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-10-09"
+end = "2027-12-29"
+
+[[trusted.tokio]]
+criteria = "safe-to-deploy"
+user-id = 6741 # Alice Ryhl (Darksonn)
+start = "2020-12-25"
 end = "2027-12-29"
 
 [[trusted.uuid]]
