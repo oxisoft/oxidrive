@@ -1,8 +1,12 @@
 //! The built binaries under test.
+//!
+//! Tests never build anything themselves: several test processes building at once fight over
+//! cargo's locks and time out. The nextest setup script `it-bins` (`.config/nextest.toml`,
+//! `cargo xtask it-bins`) builds the server and daemon once before the tests and hands the
+//! directory over in [`BIN_DIR_VAR`]. Without it (plain `cargo test`), the binaries are taken
+//! from the test's own target directory (build them with `cargo build --bins` first).
 
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
 
 /// The server binary.
 pub const SERVER: &str = "oxidrive-server";
@@ -11,89 +15,40 @@ pub const DAEMON: &str = "oxidrived";
 /// The command-line client.
 pub const CLI: &str = "oxidrive";
 
-/// Overrides where the binaries are taken from (no build then).
+/// Where the binaries are taken from; set by the setup script.
 pub const BIN_DIR_VAR: &str = "OXIDRIVE_IT_BIN_DIR";
 
 /// The path of binary `name`.
 ///
-/// With [`BIN_DIR_VAR`] set, the binary in that directory. Otherwise the first call per
-/// process runs `cargo build` for the server and daemon packages (a no-op when they are
-/// current; the test's own environment picks the target directory and flags, so coverage
-/// runs build instrumented binaries) and takes the paths cargo reports, so a test never runs
-/// a stale binary.
-///
 /// # Errors
 ///
-/// The build failed, or there is no such binary.
+/// There is no such binary in the directory (the message says how to build it).
 pub fn binary(name: &str) -> std::io::Result<PathBuf> {
-    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    let path = if let Some(dir) = std::env::var_os(BIN_DIR_VAR).filter(|dir| !dir.is_empty()) {
-        PathBuf::from(dir).join(file)
-    } else {
-        static BUILT: OnceLock<Result<Vec<PathBuf>, String>> = OnceLock::new();
-        let built = BUILT
-            .get_or_init(build)
-            .as_ref()
-            .map_err(|error| std::io::Error::other(error.clone()))?;
-        built
-            .iter()
-            .find(|path| path.file_name() == Some(file.as_ref()))
-            .cloned()
-            .unwrap_or_else(|| PathBuf::from(file))
+    let dir = match std::env::var_os(BIN_DIR_VAR).filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => profile_dir(&std::env::current_exe()?),
     };
+    let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     if path.is_file() {
         Ok(path)
     } else {
         Err(std::io::Error::other(format!(
-            "{} is not there",
+            "{} is not there: run the tests with cargo nextest (its setup script builds the \
+             binaries) or `cargo build --bins` first, or set {BIN_DIR_VAR}",
             path.display()
         )))
     }
 }
 
-/// Builds the binaries in this test's profile; returns their paths.
-fn build() -> Result<Vec<PathBuf>, String> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let profile = if cfg!(debug_assertions) {
-        "dev"
+/// The profile directory (`target/debug`) of a test executable, which cargo puts in its
+/// `deps` subdirectory.
+fn profile_dir(test_exe: &Path) -> PathBuf {
+    let dir = test_exe.parent().unwrap_or(Path::new("."));
+    if dir.file_name() == Some("deps".as_ref()) {
+        dir.parent().unwrap_or(dir).to_path_buf()
     } else {
-        "release"
-    };
-    let output = Command::new(cargo)
-        .args([
-            "build",
-            "--locked",
-            "--package",
-            "oxisoft-drive-server",
-            "--package",
-            "oxisoft-drive-daemon",
-            "--bins",
-            "--profile",
-            profile,
-            "--message-format",
-            "json-render-diagnostics",
-        ])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|error| format!("running cargo: {error}"))?;
-    if output.status.success() {
-        Ok(executables(&String::from_utf8_lossy(&output.stdout)))
-    } else {
-        Err(format!(
-            "cargo build of the binaries failed: {}",
-            output.status
-        ))
+        dir.to_path_buf()
     }
-}
-
-/// The executables in cargo's JSON messages.
-fn executables(messages: &str) -> Vec<PathBuf> {
-    messages
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter_map(|message| message.get("executable")?.as_str().map(PathBuf::from))
-        .collect()
 }
 
 #[cfg(test)]
@@ -101,14 +56,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn executables_come_from_the_artifact_messages() {
-        let messages = concat!(
-            "{\"reason\":\"compiler-artifact\",\"executable\":null}\n",
-            "not json\n",
-            "{\"reason\":\"compiler-artifact\",\"executable\":\"/t/debug/oxidrived\"}\n",
-            "{\"reason\":\"build-finished\",\"success\":true}\n",
+    fn a_test_executable_in_deps_maps_to_its_profile_dir() {
+        assert_eq!(
+            profile_dir(Path::new("/t/debug/deps/processes-1234")),
+            Path::new("/t/debug")
         );
-        assert_eq!(executables(messages), [PathBuf::from("/t/debug/oxidrived")]);
+        assert_eq!(profile_dir(Path::new("/t/debug/x")), Path::new("/t/debug"));
     }
 
     #[test]
@@ -116,6 +69,7 @@ mod tests {
         for name in [SERVER, DAEMON, CLI] {
             assert!(binary(name).unwrap().is_file());
         }
-        assert!(binary("no-such-binary").is_err());
+        let error = binary("no-such-binary").unwrap_err().to_string();
+        assert!(error.contains(BIN_DIR_VAR), "{error}");
     }
 }
