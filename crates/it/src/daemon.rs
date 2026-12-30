@@ -23,6 +23,17 @@ pub struct DaemonProcess {
     dir: TempDir,
 }
 
+/// A fresh temporary directory. On macOS under `/tmp`: the default `$TMPDIR`
+/// (`/var/folders/..`) plus `home/Library/Application Support/oxidrive/daemon.sock` passes
+/// the 104-byte limit of a Unix socket path, and the daemon cannot bind.
+fn temp_dir() -> std::io::Result<TempDir> {
+    if cfg!(target_os = "macos") {
+        tempfile::tempdir_in("/tmp")
+    } else {
+        tempfile::tempdir()
+    }
+}
+
 impl DaemonProcess {
     /// Starts `oxidrived` as a fresh device (no config file yet) and waits until
     /// `oxidrive status` answers over its socket.
@@ -31,7 +42,7 @@ impl DaemonProcess {
     ///
     /// The binary or the start failed, or it didn't answer in time.
     pub fn start() -> std::io::Result<Self> {
-        let dir = tempfile::tempdir()?;
+        let dir = temp_dir()?;
         let home = dir.path().join("home");
         std::fs::create_dir(&home)?;
         // Every directory the daemon derives from the environment, inside `dir`.
@@ -66,7 +77,12 @@ impl DaemonProcess {
                 return Ok(());
             }
             if !self.process.running() {
-                return Err(std::io::Error::other("oxidrived exited while starting"));
+                // Let the reader thread take the last lines.
+                std::thread::sleep(Duration::from_millis(100));
+                return Err(std::io::Error::other(format!(
+                    "oxidrived exited while starting: {}",
+                    self.process.lines_so_far().join(" | ")
+                )));
             }
             if started.elapsed() > READY_TIMEOUT {
                 return Err(std::io::Error::other(format!(

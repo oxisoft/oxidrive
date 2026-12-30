@@ -32,6 +32,8 @@ fn the_server_starts_listens_and_stops_with_0() {
 fn a_daemon_answers_status_and_sigterm_exits_0_removing_its_socket() {
     let mut daemon = DaemonProcess::start().unwrap();
     assert!(daemon.socket().starts_with(daemon.dir()));
+    // A Unix socket path has at most 104 bytes on macOS, 108 on Linux.
+    assert!(daemon.socket().as_os_str().len() < 104);
     assert!(daemon.paths().config.starts_with(daemon.dir()));
     assert!(daemon.socket().exists());
     daemon.expect_log("oxidrived started").unwrap();

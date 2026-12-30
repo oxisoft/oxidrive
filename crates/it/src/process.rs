@@ -55,6 +55,11 @@ impl Guard {
         }
     }
 
+    /// The stderr lines received and not yet consumed (for an error message).
+    pub(crate) fn lines_so_far(&self) -> Vec<String> {
+        self.lines.try_iter().collect()
+    }
+
     /// Sends `signal` (like `TERM`) with kill(1).
     pub(crate) fn signal(&self, signal: &str) -> std::io::Result<()> {
         let status = Command::new("kill")
