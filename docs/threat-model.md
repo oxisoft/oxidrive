@@ -308,12 +308,15 @@ private-information-retrieval or client-driven garbage collection design becomes
   downloads sit inside the folder's engine directory (`crates/client/src/fs.rs:20`) and are
   removed at the next start (`crates/client/src/fs.rs:160`).
 - **The index** (`crates/client/src/index.rs:1`) is a SQLite file holding the decrypted metadata
-  of the folder (names, sizes, chunk lists) and no keys. Two gaps: it is created with the
-  process umask (`crates/client/src/index.rs:50`), often world-readable, while the synced folder
-  may be private; and SQLite keeps deleted rows in free pages and the WAL, so the names of files
-  the user deleted can survive on disk until the pages are reused. A stolen device would show
-  names of files that are no longer there. Ticket DR-138 (create 0600, `secure_delete`, WAL
-  checkpoint on delete-heavy transactions).
+  of the folder (names, sizes, chunk lists) and no keys. Since DR-138 it is created 0600 on
+  Unix and an older, wider file (and its `-wal`/`-shm`) is narrowed at open
+  (`create_private`/`restrict` in `crates/client/src/index.rs`); on Windows it relies on the
+  user profile's ACL. Deleted rows are zeroed (`PRAGMA secure_delete = ON`), and a transaction
+  that removes entries ends with `wal_checkpoint(TRUNCATE)`, so the names of files the user
+  deleted survive in neither the database nor the WAL (tests
+  `a_removed_name_leaves_no_trace_on_disk`, `the_index_files_are_private`). Left: renames
+  overwrite a row in place, so an old name can sit in the WAL until the next delete or
+  automatic checkpoint.
 - **Headless device keystore** (DR-116, reviewed against this document): the device record is
   sealed in `<data dir>/oxidrive/keystore` (0600 in a 0700 directory) with a 256-bit key from
   the OS CSPRNG (`crates/crypto/src/keystore.rs`, XChaCha20-Poly1305 under a BLAKE3-derived

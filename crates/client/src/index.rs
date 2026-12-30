@@ -46,18 +46,29 @@ impl SqliteIndex {
     ///
     /// [`IndexError`] if it can't be opened, or was written by a newer version.
     pub async fn open(path: &Path) -> Result<Self, IndexError> {
+        create_private(path)?;
         let options = SqliteConnectOptions::from_str("sqlite:")
             .map_err(index_error)?
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
-            .busy_timeout(BUSY_TIMEOUT);
+            .busy_timeout(BUSY_TIMEOUT)
+            // Freed rows are zeroed, so the names of deleted files don't linger in free pages
+            // (DR-138, threat model "Client data on disk").
+            .pragma("secure_delete", "ON");
         let pool = SqlitePoolOptions::new()
             .max_connections(2)
             .connect_with(options)
             .await
             .map_err(index_error)?;
+        // SQLite gives the -wal and -shm files the database's mode; files left by an older
+        // version may still be wider.
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            restrict(Path::new(&sidecar))?;
+        }
         sqlx::migrate!().run(&pool).await.map_err(index_error)?;
         let format = sqlx::query_scalar!("SELECT format FROM state WHERE one = 1")
             .fetch_one(&pool)
@@ -144,6 +155,7 @@ impl SqliteIndex {
         if txn.is_empty() {
             return Ok(());
         }
+        let removes = !txn.remove.is_empty();
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -219,8 +231,47 @@ impl SqliteIndex {
             .await
             .map_err(index_error)?;
         }
-        tx.commit().await.map_err(index_error)
+        tx.commit().await.map_err(index_error)?;
+        if removes {
+            // The WAL still holds the pages as they were before the delete: copy the zeroed
+            // pages into the database and cut the WAL to nothing (DR-138).
+            sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(&self.pool)
+                .await
+                .map_err(index_error)?;
+        }
+        Ok(())
     }
+}
+
+/// Creates the index file readable by its owner only (DR-138), or narrows an existing one.
+///
+/// On Windows the file inherits the ACL of the user's profile directory it lives in, which
+/// already keeps other users out; there is no mode to set.
+fn create_private(path: &Path) -> Result<(), IndexError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    drop(options.open(path).map_err(index_error)?);
+    restrict(path)
+}
+
+/// Narrows `path` to owner read/write if it exists (unix; a no-op elsewhere).
+fn restrict(path: &Path) -> Result<(), IndexError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(index_error(error));
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 impl IndexStore for SqliteIndex {
