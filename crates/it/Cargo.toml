@@ -8,5 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[dependencies]
+# Where a daemon puts its config, data and socket, from the same code the daemon runs.
+oxisoft-drive-daemon = { path = "../daemon" }
+serde_json.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true
