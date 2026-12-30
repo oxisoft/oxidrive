@@ -112,8 +112,9 @@ leaked database does not yield usable sessions.
 
 ### A3. Stolen device
 
-- **Locked, disk encrypted by the OS**: protected by the OS. The device identity is meant for the
-  OS keystore (`crates/crypto/src/keys.rs:425`); keystore design is DR-116.
+- **Locked, disk encrypted by the OS**: protected by the OS. On desktops the device record
+  (account id + device identity) lives in the OS keyring (`crates/daemon/src/secrets.rs`,
+  `KeyringStore`), which the OS locks with the user session (DR-116).
 - **Locked, with the photo inbox on** (DR-123): the phone keeps only the inbox signing key, the
   account's X-Wing public key and the IDs it uploaded. An attacker who extracts them can upload
   junk into the inbox (quota; the user revokes the device, which ends the grant and every inbox
@@ -313,8 +314,18 @@ private-information-retrieval or client-driven garbage collection design becomes
   the user deleted can survive on disk until the pages are reused. A stolen device would show
   names of files that are no longer there. Ticket DR-138 (create 0600, `secure_delete`, WAL
   checkpoint on delete-heavy transactions).
-- **Keys** are not stored on disk yet: the device keystore (OS keystore, generated 256-bit key,
-  BIP-39 words) is DR-116, and must be reviewed against this document before it merges.
+- **Headless device keystore** (DR-116, reviewed against this document): the device record is
+  sealed in `<data dir>/oxidrive/keystore` (0600 in a 0700 directory) with a 256-bit key from
+  the OS CSPRNG (`crates/crypto/src/keystore.rs`, XChaCha20-Poly1305 under a BLAKE3-derived
+  key, header as associated data). A disk image with the keystore file alone reveals nothing
+  and any change to the file fails to open (`WrongKey`, fuzzed: `fuzz/fuzz_targets/keystore_open.rs`).
+  The protection is only as good as the key file's placement: the default `keystore.key` next
+  to the config sits on the same disk, so a thief with the whole disk opens both. Admins who
+  need at-rest protection keep the key on another medium (systemd credential, docker secret,
+  removable media) and point `OXIDRIVE_KEYSTORE_KEY_FILE` at it; docs/client.md says so. An
+  attacker with root on a running device reads the key file and the process memory anyway;
+  out of scope like A3's unlocked case. Losing the key means pairing the device again, not
+  losing data (account and collection keys come from the server as envelopes).
 
 ## Error messages
 
@@ -345,7 +356,12 @@ private-information-retrieval or client-driven garbage collection design becomes
   ISRG, Zcash or Embark (pinned in `supply-chain/imports.lock`). The versions locked when
   cargo-vet was adopted are exempted in `supply-chain/config.toml`; a new crate or a bumped
   version fails CI until it is reviewed. The exemptions are the remaining debt: shrink them,
-  never grow them without a review.
+  never grow them without a review. DR-116 (OS keyring) added 20: the keyring-core stores
+  (open-source-cooperative, the keyring-rs maintainers), the zbus D-Bus stack (z-galaxy),
+  RustCrypto aes/cbc/block-padding/cpubits (the Secret Service transport encryption) and
+  memoffset/uds_windows; reviewed for provenance only (publisher, repository, maintainers),
+  not line by line. Crates by David Tolnay, Josh Stone, Andrew Gallant and Ashley Mannix are
+  covered by `trusted` entries, as Mozilla, ISRG and Bytecode Alliance trust them.
 - Releases (`.github/workflows/release.yml`) build on GitHub-hosted runners from the tag alone,
   with no build cache (a pull request cannot poison what a release compiles) and a lockfile
   check (`--locked`). Every archive, its CycloneDX SBOM and `SHA256SUMS` get a Sigstore-signed

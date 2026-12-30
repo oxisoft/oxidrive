@@ -32,9 +32,7 @@ impl RecoveryKey {
     ///
     /// Only if the word encoder rejects 32 bytes of entropy, which it never does.
     pub fn to_words(&self) -> Result<Zeroizing<String>, CryptoError> {
-        let mnemonic =
-            bip39::Mnemonic::from_entropy(self.0.expose()).map_err(|_| CryptoError::InvalidKey)?;
-        Ok(Zeroizing::new(mnemonic.to_string()))
+        encode_words(&self.0)
     }
 
     /// Reads the words back, forgiving upper case and extra whitespace.
@@ -44,29 +42,7 @@ impl RecoveryKey {
     /// [`CryptoError::InvalidRecoveryPhrase`] saying whether the word count, a word, or the
     /// checksum is wrong. The words themselves never appear in the error.
     pub fn from_words(words: &str) -> Result<Self, CryptoError> {
-        let mut normalized = Zeroizing::new(String::with_capacity(words.len()));
-        for word in words.split_whitespace() {
-            if !normalized.is_empty() {
-                normalized.push(' ');
-            }
-            normalized.extend(word.chars().flat_map(char::to_lowercase));
-        }
-        let invalid = |reason| CryptoError::InvalidRecoveryPhrase(reason);
-        let mnemonic = bip39::Mnemonic::parse_normalized(&normalized).map_err(|error| {
-            invalid(match error {
-                bip39::Error::InvalidChecksum => RecoveryPhraseError::Checksum,
-                bip39::Error::UnknownWord(_) | bip39::Error::AmbiguousLanguages(_) => {
-                    RecoveryPhraseError::UnknownWord
-                }
-                _ => RecoveryPhraseError::WordCount,
-            })
-        })?;
-        let (mut entropy, len) = mnemonic.to_entropy_array();
-        let key = <[u8; 32]>::try_from(&entropy[..len])
-            .map(|bytes| Self(Secret32::from_bytes(bytes)))
-            .map_err(|_| invalid(RecoveryPhraseError::WordCount));
-        zeroize::Zeroize::zeroize(&mut entropy);
-        key
+        decode_words(words).map(Self)
     }
 
     /// The key that wraps the account key for recovery.
@@ -74,6 +50,42 @@ impl RecoveryKey {
     pub fn wrap_key(&self) -> RecoveryWrapKey {
         RecoveryWrapKey::new(hash::derive_key(context::RECOVERY_WRAP, self.0.expose()))
     }
+}
+
+/// 32 secret bytes as 24 BIP-39 English words. Only the word encoding of BIP-39 is used: never
+/// its PBKDF2 seed step, so the words carry exactly the 256-bit entropy (also used by the
+/// keystore key, DR-116).
+pub(crate) fn encode_words(secret: &Secret32) -> Result<Zeroizing<String>, CryptoError> {
+    let mnemonic =
+        bip39::Mnemonic::from_entropy(secret.expose()).map_err(|_| CryptoError::InvalidKey)?;
+    Ok(Zeroizing::new(mnemonic.to_string()))
+}
+
+/// Reads [`encode_words`] output back, forgiving upper case and extra whitespace.
+pub(crate) fn decode_words(words: &str) -> Result<Secret32, CryptoError> {
+    let mut normalized = Zeroizing::new(String::with_capacity(words.len()));
+    for word in words.split_whitespace() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.extend(word.chars().flat_map(char::to_lowercase));
+    }
+    let invalid = |reason| CryptoError::InvalidRecoveryPhrase(reason);
+    let mnemonic = bip39::Mnemonic::parse_normalized(&normalized).map_err(|error| {
+        invalid(match error {
+            bip39::Error::InvalidChecksum => RecoveryPhraseError::Checksum,
+            bip39::Error::UnknownWord(_) | bip39::Error::AmbiguousLanguages(_) => {
+                RecoveryPhraseError::UnknownWord
+            }
+            _ => RecoveryPhraseError::WordCount,
+        })
+    })?;
+    let (mut entropy, len) = mnemonic.to_entropy_array();
+    let secret = <[u8; 32]>::try_from(&entropy[..len])
+        .map(Secret32::from_bytes)
+        .map_err(|_| invalid(RecoveryPhraseError::WordCount));
+    zeroize::Zeroize::zeroize(&mut entropy);
+    secret
 }
 
 impl fmt::Debug for RecoveryKey {

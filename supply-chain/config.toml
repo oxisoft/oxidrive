@@ -26,6 +26,10 @@ url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/
 version = "0.6.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.aes]]
+version = "0.9.4"
+criteria = "safe-to-deploy"
+
 [[exemptions.aho-corasick]]
 version = "1.1.5"
 criteria = "safe-to-deploy"
@@ -56,6 +60,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.anstyle-wincon]]
 version = "3.0.12"
+criteria = "safe-to-deploy"
+
+[[exemptions.apple-native-keyring-store]]
+version = "1.0.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.arrayvec]]
@@ -122,6 +130,10 @@ criteria = "safe-to-deploy"
 version = "0.12.3"
 criteria = "safe-to-deploy"
 
+[[exemptions.block-padding]]
+version = "0.4.2"
+criteria = "safe-to-deploy"
+
 [[exemptions.borsh]]
 version = "1.9.0"
 criteria = "safe-to-run"
@@ -140,6 +152,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.bytesize]]
 version = "2.9.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.cbc]]
+version = "0.2.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.cc]]
@@ -196,6 +212,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.core-foundation]]
 version = "0.10.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.cpubits]]
+version = "0.1.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.cpufeatures]]
@@ -280,6 +300,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.either]]
 version = "1.19.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.endi]]
+version = "1.1.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.equivalent]]
@@ -518,6 +542,10 @@ criteria = "safe-to-deploy"
 version = "0.3.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.keyring-core]]
+version = "1.1.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.kqueue]]
 version = "1.2.1"
 criteria = "safe-to-deploy"
@@ -568,6 +596,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.memchr]]
 version = "2.8.4"
+criteria = "safe-to-deploy"
+
+[[exemptions.memoffset]]
+version = "0.9.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.mime]]
@@ -640,6 +672,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.openssl-probe]]
 version = "0.2.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.ordered-stream]]
+version = "0.2.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.parking_lot]]
@@ -796,6 +832,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.scopeguard]]
 version = "1.2.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.secret-service]]
+version = "6.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.security-framework]]
@@ -1090,6 +1130,10 @@ criteria = "safe-to-deploy"
 version = "1.20.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.uds_windows]]
+version = "1.2.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.unicode-ident]]
 version = "1.0.27"
 criteria = "safe-to-deploy"
@@ -1172,6 +1216,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.windows-link]]
 version = "0.101.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows-native-keyring-store]]
+version = "1.1.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.windows-sys]]
@@ -1298,6 +1346,26 @@ criteria = "safe-to-deploy"
 version = "0.8.4"
 criteria = "safe-to-deploy"
 
+[[exemptions.zbus]]
+version = "6.11.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.zbus-secret-service-keyring-store]]
+version = "2.1.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.zbus_macros]]
+version = "6.11.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.zbus_utils]]
+version = "6.2.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.zcheapstr]]
+version = "1.4.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.zerocopy]]
 version = "0.8.66"
 criteria = "safe-to-deploy"
@@ -1336,6 +1404,18 @@ criteria = "safe-to-deploy"
 
 [[exemptions.zmij]]
 version = "1.0.23"
+criteria = "safe-to-deploy"
+
+[[exemptions.zocket]]
+version = "0.3.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.zruntime]]
+version = "0.2.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.zruntime]]
+version = "0.3.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.zstd]]

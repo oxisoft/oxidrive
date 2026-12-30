@@ -5,6 +5,7 @@
 //! Exit codes: 0 done, 1 the daemon refused or isn't running, 2 a usage error.
 
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -16,7 +17,9 @@ use crate::config::Paths;
 use crate::ipc::{
     self, FolderState, FolderStatus, FullStorage, HaltAlarm, Request, Response, Status,
 };
+use crate::secrets;
 use crate::socket;
+use oxisoft_drive_crypto::CryptoRng;
 
 /// oxidrive: controls the background sync daemon `oxidrived`.
 #[derive(Debug, Parser)]
@@ -81,6 +84,24 @@ pub enum Command {
         #[arg(short = 'n', long, default_value_t = 100)]
         lines: usize,
     },
+    /// The keystore key of a headless device (no OS keyring). Runs here, not in the daemon.
+    #[command(subcommand)]
+    Keystore(KeystoreCommand),
+}
+
+/// The keystore commands.
+#[derive(Debug, Subcommand)]
+pub enum KeystoreCommand {
+    /// Makes a new keystore key, saves it to the key file and shows its 24 words once.
+    Init {
+        /// The key file; else `OXIDRIVE_KEYSTORE_KEY_FILE`, else `keystore.key` next to the
+        /// config file.
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// Overwrite an existing key file (its keystore can't be opened afterwards).
+        #[arg(long)]
+        replace: bool,
+    },
 }
 
 /// The folder commands.
@@ -102,11 +123,12 @@ pub enum FolderCommand {
 }
 
 impl Command {
-    /// The request this command sends; relative folder paths are taken from `cwd`.
+    /// The request this command sends; relative folder paths are taken from `cwd`. `None`
+    /// for the commands that run here ([`Command::Keystore`]).
     #[must_use]
-    pub fn to_request(&self, cwd: &Path) -> Request {
+    pub fn to_request(&self, cwd: &Path) -> Option<Request> {
         let absolute = |path: &Path| cwd.join(path);
-        match self {
+        Some(match self {
             Self::Signup {
                 origin,
                 invite,
@@ -137,7 +159,8 @@ impl Command {
                 allow_mass_delete: *allow_mass_delete,
             },
             Self::Logs { lines } => Request::Logs { lines: *lines },
-        }
+            Self::Keystore(_) => return None,
+        })
     }
 }
 
@@ -174,6 +197,17 @@ pub fn run(
             return ExitCode::from(2);
         }
     };
+    if let Command::Keystore(KeystoreCommand::Init { key_file, replace }) = &cli.command {
+        let key_file = key_file
+            .clone()
+            .or_else(|| {
+                std::env::var_os(secrets::KEY_FILE_VAR)
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| paths.config.with_file_name(DEFAULT_KEY_FILE));
+        return keystore_init(&mut secrets::os_rng(), &key_file, *replace, out, err);
+    }
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(error) => {
@@ -194,6 +228,55 @@ pub fn run(
     runtime.block_on(send(&cli.command, &paths.socket, &cwd, out, err))
 }
 
+/// The key file's name next to the config file when neither `--key-file` nor
+/// `OXIDRIVE_KEYSTORE_KEY_FILE` names one.
+pub const DEFAULT_KEY_FILE: &str = "keystore.key";
+
+/// `oxidrive keystore init`: a new keystore key in `key_file`, its words shown once on `out`.
+pub fn keystore_init<R: CryptoRng>(
+    rng: &mut R,
+    key_file: &Path,
+    replace: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    let words = match secrets::init_key_file(rng, key_file, replace) {
+        Ok(words) => words,
+        Err(error) => {
+            let _ = writeln!(err, "error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let list: Vec<&str> = words.split(' ').collect();
+    let mut text = String::from(
+        "This device's keystore key, shown once. Write the 24 words down and keep them safe:\n\n",
+    );
+    for (row, chunk) in list.chunks(6).enumerate() {
+        text.push_str("  ");
+        for (i, word) in chunk.iter().enumerate() {
+            let _ = write!(text, "{:>2}. {word:<9}", row * 6 + i + 1);
+        }
+        text.truncate(text.trim_end().len());
+        text.push('\n');
+    }
+    let path = key_file.display();
+    let _ = write!(
+        text,
+        "\nSaved to {path} (readable only by you).\n\
+         Start oxidrived with {}={path}.\n\
+         Without the words or that file the keystore can't be opened, and this device pairs again.\n",
+        secrets::KEY_FILE_VAR
+    );
+    let text = zeroize::Zeroizing::new(text);
+    match out.write_all(text.as_bytes()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(err, "error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Sends `command` to the daemon listening on `socket` and prints its answer.
 pub async fn send(
     command: &Command,
@@ -202,6 +285,10 @@ pub async fn send(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
+    let Some(request) = command.to_request(cwd) else {
+        let _ = writeln!(err, "error: this command runs here, not in the daemon");
+        return ExitCode::from(2);
+    };
     let stream = match socket::connect(socket).await {
         Ok(stream) => stream,
         Err(error)
@@ -222,7 +309,7 @@ pub async fn send(
             return ExitCode::FAILURE;
         }
     };
-    match ipc::exchange(stream, &command.to_request(cwd)).await {
+    match ipc::exchange(stream, &request).await {
         Ok(response) => {
             let json = matches!(command, Command::Status { json: true });
             print(&response, json, now(), out, err)
@@ -385,7 +472,7 @@ mod tests {
     }
 
     fn request(args: &[&str]) -> Request {
-        parse(args).to_request(Path::new("/home/me"))
+        parse(args).to_request(Path::new("/home/me")).unwrap()
     }
 
     fn printed(response: &Response, json: bool) -> (ExitCode, String, String) {
@@ -451,6 +538,44 @@ mod tests {
         );
         assert_eq!(request(&["logs"]), Request::Logs { lines: 100 });
         assert_eq!(request(&["logs", "-n", "5"]), Request::Logs { lines: 5 });
+    }
+
+    #[test]
+    fn keystore_init_runs_here_and_shows_the_words_once() {
+        use rand_chacha::ChaCha20Rng;
+        use rand_core::SeedableRng;
+        assert!(matches!(
+            parse(&["keystore", "init", "--key-file", "/k", "--replace"]),
+            Command::Keystore(KeystoreCommand::Init { replace: true, .. })
+        ));
+        assert!(
+            parse(&["keystore", "init"])
+                .to_request(Path::new("/"))
+                .is_none()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("keystore.key");
+        let mut rng = ChaCha20Rng::from_seed([1; 32]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = keystore_init(&mut rng, &key_file, false, &mut out, &mut err);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let out = String::from_utf8(out).unwrap();
+        let saved = std::fs::read_to_string(&key_file).unwrap();
+        let words: Vec<&str> = saved.split_whitespace().collect();
+        assert_eq!(words.len(), 24);
+        // Every word is shown, numbered, six to a line.
+        for (i, word) in words.iter().enumerate() {
+            assert!(out.contains(&format!("{:>2}. {word}", i + 1)), "{out}");
+        }
+        assert!(out.contains(&format!("{}={}", secrets::KEY_FILE_VAR, key_file.display())));
+        assert_eq!(err, b"");
+        // A second init keeps the key and says why.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = keystore_init(&mut rng, &key_file, false, &mut out, &mut err);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(out, b"");
+        assert!(String::from_utf8(err).unwrap().contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&key_file).unwrap(), saved);
     }
 
     #[test]

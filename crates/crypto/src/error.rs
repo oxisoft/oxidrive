@@ -33,6 +33,31 @@ pub enum CryptoError {
     /// The recovery phrase could not be read.
     #[error("invalid recovery phrase: {0}")]
     InvalidRecoveryPhrase(RecoveryPhraseError),
+    /// The bytes are not a keystore file this version can read (DR-116).
+    #[error("invalid keystore file: {0}")]
+    InvalidKeystore(KeystoreFormatError),
+}
+
+/// Why a keystore file was rejected before decryption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeystoreFormatError {
+    /// Shorter than the header.
+    Truncated,
+    /// The file doesn't start with the keystore magic.
+    Magic,
+    /// A format version this version doesn't know.
+    Version(u8),
+}
+
+impl fmt::Display for KeystoreFormatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("it is truncated"),
+            Self::Magic => f.write_str("it is not a keystore file"),
+            Self::Version(version) => write!(f, "unsupported version {version}"),
+        }
+    }
 }
 
 /// Why a recovery phrase was rejected. Never carries the words themselves.
@@ -94,5 +119,17 @@ mod tests {
         );
         assert_eq!(CryptoError::InvalidKey.to_string(), "invalid key");
         assert_eq!(CryptoError::TooLarge.to_string(), "input too large");
+        assert_eq!(
+            CryptoError::InvalidKeystore(KeystoreFormatError::Truncated).to_string(),
+            "invalid keystore file: it is truncated"
+        );
+        assert_eq!(
+            CryptoError::InvalidKeystore(KeystoreFormatError::Magic).to_string(),
+            "invalid keystore file: it is not a keystore file"
+        );
+        assert_eq!(
+            CryptoError::InvalidKeystore(KeystoreFormatError::Version(9)).to_string(),
+            "invalid keystore file: unsupported version 9"
+        );
     }
 }

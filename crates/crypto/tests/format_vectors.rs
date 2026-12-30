@@ -14,6 +14,7 @@ use oxisoft_drive_crypto::kem::{self, SealContext, WrapContext};
 use oxisoft_drive_crypto::keys::{
     AccountKemKey, AccountKey, CollectionKey, DeviceIdentity, FileKey, NodeKey,
 };
+use oxisoft_drive_crypto::keystore::KeystoreKey;
 use oxisoft_drive_crypto::pairing::PairingSecret;
 use oxisoft_drive_crypto::recovery::RecoveryKey;
 use oxisoft_drive_crypto::sign::SigningKey;
@@ -339,6 +340,49 @@ const FROZEN_INBOX: [(&str, &str); 4] = [
 fn inbox_formats_are_frozen() {
     let actual = inbox_outputs().unwrap();
     let expected: Vec<(&str, String)> = FROZEN_INBOX
+        .iter()
+        .map(|(name, digest)| (*name, (*digest).to_owned()))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+/// Keystore file (DR-116, docs/client.md "Device keystore"): a fixed raw key, so the frozen
+/// context and the file layout are pinned independently of the key generator.
+fn keystore_outputs() -> Result<Vec<(&'static str, String)>, CryptoError> {
+    let key = KeystoreKey::from_key_file(&[0x42; 32])?;
+    let file = key.seal(&mut rng(0x16), b"keystore payload")?;
+    assert_eq!(&file[..5], b"OXKS\x01");
+    assert_eq!(&*key.open(&file)?, b"keystore payload");
+    let generated = KeystoreKey::generate(&mut rng(0x17));
+    Ok(vec![
+        ("keystore file", fingerprint(&file)),
+        ("keystore words", fingerprint(key.to_words()?.as_bytes())),
+        (
+            "generated keystore words",
+            fingerprint(generated.to_words()?.as_bytes()),
+        ),
+    ])
+}
+
+const FROZEN_KEYSTORE: [(&str, &str); 3] = [
+    (
+        "keystore file",
+        "177e6e07f4fb5dbe238d36fe7bb572a1eef8893ef7d84903e580bc501d239c21",
+    ),
+    (
+        "keystore words",
+        "aa04f4669917815563b1f8263304be8405d41418b5fa12ed45763bb28c1700e8",
+    ),
+    (
+        "generated keystore words",
+        "a817ca54d1a27a4e9ec3ffd5a17194f7c715edd207949e0e66698514bc410043",
+    ),
+];
+
+#[test]
+fn keystore_formats_are_frozen() {
+    let actual = keystore_outputs().unwrap();
+    let expected: Vec<(&str, String)> = FROZEN_KEYSTORE
         .iter()
         .map(|(name, digest)| (*name, (*digest).to_owned()))
         .collect();
