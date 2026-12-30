@@ -258,6 +258,13 @@ fn create_private(path: &Path) -> Result<(), IndexError> {
 }
 
 /// Narrows `path` to owner read/write if it exists (unix; a no-op elsewhere).
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "fallible on unix, where it sets the mode; one signature for every platform"
+    )
+)]
 fn restrict(path: &Path) -> Result<(), IndexError> {
     #[cfg(unix)]
     {
