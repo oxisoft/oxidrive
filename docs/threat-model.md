@@ -364,7 +364,9 @@ private-information-retrieval or client-driven garbage collection design becomes
   RustCrypto aes/cbc/block-padding/cpubits (the Secret Service transport encryption) and
   memoffset/uds_windows; reviewed for provenance only (publisher, repository, maintainers),
   not line by line. Crates by David Tolnay, Josh Stone, Andrew Gallant and Ashley Mannix are
-  covered by `trusted` entries, as Mozilla, ISRG and Bytecode Alliance trust them.
+  covered by `trusted` entries, as Mozilla, ISRG and Bytecode Alliance trust them. DR-146 added,
+  on the same rule, Alice Ryhl for tokio and Sean McArthur for reqwest and hyper-util (trusted by
+  Mozilla and Bytecode Alliance), and our own delta audit of data-encoding 2.11.1 to 2.12.0.
 - Releases (`.github/workflows/release.yml`) build on GitHub-hosted runners from the tag alone,
   with no build cache (a pull request cannot poison what a release compiles) and a lockfile
   check (`--locked`). Every archive, its CycloneDX SBOM and `SHA256SUMS` get a Sigstore-signed
