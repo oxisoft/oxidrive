@@ -122,6 +122,12 @@ oxidrive sync [<folder>] [--allow-mass-delete]
 oxidrive logs [-n 100]
 ```
 
+Account setup runs in the daemon. `signup` prints the recovery key's 24 words once. `pair`
+prints the pairing code as the hex of its bytes (the same bytes a QR code carries); the
+daemon then waits for the approval in the background and remembers the server once it
+comes. The daemon keeps the device secrets in the sealed keystore file when
+`OXIDRIVE_KEYSTORE_KEY_FILE` is set, else in the OS keyring (one entry per server origin).
+
 **Running it.** Sample service files ship in `contrib/`: a systemd user unit
 (`contrib/systemd/oxidrived.service`, `systemctl --user enable --now oxidrived`, sandboxed and
 kept out of swap with `MemorySwapMax=0`) and, later, a launchd agent plist. The daemon turns
