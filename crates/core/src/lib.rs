@@ -7,6 +7,7 @@
 //! tested exhaustively. An executor (next step) carries plans out.
 
 mod attest;
+mod collections;
 mod devices;
 mod engine;
 mod error;
@@ -27,6 +28,9 @@ mod wipe;
 
 pub use attest::{
     Alarm, AttestInput, AttestReport, BackfillError, backfill_chain, check_attestations,
+};
+pub use collections::{
+    CollectionError, NewCollection, OpenedCollection, create_collection, open_collection,
 };
 pub use devices::{DeviceListError, DevicesInput, VerifiedDevices, verify_devices};
 pub use engine::{
