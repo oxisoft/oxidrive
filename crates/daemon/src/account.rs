@@ -9,13 +9,17 @@
 //! refuses (bad invite, offline) the saved secrets are cleared again and nothing is left.
 
 use oxisoft_drive_client::http::{Api, ApiError, Session};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use oxisoft_drive_core::{
-    ApproveInput, CollectionError, DeviceListError, DevicesInput, KeysError, PairingError,
-    SignupError, SignupInput, accept_approval, approve, create_collection, new_account,
-    open_collection, open_device_keys, pairing_code, pairing_request, verify_devices,
+    AccountTrust, ApproveInput, CollectionError, CollectionKeys, DeviceListError, DevicesInput,
+    KeysError, PairingError, SignupError, SignupInput, accept_approval, approve, create_collection,
+    new_account, open_collection, open_device_keys, pairing_code, pairing_request, verify_devices,
 };
 use oxisoft_drive_crypto::keys::DeviceIdentity;
 use oxisoft_drive_crypto::pairing::PairingSecret;
+use oxisoft_drive_crypto::sign::{SigningKey, VerifyingKey};
 use oxisoft_drive_crypto::{CryptoError, CryptoRng};
 use oxisoft_drive_proto::api::PairingState;
 use oxisoft_drive_proto::{AccountId, CollectionConfig, CollectionId, DeviceId, PairingCode};
@@ -90,6 +94,10 @@ pub enum AccountError {
     /// A new collection would take a name another collection has.
     #[error("a collection named {0:?} exists already: join it by name instead")]
     NameTaken(String),
+    /// The folder's collection is no longer listed for the account (deleted, or this device
+    /// lost access).
+    #[error("the folder's collection is gone from the server")]
+    CollectionGone,
 }
 
 /// What [`signup`] needs besides the server and the store.
@@ -367,6 +375,80 @@ pub async fn folder_collection<R: CryptoRng>(
     }
 }
 
+/// Everything the engine of one folder needs from the account, opened on this device.
+pub struct FolderKeys {
+    /// The session of this device, shared by the folder's server API.
+    pub session: Arc<Session>,
+    /// This device's signing key (its commits), the same one the session signs in with.
+    pub signing_key: Arc<SigningKey>,
+    /// The collection's keys, every epoch the server holds.
+    pub keys: CollectionKeys,
+    /// The collection's sealed config (name, chunking parameters).
+    pub config: CollectionConfig,
+    /// The devices the verified device list trusts now.
+    pub trusted: BTreeMap<DeviceId, VerifyingKey>,
+    /// The account whose device list the engine keeps following.
+    pub account: AccountTrust,
+}
+
+impl std::fmt::Debug for FolderKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FolderKeys")
+            .field("config", &self.config)
+            .field("trusted", &self.trusted.len())
+            .field("account", &self.account.account)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Opens the keys of the folder that syncs `collection`, on this signed-in device: signs
+/// in, opens the account keys, verifies the device list with the account key and opens the
+/// collection's keys and config.
+///
+/// # Errors
+///
+/// [`AccountError::NotSignedIn`], [`AccountError::CollectionGone`], a refused key, list or
+/// collection check, or the server.
+pub async fn open_folder(
+    api: &Api,
+    store: &dyn SecretStore,
+    collection: CollectionId,
+) -> Result<FolderKeys, AccountError> {
+    let secrets = store.load()?.ok_or(AccountError::NotSignedIn)?;
+    let account = secrets.account;
+    let device = DeviceId::from_key(&secrets.identity.verifying_key());
+    let (signing, kem) = secrets.identity.into_parts();
+    let signing_key = Arc::new(signing);
+    let session = Session::new(api.clone(), Arc::clone(&signing_key));
+    let token = session.token().await?;
+    let keys = open_device_keys(&kem, device, account, &api.keys(&token).await?)?;
+    let trust = AccountTrust {
+        account,
+        key: keys.signing_key.verifying_key(),
+    };
+    let verified = verify_devices(DevicesInput {
+        account,
+        account_key: &trust.key,
+        fetched: &api.devices(&token).await?,
+        remembered: None,
+    })?;
+    let info = api
+        .collections(&token)
+        .await?
+        .into_iter()
+        .find(|info| info.id == collection)
+        .ok_or(AccountError::CollectionGone)?;
+    let opened = open_collection(&info, account, &keys.account_keys)?;
+    Ok(FolderKeys {
+        session,
+        signing_key,
+        keys: opened.keys,
+        config: opened.config,
+        trusted: verified.trusted,
+        account: trust,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use oxisoft_drive_client::http::{Session, Trust};
@@ -595,6 +677,27 @@ mod tests {
                     .unwrap(),
                 photos
             );
+
+            // Both devices open the folder's keys and trust the same two devices.
+            let on_laptop = open_folder(&api, &laptop, docs).await.unwrap();
+            let on_phone = open_folder(&api, &phone, docs).await.unwrap();
+            assert_eq!(on_laptop.config.name, "Docs");
+            assert_eq!(on_laptop.config, on_phone.config);
+            assert_eq!(on_laptop.keys.current().epoch(), 0);
+            assert_eq!(on_phone.keys.current().epoch(), 0);
+            assert_eq!(on_laptop.trusted.len(), 2);
+            assert_eq!(on_laptop.trusted, on_phone.trusted);
+            assert_eq!(on_laptop.account, on_phone.account);
+            let phone_id = DeviceId::from_key(&on_phone.signing_key.verifying_key());
+            assert!(on_laptop.trusted.contains_key(&phone_id));
+            assert!(matches!(
+                open_folder(&api, &laptop, CollectionId::from_bytes([9; 16])).await,
+                Err(AccountError::CollectionGone)
+            ));
+            assert!(matches!(
+                open_folder(&api, &MemoryStore::new(), docs).await,
+                Err(AccountError::NotSignedIn)
+            ));
             stop(server).await;
         });
     }
