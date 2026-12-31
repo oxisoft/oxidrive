@@ -1017,10 +1017,24 @@ mod tests {
             panic!("not synced: laptop {l:?} phone {p:?}");
         }
         assert_eq!(std::fs::read(&synced).unwrap(), b"hello from the laptop");
-        let Response::Status(status) = phone.handle(Request::Status).await else {
-            panic!("no status");
-        };
-        assert!(status.folders[0].last_sync.is_some(), "{status:?}");
+        // The file lands on disk before the phone's pass ends and records its sync time:
+        // wait for the pass to finish instead of reading the status in that window.
+        let mut recorded = false;
+        for _ in 0..300 {
+            let Response::Status(status) = phone.handle(Request::Status).await else {
+                panic!("no status");
+            };
+            if status.folders[0].last_sync.is_some() {
+                recorded = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if !recorded {
+            let l = laptop.handle(Request::Status).await;
+            let p = phone.handle(Request::Status).await;
+            panic!("no sync recorded: laptop {l:?} phone {p:?}");
+        }
 
         // No `oxidrive sync` from here: the phone's watcher wakes its pass, the server's
         // event socket tells the laptop, and the file arrives on its own.
