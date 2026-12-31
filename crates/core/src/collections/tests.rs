@@ -155,6 +155,22 @@ fn refuses_bad_envelopes() {
         check(&listed, &w, CollectionError::Envelope);
     }
 
+    // The same changes with the key re-wrapped under the changed envelope's own AAD: the unwrap
+    // would succeed, so each field check must refuse it on its own (DR-151 mutants).
+    for change in 0..3 {
+        let mut listed = info(&new);
+        let envelope = &mut listed.keys[0];
+        match change {
+            0 => envelope.kind = EnvelopeKind::AccountSigningKey,
+            1 => envelope.collection = Some(CollectionId::from_bytes([9; 16])),
+            _ => envelope.device = Some(oxisoft_drive_proto::DeviceId::from_bytes([9; 16])),
+        }
+        envelope.wrapped = w.keys[1]
+            .wrap(&mut w.rng, &envelope.aad(w.account), &new.key)
+            .unwrap();
+        check(&listed, &w, CollectionError::Envelope);
+    }
+
     let mut damaged = info(&new);
     damaged.keys[0].wrapped[0] ^= 1;
     check(&damaged, &w, CollectionError::Envelope);

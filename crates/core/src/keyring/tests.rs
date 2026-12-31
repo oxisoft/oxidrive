@@ -126,6 +126,19 @@ fn the_signing_key_must_open() {
     assert_eq!(w.open(&other_epoch).unwrap_err(), KeysError::NoSigningKey);
     let for_a_device = w.edit(EnvelopeKind::AccountSigningKey, |e| e.device = Some(w.id));
     assert_eq!(w.open(&for_a_device).unwrap_err(), KeysError::NoSigningKey);
+    // Also when re-wrapped under that envelope's own AAD, so it would open: a signing key
+    // envelope addressed to a device is not the account's (DR-151 mutant).
+    let rng = ChaCha20Rng::seed_from_u64(55);
+    let account = w.new.request.account;
+    let rewrapped = w.edit(EnvelopeKind::AccountSigningKey, |e| {
+        e.device = Some(w.id);
+        e.wrapped = w
+            .new
+            .account_key
+            .wrap(&mut rng.clone(), &e.aad(account), &w.new.signing_key)
+            .unwrap();
+    });
+    assert_eq!(w.open(&rewrapped).unwrap_err(), KeysError::NoSigningKey);
     let mut none = w.keys();
     none.envelopes
         .retain(|e| e.kind != EnvelopeKind::AccountSigningKey);
