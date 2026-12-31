@@ -503,6 +503,14 @@ impl DeviceIdentity {
         self.kem.public_key()
     }
 
+    /// Splits the identity into its two private keys. A move: no new copy of key bytes is
+    /// made, so the signing key can be shared (`Arc`) between a server session and the sync
+    /// engines.
+    #[must_use]
+    pub fn into_parts(self) -> (SigningKey, KemSecretKey) {
+        (self.signing, self.kem)
+    }
+
     /// The private keys, for the OS keystore only.
     #[must_use]
     pub fn to_keystore_bytes(&self) -> Zeroizing<[u8; DEVICE_IDENTITY_LEN]> {
@@ -815,6 +823,16 @@ mod tests {
             (4, account.secret.expose())
         );
         assert!(wrap.unwrap_account_key(b"x", &sealed).is_err());
+    }
+
+    #[test]
+    fn device_identity_splits_into_its_own_keys() {
+        let identity = DeviceIdentity::generate(&mut rng(7));
+        let verifying = identity.verifying_key();
+        let kem_public = identity.kem_public_key();
+        let (signing, kem) = identity.into_parts();
+        assert_eq!(signing.verifying_key(), verifying);
+        assert_eq!(kem.public_key(), kem_public);
     }
 
     #[test]

@@ -169,7 +169,7 @@ impl<S: ServerApi> World<S> {
         let label = format!("d{number}");
         let config = EngineConfig {
             collection: self.collection,
-            signing_key: Self::signing_key(number),
+            signing_key: Self::signing_key(number).into(),
             keys,
             trusted,
             // Small chunks, so small test files span several.

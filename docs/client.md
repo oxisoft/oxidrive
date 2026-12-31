@@ -114,7 +114,7 @@ what happened. Paths, never file contents or keys.
 ```sh
 oxidrive signup <origin> --invite <code> [--pin <hex>]   # new account from a server invite
 oxidrive pair <origin> [--pin <hex>]                      # this device joins an account: prints a code
-oxidrive approve <code>                                   # on a device already signed in
+oxidrive approve <code> [--name <device>]                 # on a device already signed in
 oxidrive folder add <path> [--name <collection>]          # new collection, or join an existing one
 oxidrive folder remove <path>                             # stops syncing, files stay
 oxidrive status [--json]
@@ -122,16 +122,43 @@ oxidrive sync [<folder>] [--allow-mass-delete]
 oxidrive logs [-n 100]
 ```
 
+Account setup runs in the daemon. `signup` prints the recovery key's 24 words once. `pair`
+prints the pairing code as the hex of its bytes (the same bytes a QR code carries); the
+daemon then waits for the approval in the background and remembers the server once it
+comes. The daemon keeps the device secrets in the sealed keystore file when
+`OXIDRIVE_KEYSTORE_KEY_FILE` is set, else in the OS keyring (one entry per server origin).
+
+`folder add` without `--name` creates a collection named after the folder; with `--name` it
+joins the account's collection of that name. Names are sealed inside each collection's
+config, so the daemon opens every collection to read them. A new collection is refused
+when another one already has its name, so a later join by name stays unambiguous.
+
 **Running it.** Sample service files ship in `contrib/`: a systemd user unit
 (`contrib/systemd/oxidrived.service`, `systemctl --user enable --now oxidrived`, sandboxed and
-kept out of swap with `MemorySwapMax=0`) and, later, a launchd agent plist. The daemon turns
+kept out of swap with `MemorySwapMax=0`) and a launchd user agent
+(`contrib/launchd/io.oxisoft.oxidrived.plist`, `launchctl bootstrap gui/$(id -u) ...`,
+restarted after a crash but not after a clean stop, core dumps off). The daemon turns
 off its own core dumps at start (`crates/harden`, DR-118). On Windows the
 daemon runs as a normal user process for now (a service wrapper later, if wanted).
 
+A headless server, start to first sync:
+
+```sh
+oxidrive keystore init                      # 24 words once, key file next to client.toml
+OXIDRIVE_KEYSTORE_KEY_FILE=~/.config/oxidrive/keystore.key oxidrived &
+oxidrive signup https://drive.example.org --invite <code>   # or: oxidrive pair ... + approve
+oxidrive folder add ~/Documents
+oxidrive status
+```
+
 **Tests.** Unit tests for the config file, the local protocol and the trigger and backoff
-logic (paused tokio time, as in the watcher). Binary tests start the real `oxidrived`
-under a kill-on-drop guard (as `server/tests/binary.rs` does) and drive it with the real
-`oxidrive`; one test runs a real `oxidrive-server` and syncs a file between two daemons.
+logic (paused tokio time, as in the watcher). `crates/daemon/tests/binary.rs` (Linux)
+starts the real `oxidrived` under a kill-on-drop guard (as `server/tests/binary.rs` does)
+in a private home and drives it with the real `oxidrive`: status, folder add without an
+account, logs, socket and directory modes, a second daemon refused, SIGTERM and SIGINT
+stop it with exit 0 and remove the socket. In the daemon's library tests a real
+`oxidrive-server` serves two daemons: a file written on one reaches the other, once by
+`oxidrive sync` and once through the watcher and the event socket alone.
 
 ## Device keystore (DR-116)
 
