@@ -12,6 +12,7 @@ mod devices;
 mod engine;
 mod error;
 mod inbox;
+mod keyring;
 mod model;
 mod names;
 mod node_rotation;
@@ -39,6 +40,7 @@ pub use engine::{
 };
 pub use error::EngineError;
 pub use inbox::{Claim, InboxUploader, Photo, Uploaded, check_item, claim_item, item_node};
+pub use keyring::{DeviceKeys, KeysError, open_device_keys};
 pub use model::{
     Base, BaseEntry, BaseKind, LocalEntry, LocalTree, RemoteKind, RemoteNode, RemoteTree, Stat,
     TreeError, remote_paths,

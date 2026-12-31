@@ -1,4 +1,5 @@
-//! Account setup against a server (docs/client.md, "Commands"): `oxidrive signup`.
+//! Account setup against a server (docs/client.md, "Commands"): `oxidrive signup`, `oxidrive
+//! pair` on a new device and `oxidrive approve` on a signed-in one.
 //!
 //! The account itself is built by core ([`new_account`], sans-I/O); this module carries
 //! its request to the server and keeps this device's secrets in the [`SecretStore`].
@@ -7,11 +8,17 @@
 //! account the server accepted always has its device key on this device. If the server
 //! refuses (bad invite, offline) the saved secrets are cleared again and nothing is left.
 
-use oxisoft_drive_client::http::{Api, ApiError};
-use oxisoft_drive_core::{SignupError, SignupInput, new_account};
+use oxisoft_drive_client::http::{Api, ApiError, Session};
+use oxisoft_drive_core::{
+    ApproveInput, DeviceListError, DevicesInput, KeysError, PairingError, SignupError, SignupInput,
+    accept_approval, approve, new_account, open_device_keys, pairing_code, pairing_request,
+    verify_devices,
+};
 use oxisoft_drive_crypto::keys::DeviceIdentity;
+use oxisoft_drive_crypto::pairing::PairingSecret;
 use oxisoft_drive_crypto::{CryptoError, CryptoRng};
-use oxisoft_drive_proto::AccountId;
+use oxisoft_drive_proto::api::PairingState;
+use oxisoft_drive_proto::{AccountId, DeviceId, PairingCode};
 use zeroize::Zeroizing;
 
 use crate::secrets::{DeviceSecrets, SecretError, SecretStore};
@@ -53,6 +60,24 @@ pub enum AccountError {
     /// The secret store failed.
     #[error(transparent)]
     Store(#[from] SecretError),
+    /// This device holds no account's secrets.
+    #[error("this device is not signed in")]
+    NotSignedIn,
+    /// The pairing code is for another server.
+    #[error("the pairing code is for another server")]
+    WrongServer,
+    /// The pairing expired, is unknown, or was already approved.
+    #[error("the pairing expired or was already approved")]
+    Expired,
+    /// A pairing check failed.
+    #[error("pairing: {0}")]
+    Pairing(#[from] PairingError),
+    /// This device's keys from the server don't open.
+    #[error("account keys: {0}")]
+    Keys(#[from] KeysError),
+    /// The server's device list was refused.
+    #[error(transparent)]
+    Devices(#[from] DeviceListError),
 }
 
 /// What [`signup`] needs besides the server and the store.
@@ -118,6 +143,153 @@ pub async fn signup<R: CryptoRng>(
     })
 }
 
+/// A pairing this device asked for (`oxidrive pair`): its new identity, the secret and the
+/// code to show on a signed-in device. Kept in memory only, until [`finish_pairing`].
+pub struct PendingPairing {
+    identity: DeviceIdentity,
+    secret: PairingSecret,
+    code: PairingCode,
+}
+
+impl std::fmt::Debug for PendingPairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingPairing")
+            .field("pairing", &self.code.pairing)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingPairing {
+    /// The code the user carries to a signed-in device.
+    #[must_use]
+    pub const fn code(&self) -> &PairingCode {
+        &self.code
+    }
+}
+
+/// Asks `api`'s server to pair a new identity for this device into an account.
+///
+/// # Errors
+///
+/// [`AccountError::AlreadySignedIn`] if `store` already holds secrets, else the server's
+/// refusal.
+pub async fn request_pairing<R: CryptoRng>(
+    rng: &mut R,
+    api: &Api,
+    store: &dyn SecretStore,
+) -> Result<PendingPairing, AccountError> {
+    if store.load()?.is_some() {
+        return Err(AccountError::AlreadySignedIn);
+    }
+    let identity = DeviceIdentity::generate(rng);
+    let secret = PairingSecret::generate(rng);
+    let created = api.create_pairing(&pairing_request(&identity)).await?;
+    let code = pairing_code(api.origin(), &created, &identity, &secret);
+    Ok(PendingPairing {
+        identity,
+        secret,
+        code,
+    })
+}
+
+/// Waits up to `wait_s` seconds for the approval of `pending`; once it is approved and
+/// checked, keeps the identity in `store`.
+///
+/// Returns `Ok(Err(pending))` while the pairing is still waiting, so the caller can ask again.
+///
+/// # Errors
+///
+/// [`AccountError::Expired`], a refused approval ([`AccountError::Pairing`]), the server, or
+/// the store.
+pub async fn finish_pairing(
+    api: &Api,
+    store: &dyn SecretStore,
+    pending: PendingPairing,
+    wait_s: u64,
+) -> Result<Result<AccountId, PendingPairing>, AccountError> {
+    let approval = match api.pairing(pending.code.pairing, wait_s).await? {
+        PairingState::Pending(_) => return Ok(Err(pending)),
+        PairingState::Approved(approval) => approval,
+        PairingState::Expired => return Err(AccountError::Expired),
+    };
+    let joined = accept_approval(&pending.identity, &pending.secret, &approval)?;
+    if store.load()?.is_some() {
+        return Err(AccountError::AlreadySignedIn);
+    }
+    store.save(&DeviceSecrets {
+        account: joined.account,
+        identity: pending.identity,
+    })?;
+    tracing::info!("paired: this device joined the account");
+    Ok(Ok(joined.account))
+}
+
+/// What [`approve_pairing`] needs besides the server and the store.
+#[derive(Debug, Clone, Copy)]
+pub struct ApproveRequest<'a> {
+    /// The code shown on the new device.
+    pub code: &'a PairingCode,
+    /// The name the user gives the new device.
+    pub device_name: &'a str,
+    /// Now, milliseconds since the Unix epoch.
+    pub now_ms: u64,
+}
+
+/// Approves a pending pairing from this signed-in device: checks the server's pending keys
+/// against the code, puts the next device list, then sends the approval.
+///
+/// # Errors
+///
+/// [`AccountError::NotSignedIn`], [`AccountError::WrongServer`] for a code of another
+/// server, [`AccountError::Expired`], a refused key, list or pairing check, or the server.
+pub async fn approve_pairing<R: CryptoRng>(
+    rng: &mut R,
+    api: &Api,
+    store: &dyn SecretStore,
+    request: ApproveRequest<'_>,
+) -> Result<DeviceId, AccountError> {
+    let code = request.code;
+    if code.server != api.origin() {
+        return Err(AccountError::WrongServer);
+    }
+    let secrets = store.load()?.ok_or(AccountError::NotSignedIn)?;
+    let account = secrets.account;
+    let device = DeviceId::from_key(&secrets.identity.verifying_key());
+    let (signing, kem) = secrets.identity.into_parts();
+    let session = Session::new(api.clone(), signing);
+    let token = session.token().await?;
+    let keys = open_device_keys(&kem, device, account, &api.keys(&token).await?)?;
+    let served = api.devices(&token).await?;
+    let verified = verify_devices(DevicesInput {
+        account,
+        account_key: &keys.signing_key.verifying_key(),
+        fetched: &served,
+        remembered: None,
+    })?;
+    let pending = match api.pairing(code.pairing, 0).await? {
+        PairingState::Pending(pending) => pending,
+        PairingState::Approved(_) | PairingState::Expired => return Err(AccountError::Expired),
+    };
+    let approved = approve(
+        rng,
+        &ApproveInput {
+            code,
+            request: &pending,
+            account,
+            signing_key: &keys.signing_key,
+            account_keys: &keys.account_keys,
+            list: &verified.list,
+            device_name: request.device_name,
+            now_ms: request.now_ms,
+        },
+    )?;
+    api.put_devices(Some(&token), &approved.put).await?;
+    api.approve_pairing(&token, code.pairing, &approved.approval)
+        .await?;
+    tracing::info!("approved a new device");
+    Ok(approved.device)
+}
+
 #[cfg(test)]
 mod tests {
     use oxisoft_drive_client::http::{Session, Trust};
@@ -179,6 +351,99 @@ mod tests {
             // A second signup on this device is refused before the server is asked.
             assert!(matches!(
                 signup(&mut rng, &api, &store, request(&invite)).await,
+                Err(AccountError::AlreadySignedIn)
+            ));
+            stop(server).await;
+        });
+    }
+
+    fn approve_as(code: &PairingCode) -> ApproveRequest<'_> {
+        ApproveRequest {
+            code,
+            device_name: "phone",
+            now_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn a_new_device_pairs_through_an_approving_one() {
+        let prepared = prepare(1, None, "");
+        let invite = {
+            let admin = ServiceServer::sqlite_at(
+                &prepared.dir.path().join("data"),
+                None,
+                Settings::default(),
+            )
+            .unwrap();
+            admin
+                .run(admin.service().create_invite(DAY_MS, ""))
+                .unwrap()
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let server = start(&prepared).await;
+            let api = Api::new(&prepared.origin, Trust::System).unwrap();
+            let laptop = MemoryStore::new();
+            let phone = MemoryStore::new();
+            let mut rng = ChaCha20Rng::seed_from_u64(117);
+            let account = signup(&mut rng, &api, &laptop, request(&invite))
+                .await
+                .unwrap()
+                .account;
+
+            // Approving needs a signed-in device and a code of this server.
+            let pending = request_pairing(&mut rng, &api, &phone).await.unwrap();
+            assert!(format!("{pending:?}").contains("PendingPairing"));
+            assert!(matches!(
+                approve_pairing(&mut rng, &api, &phone, approve_as(pending.code())).await,
+                Err(AccountError::NotSignedIn)
+            ));
+            let mut foreign = pending.code().clone();
+            foreign.server = "https://elsewhere.example".into();
+            assert!(matches!(
+                approve_pairing(&mut rng, &api, &laptop, approve_as(&foreign)).await,
+                Err(AccountError::WrongServer)
+            ));
+
+            // Not approved yet: the pending pairing comes back.
+            let pending = finish_pairing(&api, &phone, pending, 0)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(phone.load().unwrap().is_none());
+
+            let code = pending.code().clone();
+            let joined = approve_pairing(&mut rng, &api, &laptop, approve_as(&code))
+                .await
+                .unwrap();
+            assert_eq!(
+                finish_pairing(&api, &phone, pending, 0)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                account
+            );
+            let kept = phone.load().unwrap().expect("phone keeps its identity");
+            assert_eq!(kept.account, account);
+            assert_eq!(DeviceId::from_key(&kept.identity.verifying_key()), joined);
+
+            // The phone signs in, opens the account keys, and the list has both devices.
+            let device = DeviceId::from_key(&kept.identity.verifying_key());
+            let (signing, kem) = kept.identity.into_parts();
+            let token = Session::new(api.clone(), signing).token().await.unwrap();
+            let keys =
+                open_device_keys(&kem, device, account, &api.keys(&token).await.unwrap()).unwrap();
+            assert_eq!(keys.account_keys.len(), 1);
+            assert_eq!(api.devices(&token).await.unwrap().certificates.len(), 2);
+
+            // The code can't be approved twice.
+            assert!(matches!(
+                approve_pairing(&mut rng, &api, &laptop, approve_as(&code)).await,
+                Err(AccountError::Expired)
+            ));
+            // A signed-in device can't ask to pair.
+            assert!(matches!(
+                request_pairing(&mut rng, &api, &laptop).await,
                 Err(AccountError::AlreadySignedIn)
             ));
             stop(server).await;
