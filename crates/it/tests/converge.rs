@@ -12,6 +12,14 @@
 //! else one fixed seed. A failure names its seed and prints both daemons' logs.
 
 #![cfg(unix)]
+// One scenario told top to bottom; its helpers fail the test the way a #[test] body would.
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines,
+    reason = "test helpers outside #[test] fns; one long scenario reads best in one piece"
+)]
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -62,8 +70,7 @@ fn ok(device: &DaemonProcess, args: &[&str]) -> String {
 fn logs(device: &DaemonProcess) -> String {
     device
         .cli(["logs", "-n", "300"])
-        .map(|output| text(&output.stdout))
-        .unwrap_or_default()
+        .map_or_default(|output| text(&output.stdout))
 }
 
 /// Polls until `done` holds, or fails with both devices' logs.
@@ -292,9 +299,9 @@ fn run(seed: u64) {
         copy.starts_with(&prefix),
         "seed {seed}: {copy} is no conflict copy of {common}"
     );
-    let copied = last.remove(copy).unwrap();
+    let other = last.remove(copy).unwrap();
     assert_eq!(
-        [kept, copied].into_iter().collect::<BTreeSet<_>>(),
+        [kept, other].into_iter().collect::<BTreeSet<_>>(),
         versions,
         "seed {seed}: both versions of {common} kept"
     );
