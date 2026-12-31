@@ -29,6 +29,35 @@ jobs:
           tool: cargo-deny@0.22.3
       - run: cargo xtask deny
 
+  # End to end (crates/it/tests/converge.rs, DR-114): one server and two daemons, random
+  # offline edits and a conflict. Every push runs one fixed seed; this runs 20 new ones a
+  # day. A failure names its seed: replay it with OXIDRIVE_IT_SEEDS=<seed>.
+  converge:
+    name: it converge (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-nextest@0.9.154
+      - name: cargo nextest (20 seeds)
+        env:
+          RUN: ${{ github.run_number }}
+        run: |
+          OXIDRIVE_IT_SEEDS="$(seq -s, $((RUN * 20)) $((RUN * 20 + 19)))"
+          export OXIDRIVE_IT_SEEDS
+          echo "seeds: $OXIDRIVE_IT_SEEDS"
+          cargo nextest run -p oxisoft-drive-it --profile ci -E 'test(converge)'
+
   # The long-running stress tests marked #[ignore] (the sync-engine model's long_scenarios),
   # too slow for every push.
   stress:
