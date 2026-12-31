@@ -8,12 +8,17 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until};
 
 use crate::ipc::FolderState;
 use crate::schedule::{self, FolderView, Jitter, Pass, SHUTDOWN_GRACE, Trigger};
 
 /// How many triggers wait for a folder; more are dropped (one pass covers them all).
 pub const TRIGGER_QUEUE: usize = 16;
+
+/// While a folder can't open, the shortest time between two opens, even when
+/// `oxidrive sync` asks for one sooner (each open signs in).
+pub const OPEN_RETRY_FLOOR: Duration = Duration::from_secs(10);
 
 /// A running folder.
 #[derive(Debug)]
@@ -102,6 +107,7 @@ async fn supervise<P, O, F>(
         if *stop.borrow() {
             return;
         }
+        let opened_at = Instant::now();
         view.send_modify(|v| v.state = FolderState::Syncing);
         let opened = tokio::select! {
             opened = open() => opened,
@@ -120,24 +126,43 @@ async fn supervise<P, O, F>(
                         error,
                     };
                 });
-                // A trigger (e.g. `oxidrive sync`) tries again at once; the first pass
-                // after opening runs anyway, so the trigger itself is not kept.
-                tokio::select! {
-                    () = tokio::time::sleep(delay) => {}
-                    trigger = triggers.recv() => if trigger.is_none() {
-                        // Nobody can trigger any more: the timer alone retries.
-                        tokio::select! {
-                            () = tokio::time::sleep(delay) => {}
-                            _ = stop.changed() => return,
-                        }
-                    },
-                    _ = stop.changed() => return,
+                if wait_to_retry(opened_at, delay, &mut triggers, &mut stop).await {
+                    return;
                 }
             }
         }
     };
     tracing::info!("folder opened");
     schedule::run_folder(pass, triggers, view, stop, jitter).await;
+}
+
+/// Waits out a failed open's backoff `delay`; `true` = stop. `oxidrive sync` and a
+/// reconnect of the event socket retry early, but never sooner than [`OPEN_RETRY_FLOOR`]
+/// after the last open began: every open signs in, and a burst of `oxidrive sync` would
+/// otherwise run into the server's sign-in rate limit. Watcher and remote triggers wait
+/// for the timer (the first pass after opening covers them). Triggers are not kept.
+async fn wait_to_retry(
+    opened_at: Instant,
+    delay: Duration,
+    triggers: &mut mpsc::Receiver<Trigger>,
+    stop: &mut watch::Receiver<bool>,
+) -> bool {
+    let deadline = Instant::now() + delay;
+    let earliest = (opened_at + OPEN_RETRY_FLOOR).min(deadline);
+    let mut retry_at = deadline;
+    let mut open = true;
+    loop {
+        tokio::select! {
+            () = sleep_until(retry_at) => return false,
+            trigger = triggers.recv(), if open => match trigger {
+                Some(Trigger::Manual { .. } | Trigger::Connected) => retry_at = earliest,
+                Some(_) => {}
+                // Nobody can trigger any more: the timer alone retries.
+                None => open = false,
+            },
+            _ = stop.changed() => return true,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -221,22 +246,65 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_trigger_retries_the_open_at_once() {
-        let (task, opens, passes) = task(1);
+    async fn sync_retries_the_open_early_but_not_before_the_floor() {
+        let (task, opens, passes) = task(6);
         settle().await;
-        assert_eq!(opens.load(Ordering::SeqCst), 1);
-        assert!(task.trigger(Trigger::Manual {
-            allow_mass_delete: false
-        }));
+        // Fail until the backoff (16 s) is longer than the floor: opens at 0, 1, 3, 7, 15 s.
+        let mut backoff = None;
+        for n in 2..=5 {
+            let delay = schedule::next_backoff(backoff);
+            backoff = Some(delay);
+            tokio::time::sleep(delay).await;
+            settle().await;
+            assert_eq!(opens.load(Ordering::SeqCst), n);
+        }
+        let manual = Trigger::Manual {
+            allow_mass_delete: false,
+        };
+        // `oxidrive sync` right after an open waits for the floor, not the 16 s timer.
+        assert!(task.trigger(manual));
         settle().await;
-        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        tokio::time::sleep(OPEN_RETRY_FLOOR.saturating_sub(Duration::from_secs(1))).await;
+        settle().await;
+        assert_eq!(opens.load(Ordering::SeqCst), 5);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(opens.load(Ordering::SeqCst), 6);
+        // Watcher and remote changes don't retry early; past the floor a sync retries at once.
+        assert!(task.trigger(Trigger::Local));
+        assert!(task.trigger(Trigger::Remote));
+        settle().await;
+        tokio::time::sleep(OPEN_RETRY_FLOOR).await;
+        settle().await;
+        assert_eq!(opens.load(Ordering::SeqCst), 6);
+        assert!(task.trigger(manual));
+        settle().await;
+        assert_eq!(opens.load(Ordering::SeqCst), 7);
         assert_eq!(passes.load(Ordering::SeqCst), 1);
         // Running: a manual trigger runs one more pass.
-        assert!(task.trigger(Trigger::Manual {
-            allow_mass_delete: false
-        }));
+        assert!(task.trigger(manual));
         settle().await;
         assert_eq!(passes.load(Ordering::SeqCst), 2);
+        task.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_retries_the_open_early() {
+        let (task, opens, _) = task(usize::MAX);
+        settle().await;
+        let mut backoff = None;
+        for n in 2..=5 {
+            let delay = schedule::next_backoff(backoff);
+            backoff = Some(delay);
+            tokio::time::sleep(delay).await;
+            settle().await;
+            assert_eq!(opens.load(Ordering::SeqCst), n);
+        }
+        assert!(task.trigger(Trigger::Connected));
+        settle().await;
+        tokio::time::sleep(OPEN_RETRY_FLOOR).await;
+        settle().await;
+        assert_eq!(opens.load(Ordering::SeqCst), 6);
         task.stop().await;
     }
 
@@ -246,10 +314,10 @@ mod tests {
         settle().await;
         let view = task.view.clone();
         let triggers = task.triggers.clone();
-        let before = tokio::time::Instant::now();
+        let before = Instant::now();
         task.stop().await;
         // No backoff wait: the stop ends the task at once.
-        assert_eq!(tokio::time::Instant::now(), before);
+        assert_eq!(Instant::now(), before);
         assert_eq!(opens.load(Ordering::SeqCst), 1);
         assert_eq!(passes.load(Ordering::SeqCst), 0);
         assert!(matches!(view.borrow().state, FolderState::Retrying { .. }));
