@@ -114,7 +114,7 @@ what happened. Paths, never file contents or keys.
 ```sh
 oxidrive signup <origin> --invite <code> [--pin <hex>]   # new account from a server invite
 oxidrive pair <origin> [--pin <hex>]                      # this device joins an account: prints a code
-oxidrive approve <code>                                   # on a device already signed in
+oxidrive approve <code> [--name <device>]                 # on a device already signed in
 oxidrive folder add <path> [--name <collection>]          # new collection, or join an existing one
 oxidrive folder remove <path>                             # stops syncing, files stay
 oxidrive status [--json]

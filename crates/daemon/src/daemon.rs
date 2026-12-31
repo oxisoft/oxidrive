@@ -171,7 +171,10 @@ impl Daemon {
                 pin,
             } => self.signup(&origin, &invite, pin.as_deref()).await,
             Request::Pair { origin, pin } => self.pair(&origin, pin.as_deref()).await,
-            Request::Approve { code } => self.approve(&code).await,
+            Request::Approve { code, name } => {
+                self.approve(&code, name.as_deref().unwrap_or(NEW_DEVICE_NAME))
+                    .await
+            }
         }
     }
 
@@ -262,7 +265,7 @@ impl Daemon {
         });
     }
 
-    async fn approve(&self, code: &str) -> Response {
+    async fn approve(&self, code: &str, device_name: &str) -> Response {
         let Some(code) = decode_code(code) else {
             return error(
                 "that isn't a pairing code: copy it exactly as `oxidrive pair` printed it",
@@ -282,7 +285,7 @@ impl Daemon {
         };
         let request = ApproveRequest {
             code: &code,
-            device_name: NEW_DEVICE_NAME,
+            device_name,
             now_ms: now_ms(),
         };
         match account::approve_pairing(&mut secrets::os_rng(), &api, &*store, request).await {
@@ -659,8 +662,15 @@ mod tests {
         };
         assert!(message(fresh.handle(add.clone()).await).contains("sign up or pair"));
         assert!(
-            message(fresh.handle(Request::Approve { code: "x".into() }).await)
-                .contains("isn't signed in")
+            message(
+                fresh
+                    .handle(Request::Approve {
+                        code: "x".into(),
+                        name: None,
+                    })
+                    .await
+            )
+            .contains("isn't signed in")
         );
         let sync_all = Request::Sync {
             folder: None,
@@ -680,7 +690,10 @@ mod tests {
         };
         assert!(message(fresh.handle(bad_pin).await).contains("isn't a SHA-256"));
         assert!(!*fresh.pairing(), "a refused pair left the flag set");
-        let approve = Request::Approve { code: "zz".into() };
+        let approve = Request::Approve {
+            code: "zz".into(),
+            name: None,
+        };
         let daemon_a = daemon_with(dir.path(), &signed_in(&[A]));
         assert!(message(daemon_a.handle(approve).await).contains("isn't a pairing code"));
 
@@ -772,7 +785,14 @@ mod tests {
                 panic!("no pairing code");
             };
             assert!(message(phone.handle(pair).await).contains("already waiting"));
-            let approved = message(laptop.handle(Request::Approve { code }).await);
+            let approved = message(
+                laptop
+                    .handle(Request::Approve {
+                        code,
+                        name: Some("phone".into()),
+                    })
+                    .await,
+            );
             assert!(approved.starts_with("approved"), "{approved}");
 
             // The phone's waiting task signs it in once it sees the approval.

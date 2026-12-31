@@ -70,6 +70,9 @@ pub enum Request {
     Approve {
         /// The code the other device printed.
         code: String,
+        /// The name the new device gets in the device list; a default without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
 }
 
@@ -395,7 +398,14 @@ mod tests {
                 origin: "https://x".into(),
                 pin: Some("ab".into()),
             },
-            Request::Approve { code: "c".into() },
+            Request::Approve {
+                code: "c".into(),
+                name: None,
+            },
+            Request::Approve {
+                code: "c".into(),
+                name: Some("phone".into()),
+            },
         ];
         for request in requests {
             let mut bytes = Vec::new();

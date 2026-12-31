@@ -60,6 +60,9 @@ pub enum Command {
     Approve {
         /// The code the other device printed.
         code: String,
+        /// The new device's name in the device list.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Synced folders.
     #[command(subcommand)]
@@ -142,7 +145,10 @@ impl Command {
                 origin: origin.clone(),
                 pin: pin.clone(),
             },
-            Self::Approve { code } => Request::Approve { code: code.clone() },
+            Self::Approve { code, name } => Request::Approve {
+                code: code.clone(),
+                name: name.clone(),
+            },
             Self::Folder(FolderCommand::Add { path, name }) => Request::FolderAdd {
                 path: absolute(path),
                 name: name.clone(),
@@ -505,7 +511,15 @@ mod tests {
         assert_eq!(
             request(&["approve", "K7Q2"]),
             Request::Approve {
-                code: "K7Q2".to_owned()
+                code: "K7Q2".to_owned(),
+                name: None,
+            }
+        );
+        assert_eq!(
+            request(&["approve", "K7Q2", "--name", "phone"]),
+            Request::Approve {
+                code: "K7Q2".to_owned(),
+                name: Some("phone".to_owned()),
             }
         );
         assert_eq!(
