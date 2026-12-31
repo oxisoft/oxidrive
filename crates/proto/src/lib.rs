@@ -11,6 +11,7 @@
 
 pub mod api;
 mod cbor;
+mod collection;
 mod commit;
 mod device;
 mod envelope;
@@ -23,6 +24,7 @@ mod pairing;
 mod signed;
 mod wipe;
 
+pub use collection::{COLLECTION_CONFIG_FORMAT, CollectionConfig};
 pub use commit::{COMMIT_FORMAT, Commit, CommitDraft, CommitHeader, RecordSlot, verify_chain};
 pub use device::{
     DEVICE_FORMAT, DeviceCertificate, DeviceEntry, DeviceList, HeadAttestation, KemKeyPublication,
