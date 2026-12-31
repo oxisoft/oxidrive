@@ -128,6 +128,11 @@ daemon then waits for the approval in the background and remembers the server on
 comes. The daemon keeps the device secrets in the sealed keystore file when
 `OXIDRIVE_KEYSTORE_KEY_FILE` is set, else in the OS keyring (one entry per server origin).
 
+`folder add` without `--name` creates a collection named after the folder; with `--name` it
+joins the account's collection of that name. Names are sealed inside each collection's
+config, so the daemon opens every collection to read them. A new collection is refused
+when another one already has its name, so a later join by name stays unambiguous.
+
 **Running it.** Sample service files ship in `contrib/`: a systemd user unit
 (`contrib/systemd/oxidrived.service`, `systemctl --user enable --now oxidrived`, sandboxed and
 kept out of swap with `MemorySwapMax=0`) and, later, a launchd agent plist. The daemon turns

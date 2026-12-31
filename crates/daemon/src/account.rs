@@ -10,15 +10,15 @@
 
 use oxisoft_drive_client::http::{Api, ApiError, Session};
 use oxisoft_drive_core::{
-    ApproveInput, DeviceListError, DevicesInput, KeysError, PairingError, SignupError, SignupInput,
-    accept_approval, approve, new_account, open_device_keys, pairing_code, pairing_request,
-    verify_devices,
+    ApproveInput, CollectionError, DeviceListError, DevicesInput, KeysError, PairingError,
+    SignupError, SignupInput, accept_approval, approve, create_collection, new_account,
+    open_collection, open_device_keys, pairing_code, pairing_request, verify_devices,
 };
 use oxisoft_drive_crypto::keys::DeviceIdentity;
 use oxisoft_drive_crypto::pairing::PairingSecret;
 use oxisoft_drive_crypto::{CryptoError, CryptoRng};
 use oxisoft_drive_proto::api::PairingState;
-use oxisoft_drive_proto::{AccountId, DeviceId, PairingCode};
+use oxisoft_drive_proto::{AccountId, CollectionConfig, CollectionId, DeviceId, PairingCode};
 use zeroize::Zeroizing;
 
 use crate::secrets::{DeviceSecrets, SecretError, SecretStore};
@@ -78,6 +78,18 @@ pub enum AccountError {
     /// The server's device list was refused.
     #[error(transparent)]
     Devices(#[from] DeviceListError),
+    /// A collection could not be built or opened.
+    #[error("collection: {0}")]
+    Collection(#[from] CollectionError),
+    /// No collection of the account opens with that name.
+    #[error("no collection is named {0:?}")]
+    NoSuchCollection(String),
+    /// More than one collection has that name.
+    #[error("more than one collection is named {0:?}")]
+    AmbiguousCollection(String),
+    /// A new collection would take a name another collection has.
+    #[error("a collection named {0:?} exists already: join it by name instead")]
+    NameTaken(String),
 }
 
 /// What [`signup`] needs besides the server and the store.
@@ -290,6 +302,71 @@ pub async fn approve_pairing<R: CryptoRng>(
     Ok(approved.device)
 }
 
+/// Which collection a folder syncs: an existing one joined by name, or a new one.
+#[derive(Debug, Clone, Copy)]
+pub enum Collection<'a> {
+    /// Join the collection with this name.
+    Join(&'a str),
+    /// Create a collection with this name.
+    Create(&'a str),
+}
+
+/// Finds or creates the collection a new folder syncs, on this signed-in device.
+///
+/// Names are only sealed inside each collection's config, so every listed collection is
+/// opened to read its name; one that doesn't open is skipped with a warning. A new
+/// collection is refused when another one already has its name, so a later join by name
+/// stays unambiguous.
+///
+/// # Errors
+///
+/// [`AccountError::NotSignedIn`], [`AccountError::NoSuchCollection`],
+/// [`AccountError::AmbiguousCollection`], [`AccountError::NameTaken`], a refused key check,
+/// or the server.
+pub async fn folder_collection<R: CryptoRng>(
+    rng: &mut R,
+    api: &Api,
+    store: &dyn SecretStore,
+    wanted: Collection<'_>,
+) -> Result<CollectionId, AccountError> {
+    let secrets = store.load()?.ok_or(AccountError::NotSignedIn)?;
+    let account = secrets.account;
+    let device = DeviceId::from_key(&secrets.identity.verifying_key());
+    let (signing, kem) = secrets.identity.into_parts();
+    let token = Session::new(api.clone(), signing).token().await?;
+    let keys = open_device_keys(&kem, device, account, &api.keys(&token).await?)?;
+    let name = match wanted {
+        Collection::Join(name) | Collection::Create(name) => name,
+    };
+    let mut named = Vec::new();
+    for info in api.collections(&token).await? {
+        match open_collection(&info, account, &keys.account_keys) {
+            Ok(opened) if opened.config.name == name => named.push(opened.id),
+            Ok(_) => {}
+            Err(failure) => {
+                tracing::warn!(error = %failure, "a collection of the account doesn't open");
+            }
+        }
+    }
+    match (wanted, named.as_slice()) {
+        (Collection::Join(_), [id]) => Ok(*id),
+        (Collection::Join(_), []) => Err(AccountError::NoSuchCollection(name.to_owned())),
+        (Collection::Join(_), _) => Err(AccountError::AmbiguousCollection(name.to_owned())),
+        (Collection::Create(_), []) => {
+            let new = create_collection(
+                rng,
+                account,
+                &keys.account_keys,
+                &CollectionConfig::new(name),
+            )?;
+            api.create_collection(&token, &new.request).await?;
+            tracing::info!("created a collection");
+            Ok(new.request.id)
+        }
+        (Collection::Create(_), _) => Err(AccountError::NameTaken(name.to_owned())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use oxisoft_drive_client::http::{Session, Trust};
@@ -446,6 +523,78 @@ mod tests {
                 request_pairing(&mut rng, &api, &laptop).await,
                 Err(AccountError::AlreadySignedIn)
             ));
+            stop(server).await;
+        });
+    }
+
+    #[test]
+    fn folders_create_and_join_collections_by_name() {
+        let prepared = prepare(1, None, "");
+        let invite = {
+            let admin = ServiceServer::sqlite_at(
+                &prepared.dir.path().join("data"),
+                None,
+                Settings::default(),
+            )
+            .unwrap();
+            admin
+                .run(admin.service().create_invite(DAY_MS, ""))
+                .unwrap()
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let server = start(&prepared).await;
+            let api = Api::new(&prepared.origin, Trust::System).unwrap();
+            let laptop = MemoryStore::new();
+            let phone = MemoryStore::new();
+            let mut rng = ChaCha20Rng::seed_from_u64(120);
+
+            // Only a signed-in device has collections.
+            assert!(matches!(
+                folder_collection(&mut rng, &api, &laptop, Collection::Create("Docs")).await,
+                Err(AccountError::NotSignedIn)
+            ));
+            signup(&mut rng, &api, &laptop, request(&invite))
+                .await
+                .unwrap();
+            assert!(matches!(
+                folder_collection(&mut rng, &api, &laptop, Collection::Join("Docs")).await,
+                Err(AccountError::NoSuchCollection(name)) if name == "Docs"
+            ));
+            let docs = folder_collection(&mut rng, &api, &laptop, Collection::Create("Docs"))
+                .await
+                .unwrap();
+            let photos = folder_collection(&mut rng, &api, &laptop, Collection::Create("Photos"))
+                .await
+                .unwrap();
+            assert_ne!(docs, photos);
+            assert!(matches!(
+                folder_collection(&mut rng, &api, &laptop, Collection::Create("Docs")).await,
+                Err(AccountError::NameTaken(name)) if name == "Docs"
+            ));
+
+            // A paired device joins the same collection by its name.
+            let pending = request_pairing(&mut rng, &api, &phone).await.unwrap();
+            let code = pending.code().clone();
+            approve_pairing(&mut rng, &api, &laptop, approve_as(&code))
+                .await
+                .unwrap();
+            finish_pairing(&api, &phone, pending, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                folder_collection(&mut rng, &api, &phone, Collection::Join("Docs"))
+                    .await
+                    .unwrap(),
+                docs
+            );
+            assert_eq!(
+                folder_collection(&mut rng, &api, &laptop, Collection::Join("Photos"))
+                    .await
+                    .unwrap(),
+                photos
+            );
             stop(server).await;
         });
     }

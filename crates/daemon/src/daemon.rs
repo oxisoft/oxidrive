@@ -1,7 +1,8 @@
 //! `oxidrived`: owns the config and this device's secrets, answers the CLI over the local
 //! socket and stops cleanly on SIGTERM / SIGINT (docs/client.md). Account setup (signup,
-//! pair, approve) runs here; the sync loop per folder plugs into [`Daemon`] next, and until
-//! then requests that need it get a clear error instead of a silent no-op.
+//! pair, approve) and adding folders (create or join a collection) run here; the sync loop
+//! per folder plugs into [`Daemon`] next, and until then requests that need it get a clear
+//! error instead of a silent no-op.
 
 use std::future::Future;
 use std::io::Write as _;
@@ -13,8 +14,8 @@ use clap::Parser;
 use oxisoft_drive_client::http::{Api, Trust};
 use oxisoft_drive_proto::PairingCode;
 
-use crate::account::{self, ApproveRequest, PendingPairing, SignupRequest};
-use crate::config::{Config, ConfigError, Paths, Server};
+use crate::account::{self, ApproveRequest, Collection, PendingPairing, SignupRequest};
+use crate::config::{Config, ConfigError, Folder, Paths, Server};
 use crate::ipc::{self, FolderState, FolderStatus, Request, Response, Status};
 use crate::logs::{RING_LINES, Ring, Tee};
 use crate::secrets::{self, FileStore, KeyringStore, MemoryStore, SecretError, SecretStore};
@@ -149,16 +150,7 @@ impl Daemon {
                 }
                 error(NOT_YET)
             }
-            Request::FolderAdd { path, .. } => {
-                let config = self.config();
-                if config.server.is_none() {
-                    return error("sign up or pair this device first");
-                }
-                if config.folder(&path).is_some() {
-                    return error(format!("{} is already synced", path.display()));
-                }
-                error(NOT_YET)
-            }
+            Request::FolderAdd { path, name } => self.add_folder(path, name).await,
             Request::Approve { .. } if self.config().server.is_none() => {
                 error("this device isn't signed in: only a signed-in device can approve")
             }
@@ -329,6 +321,72 @@ impl Daemon {
                     confirmed: None,
                 })
                 .collect(),
+        }
+    }
+
+    /// Joins the collection named `name`, or creates one named after the folder, and
+    /// remembers the folder. Its sync task starts once the sync loop is wired in.
+    async fn add_folder(&self, path: PathBuf, name: Option<String>) -> Response {
+        let server = {
+            let config = self.config();
+            let Some(server) = config.server.clone() else {
+                return error("sign up or pair this device first");
+            };
+            if config.folder(&path).is_some() {
+                return error(format!("{} is already synced", path.display()));
+            }
+            server
+        };
+        if !path.is_dir() {
+            return error(format!("{} isn't a folder on this device", path.display()));
+        }
+        let wanted = match name.as_deref() {
+            Some(name) => Collection::Join(name),
+            None => match path.file_name().and_then(|own| own.to_str()) {
+                Some(own) => Collection::Create(own),
+                None => {
+                    return error(format!(
+                        "{} has no name to give its collection: pass --name",
+                        path.display()
+                    ));
+                }
+            },
+        };
+        let trust = server.pin.map_or(Trust::System, Trust::PinnedKey);
+        let api = match Api::new(&server.origin, trust) {
+            Ok(api) => api,
+            Err(failure) => return error(format!("can't reach {}: {failure}", server.origin)),
+        };
+        let store = match self.secrets.store(api.origin()) {
+            Ok(store) => store,
+            Err(failure) => return error(failure.to_string()),
+        };
+        let collection =
+            match account::folder_collection(&mut secrets::os_rng(), &api, &*store, wanted).await {
+                Ok(collection) => collection,
+                Err(failure) => return error(format!("can't add {}: {failure}", path.display())),
+            };
+        let mut config = self.config();
+        if config.folder(&path).is_some() {
+            return error(format!("{} is already synced", path.display()));
+        }
+        let mut changed = config.clone();
+        changed.folders.push(Folder {
+            path: path.clone(),
+            collection,
+        });
+        if let Err(save) = changed.save(&self.config_path) {
+            tracing::error!(error = %save, "can't save the config");
+            return error(format!("can't save the config: {save}"));
+        }
+        *config = changed;
+        tracing::info!(folder = %path.display(), "folder added");
+        let how = match wanted {
+            Collection::Join(name) => format!("joined the collection {name:?}"),
+            Collection::Create(name) => format!("created the collection {name:?}"),
+        };
+        Response::Done {
+            message: format!("{how} for {}", path.display()),
         }
     }
 
@@ -715,7 +773,14 @@ mod tests {
             path: B.into(),
             name: None,
         };
-        assert_eq!(message(daemon.handle(new_folder).await), NOT_YET);
+        assert!(message(daemon.handle(new_folder).await).contains("isn't a folder"));
+        let real = Request::FolderAdd {
+            path: dir.path().to_owned(),
+            name: None,
+        };
+        let refused = message(daemon.handle(real).await);
+        assert!(refused.starts_with("can't add"), "{refused}");
+        assert_eq!(daemon.config().folders.len(), 1);
     }
 
     #[tokio::test]
@@ -732,6 +797,49 @@ mod tests {
                 lines: vec!["l2".into(), "l3".into()]
             }
         );
+    }
+
+    /// The laptop's folder creates its collection; the phone's folder joins it by name.
+    async fn folders_share_a_collection(
+        laptop: &Arc<Daemon>,
+        laptop_dir: &Path,
+        phone: &Arc<Daemon>,
+        phone_dir: &Path,
+    ) {
+        // A folder creates its collection; the phone's folder joins it by name.
+        let docs = tempfile::tempdir().unwrap();
+        let docs_path = docs.path().join("Docs");
+        std::fs::create_dir(&docs_path).unwrap();
+        let added = message(
+            laptop
+                .handle(Request::FolderAdd {
+                    path: docs_path.clone(),
+                    name: None,
+                })
+                .await,
+        );
+        assert!(
+            added.starts_with("created the collection \"Docs\""),
+            "{added}"
+        );
+        let phone_docs = tempfile::tempdir().unwrap();
+        let joined = message(
+            phone
+                .handle(Request::FolderAdd {
+                    path: phone_docs.path().to_owned(),
+                    name: Some("Docs".into()),
+                })
+                .await,
+        );
+        assert!(joined.starts_with("joined the collection"), "{joined}");
+        let laptop_saved = Config::load(&laptop_dir.join("none.toml")).unwrap();
+        let phone_saved = Config::load(&phone_dir.join("none.toml")).unwrap();
+        assert_eq!(laptop_saved.folders.len(), 1);
+        assert_eq!(
+            laptop_saved.folders[0].collection,
+            phone_saved.folders[0].collection
+        );
+        assert_eq!(phone_saved.folders[0].path, phone_docs.path());
     }
 
     #[test]
@@ -809,6 +917,8 @@ mod tests {
             assert!(!*phone.pairing());
             let saved = Config::load(&phone_dir.path().join("none.toml")).unwrap();
             assert!(saved.server.is_some());
+
+            folders_share_a_collection(&laptop, laptop_dir.path(), &phone, phone_dir.path()).await;
             stop(server).await;
         });
     }
