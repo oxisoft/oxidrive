@@ -372,7 +372,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_request_and_response_round_trips() {
+    async fn every_request_round_trips() {
         let requests = [
             Request::Status,
             Request::Sync {
@@ -416,6 +416,10 @@ mod tests {
             );
             assert_eq!(read_line(&bytes).await.unwrap(), request);
         }
+    }
+
+    #[tokio::test]
+    async fn every_response_round_trips() {
         let responses = [
             Response::Done {
                 message: "ok".into(),
