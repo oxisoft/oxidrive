@@ -20,6 +20,7 @@ mod reconcile;
 mod remote;
 mod rotation;
 mod scan;
+mod signup;
 mod traits;
 mod wipe;
 
@@ -45,6 +46,7 @@ pub use reconcile::{FsRules, MassDeleteBrake, Options, reconcile};
 pub use remote::{CollectionKeys, FileMeta, RemoteEntry, RemoteState};
 pub use rotation::{RotatedKeys, RotationError, RotationInput, rotate_keys};
 pub use scan::{ENGINE_DIR, MARKER, Scan, content_hash, is_engine_path, marker_path, scan};
+pub use signup::{FIRST_EPOCH, NewAccount, SignupError, SignupInput, new_account};
 pub use traits::{
     Attested, Clock, DevicesApi, DirEntry, DirList, FileSystem, FsEntry, FsError, HeadAttestApi,
     InboxClaimApi, InboxUploadApi, IndexError, IndexState, IndexStore, IndexTxn, ServerApi,
