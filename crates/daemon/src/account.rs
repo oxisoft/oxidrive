@@ -1,0 +1,206 @@
+//! Account setup against a server (docs/client.md, "Commands"): `oxidrive signup`.
+//!
+//! The account itself is built by core ([`new_account`], sans-I/O); this module carries
+//! its request to the server and keeps this device's secrets in the [`SecretStore`].
+//!
+//! Order matters: the device secrets are saved *before* the server is asked, so an
+//! account the server accepted always has its device key on this device. If the server
+//! refuses (bad invite, offline) the saved secrets are cleared again and nothing is left.
+
+use oxisoft_drive_client::http::{Api, ApiError};
+use oxisoft_drive_core::{SignupError, SignupInput, new_account};
+use oxisoft_drive_crypto::keys::DeviceIdentity;
+use oxisoft_drive_crypto::{CryptoError, CryptoRng};
+use oxisoft_drive_proto::AccountId;
+use zeroize::Zeroizing;
+
+use crate::secrets::{DeviceSecrets, SecretError, SecretStore};
+
+/// A new account, created on the server.
+pub struct SignedUp {
+    /// The account's ID.
+    pub account: AccountId,
+    /// The recovery key's words: shown to the user once, never stored.
+    pub recovery_words: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for SignedUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedUp")
+            .field("account", &self.account)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why the account was not set up.
+#[derive(Debug, thiserror::Error)]
+pub enum AccountError {
+    /// This device already holds an account's secrets.
+    #[error("this device is already signed in")]
+    AlreadySignedIn,
+    /// Core could not build the account (never with valid keys).
+    #[error("can't build the account: {0}")]
+    Build(#[from] SignupError),
+    /// The recovery words could not be written (never for 32 bytes of entropy).
+    #[error("can't write the recovery words: {0}")]
+    Words(CryptoError),
+    /// The server refused or could not be reached.
+    #[error("the server: {0}")]
+    Server(#[from] ApiError),
+    /// The server confirmed a different account than the one sent.
+    #[error("the server confirmed a different account")]
+    Mismatch,
+    /// The secret store failed.
+    #[error(transparent)]
+    Store(#[from] SecretError),
+}
+
+/// What [`signup`] needs besides the server and the store.
+#[derive(Debug, Clone, Copy)]
+pub struct SignupRequest<'a> {
+    /// The admin's one-time invite code.
+    pub invite: &'a str,
+    /// This device's display name (sealed in its certificate).
+    pub device_name: &'a str,
+    /// Now, milliseconds since the Unix epoch.
+    pub now_ms: u64,
+}
+
+/// Creates a new account on `api`'s server around a new identity for this device and
+/// keeps the identity in `store`.
+///
+/// `store` calls may block (the OS keyring); the daemon runs this on its own task.
+///
+/// # Errors
+///
+/// [`AccountError::AlreadySignedIn`] if `store` already holds secrets; else the step that
+/// failed. On any error after the secrets were saved they are cleared again.
+pub async fn signup<R: CryptoRng>(
+    rng: &mut R,
+    api: &Api,
+    store: &dyn SecretStore,
+    request: SignupRequest<'_>,
+) -> Result<SignedUp, AccountError> {
+    if store.load()?.is_some() {
+        return Err(AccountError::AlreadySignedIn);
+    }
+    let device = DeviceIdentity::generate(rng);
+    let new = new_account(
+        rng,
+        &SignupInput {
+            invite: request.invite,
+            device: &device,
+            device_name: request.device_name,
+            now_ms: request.now_ms,
+        },
+    )?;
+    let recovery_words = new.recovery.to_words().map_err(AccountError::Words)?;
+    let account = new.request.account;
+    store.save(&DeviceSecrets {
+        account,
+        identity: device,
+    })?;
+    let confirmed = match api.create_account(&new.request).await {
+        Ok(created) if created.account == account => Ok(()),
+        Ok(_) => Err(AccountError::Mismatch),
+        Err(error) => Err(AccountError::Server(error)),
+    };
+    if let Err(failure) = confirmed {
+        if let Err(clear) = store.clear() {
+            tracing::error!(error = %clear, "can't clear the secrets of a refused signup");
+        }
+        return Err(failure);
+    }
+    tracing::info!("signed up: new account created");
+    Ok(SignedUp {
+        account,
+        recovery_words,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use oxisoft_drive_client::http::{Session, Trust};
+    use oxisoft_drive_proto::api::ErrorCode;
+    use oxisoft_drive_server::Settings;
+    use oxisoft_drive_testkit::ServiceServer;
+    use oxisoft_drive_testkit::http_server::{prepare, start, stop};
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+
+    use super::*;
+    use crate::secrets::MemoryStore;
+
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+    fn request(invite: &str) -> SignupRequest<'_> {
+        SignupRequest {
+            invite,
+            device_name: "laptop",
+            now_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn signup_creates_the_account_and_keeps_a_device_that_signs_in() {
+        let prepared = prepare(1, None, "");
+        let invite = {
+            let admin = ServiceServer::sqlite_at(
+                &prepared.dir.path().join("data"),
+                None,
+                Settings::default(),
+            )
+            .unwrap();
+            admin
+                .run(admin.service().create_invite(DAY_MS, ""))
+                .unwrap()
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let server = start(&prepared).await;
+            let api = Api::new(&prepared.origin, Trust::System).unwrap();
+            let store = MemoryStore::new();
+            let mut rng = ChaCha20Rng::seed_from_u64(113);
+
+            let done = signup(&mut rng, &api, &store, request(&invite))
+                .await
+                .unwrap();
+            assert_eq!(done.recovery_words.split(' ').count(), 24);
+            let kept = store.load().unwrap().expect("secrets kept");
+            assert_eq!(kept.account, done.account);
+
+            // The kept identity signs in; the account lists exactly this device.
+            let (signing, _) = kept.identity.into_parts();
+            let session = Session::new(api.clone(), signing);
+            let token = session.token().await.unwrap();
+            let devices = api.devices(&token).await.unwrap();
+            assert_eq!(devices.certificates.len(), 1);
+
+            // A second signup on this device is refused before the server is asked.
+            assert!(matches!(
+                signup(&mut rng, &api, &store, request(&invite)).await,
+                Err(AccountError::AlreadySignedIn)
+            ));
+            stop(server).await;
+        });
+    }
+
+    #[test]
+    fn a_refused_signup_leaves_no_secrets() {
+        let prepared = prepare(1, None, "");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let server = start(&prepared).await;
+            let api = Api::new(&prepared.origin, Trust::System).unwrap();
+            let store = MemoryStore::new();
+            let mut rng = ChaCha20Rng::seed_from_u64(114);
+            let refused = signup(&mut rng, &api, &store, request("no-such-invite")).await;
+            let Err(AccountError::Server(error)) = refused else {
+                panic!("expected a server refusal, got {refused:?}");
+            };
+            assert_eq!(error.code(), Some(ErrorCode::Forbidden));
+            assert!(store.load().unwrap().is_none(), "secrets cleared again");
+            stop(server).await;
+        });
+    }
+}

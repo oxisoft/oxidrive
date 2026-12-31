@@ -13,6 +13,8 @@ categories.workspace = true
 clap.workspace = true
 # The OS CSPRNG: keystore key and keystore file nonces (DR-116).
 getrandom.workspace = true
+# The HTTP API of the server: account setup and, next, the sync loop (DR-113).
+oxisoft-drive-client.workspace = true
 oxisoft-drive-core.workspace = true
 oxisoft-drive-crypto.workspace = true
 oxisoft-drive-harden.workspace = true
@@ -49,6 +51,8 @@ apple-native-keyring-store.workspace = true
 windows-native-keyring-store.workspace = true
 
 [dev-dependencies]
+# The admin side of a test server: invites (DR-113).
+oxisoft-drive-server.workspace = true
 # The in-memory world: EnginePass over a real engine (DR-134).
 oxisoft-drive-testkit = { path = "../testkit" }
 rand_chacha.workspace = true
