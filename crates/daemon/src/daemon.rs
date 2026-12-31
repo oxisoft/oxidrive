@@ -14,9 +14,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use clap::Parser;
 use oxisoft_drive_client::http::{Api, Trust};
 use oxisoft_drive_proto::PairingCode;
+use tokio::sync::mpsc;
 
 use crate::account::{self, ApproveRequest, Collection, PendingPairing, SignupRequest};
 use crate::config::{Config, ConfigError, Folder, Paths, Server};
+use crate::feeds::{self, Fed};
 use crate::folder::FolderPass;
 use crate::ipc::{self, FolderStatus, Request, Response, Status};
 use crate::logs::{RING_LINES, Ring, Tee};
@@ -158,10 +160,10 @@ impl Daemon {
     fn start_folder(self: &Arc<Self>, folder: Folder) {
         let daemon = Arc::clone(self);
         let path = folder.path.clone();
-        let open = move || {
+        let open = move |triggers| {
             let daemon = Arc::clone(&daemon);
             let folder = folder.clone();
-            async move { daemon.open_pass(&folder).await }
+            async move { daemon.open_pass(&folder, &triggers).await }
         };
         let task = FolderTask::spawn(open, schedule::std_jitter());
         tracing::info!(folder = %path.display(), "folder started");
@@ -170,8 +172,13 @@ impl Daemon {
         }
     }
 
-    /// Opens the engine of `folder` on this signed-in device.
-    async fn open_pass(&self, folder: &Folder) -> Result<FolderPass, String> {
+    /// Opens the engine of `folder` on this signed-in device, woken by its watcher and the
+    /// event socket through `triggers`.
+    async fn open_pass(
+        &self,
+        folder: &Folder,
+        triggers: &mpsc::Sender<Trigger>,
+    ) -> Result<Fed<FolderPass>, String> {
         let server = {
             let config = self.config();
             config.server.clone()
@@ -187,7 +194,8 @@ impl Daemon {
         let keys = account::open_folder(&api, &*store, folder.collection)
             .await
             .map_err(|failure| format!("can't open the collection: {failure}"))?;
-        crate::folder::open_pass(
+        let session = Arc::clone(&keys.session);
+        let pass = crate::folder::open_pass(
             &self.paths,
             &folder.path,
             folder.collection,
@@ -195,7 +203,9 @@ impl Daemon {
             &device_name(),
         )
         .await
-        .map_err(|failure| failure.to_string())
+        .map_err(|failure| failure.to_string())?;
+        let feeds = feeds::start(&folder.path, folder.collection, session, triggers);
+        Ok(Fed::new(pass, feeds))
     }
 
     /// Stops every folder's task, giving running passes their grace to finish.
@@ -1011,6 +1021,23 @@ mod tests {
             panic!("no status");
         };
         assert!(status.folders[0].last_sync.is_some(), "{status:?}");
+
+        // No `oxidrive sync` from here: the phone's watcher wakes its pass, the server's
+        // event socket tells the laptop, and the file arrives on its own.
+        std::fs::write(phone_docs.path().join("reply.txt"), b"hello from the phone").unwrap();
+        let back = docs_path.join("reply.txt");
+        for _ in 0..600 {
+            if std::fs::read(&back).is_ok_and(|bytes| bytes == b"hello from the phone") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if !back.exists() {
+            let l = laptop.handle(Request::Status).await;
+            let p = phone.handle(Request::Status).await;
+            panic!("not pushed back: laptop {l:?} phone {p:?}");
+        }
+        assert_eq!(std::fs::read(&back).unwrap(), b"hello from the phone");
         laptop.stop_folders().await;
         phone.stop_folders().await;
     }

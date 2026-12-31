@@ -31,17 +31,21 @@ pub struct FolderTask {
 
 impl FolderTask {
     /// Spawns the folder's task: `open` builds its [`Pass`] (called again after each
-    /// failure, with backoff), then the scheduler runs it until stopped.
+    /// failure, with backoff), then the scheduler runs it until stopped. `open` gets a
+    /// sender of the folder's triggers for what should wake the pass (its watcher and
+    /// event socket, [`crate::feeds`]).
     pub fn spawn<P, O, F>(open: O, jitter: Jitter) -> Self
     where
         P: Pass + 'static,
-        O: FnMut() -> F + Send + 'static,
+        O: FnMut(mpsc::Sender<Trigger>) -> F + Send + 'static,
         F: Future<Output = Result<P, String>> + Send + 'static,
     {
         let (triggers, trigger_rx) = mpsc::channel(TRIGGER_QUEUE);
         let (view_tx, view) = watch::channel(FolderView::default());
         let (stop, stop_rx) = watch::channel(false);
-        let task = tokio::spawn(supervise(open, trigger_rx, view_tx, stop_rx, jitter));
+        // Weak: a folder still opening must not keep its own trigger channel open.
+        let feed = triggers.downgrade();
+        let task = tokio::spawn(supervise(open, feed, trigger_rx, view_tx, stop_rx, jitter));
         Self {
             triggers,
             view,
@@ -93,13 +97,14 @@ impl FolderTask {
 
 async fn supervise<P, O, F>(
     mut open: O,
+    feed: mpsc::WeakSender<Trigger>,
     mut triggers: mpsc::Receiver<Trigger>,
     view: watch::Sender<FolderView>,
     mut stop: watch::Receiver<bool>,
     mut jitter: Jitter,
 ) where
     P: Pass,
-    O: FnMut() -> F,
+    O: FnMut(mpsc::Sender<Trigger>) -> F,
     F: Future<Output = Result<P, String>>,
 {
     let mut backoff = None;
@@ -107,10 +112,14 @@ async fn supervise<P, O, F>(
         if *stop.borrow() {
             return;
         }
+        // Every sender gone: the folder's handle was dropped, nobody waits for it.
+        let Some(sender) = feed.upgrade() else {
+            return;
+        };
         let opened_at = Instant::now();
         view.send_modify(|v| v.state = FolderState::Syncing);
         let opened = tokio::select! {
-            opened = open() => opened,
+            opened = open(sender) => opened,
             _ = stop.changed() => return,
         };
         match opened {
@@ -193,7 +202,7 @@ mod tests {
         let passes = Arc::new(AtomicUsize::new(0));
         let (o, p) = (Arc::clone(&opens), Arc::clone(&passes));
         let task = FolderTask::spawn(
-            move || {
+            move |_triggers| {
                 let n = o.fetch_add(1, Ordering::SeqCst);
                 let p = Arc::clone(&p);
                 async move {
