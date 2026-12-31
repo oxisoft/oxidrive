@@ -635,3 +635,21 @@ impl StoredRemote {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `restrict` skips a sidecar that doesn't exist yet but reports any other failure to set
+    /// the mode (DR-148): an index left readable by others must not open silently.
+    #[cfg(unix)]
+    #[test]
+    fn restrict_reports_every_failure_but_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(restrict(&dir.path().join("index.sqlite-wal")).is_ok());
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        // A path under a regular file fails with ENOTDIR, not NotFound.
+        assert!(restrict(&file.join("index.sqlite")).is_err());
+    }
+}
