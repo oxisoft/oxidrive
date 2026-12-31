@@ -1,9 +1,10 @@
 //! `oxidrived`: owns the config and this device's secrets, answers the CLI over the local
 //! socket and stops cleanly on SIGTERM / SIGINT (docs/client.md). Account setup (signup,
-//! pair, approve) and adding folders (create or join a collection) run here; the sync loop
-//! per folder plugs into [`Daemon`] next, and until then requests that need it get a clear
-//! error instead of a silent no-op.
+//! pair, approve) and adding folders (create or join a collection) run here, and every
+//! synced folder runs on its own task ([`crate::running`]): opened once the server answers,
+//! then kept in sync by the scheduler.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -16,8 +17,11 @@ use oxisoft_drive_proto::PairingCode;
 
 use crate::account::{self, ApproveRequest, Collection, PendingPairing, SignupRequest};
 use crate::config::{Config, ConfigError, Folder, Paths, Server};
-use crate::ipc::{self, FolderState, FolderStatus, Request, Response, Status};
+use crate::folder::FolderPass;
+use crate::ipc::{self, FolderStatus, Request, Response, Status};
 use crate::logs::{RING_LINES, Ring, Tee};
+use crate::running::FolderTask;
+use crate::schedule::{self, Trigger};
 use crate::secrets::{self, FileStore, KeyringStore, MemoryStore, SecretError, SecretStore};
 use crate::socket::Listener;
 
@@ -32,9 +36,6 @@ pub struct Args {
     #[arg(long, default_value = "info")]
     pub log_level: String,
 }
-
-/// The message for requests the sync loop will answer once it is wired in.
-const NOT_YET: &str = "this oxidrived can't do that yet: the sync loop is still being built";
 
 /// The keystore file of a headless device, in the data directory (docs/client.md).
 pub const KEYSTORE_FILE: &str = "keystore";
@@ -97,8 +98,10 @@ impl Secrets {
 /// The daemon's state, shared by every connection.
 #[derive(Debug)]
 pub struct Daemon {
-    config_path: PathBuf,
+    paths: Paths,
     config: Mutex<Config>,
+    /// The task of every started folder, by path.
+    running: Mutex<HashMap<PathBuf, FolderTask>>,
     logs: Ring,
     secrets: Secrets,
     /// Whether a `pair` is waiting for its approval.
@@ -106,16 +109,18 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Reads the config at `config_path` (a missing file is a fresh device).
+    /// Reads the config at `paths.config` (a missing file is a fresh device). Folders
+    /// start syncing with [`Daemon::start_folders`].
     ///
     /// # Errors
     ///
     /// The config file's [`ConfigError`].
-    pub fn load(config_path: &Path, logs: Ring, secrets: Secrets) -> Result<Self, ConfigError> {
-        let config = Config::load(config_path)?;
+    pub fn load(paths: Paths, logs: Ring, secrets: Secrets) -> Result<Self, ConfigError> {
+        let config = Config::load(&paths.config)?;
         Ok(Self {
-            config_path: config_path.to_owned(),
+            paths,
             config: Mutex::new(config),
+            running: Mutex::new(HashMap::new()),
             logs,
             secrets,
             pairing: Mutex::new(false),
@@ -130,6 +135,120 @@ impl Daemon {
         self.pairing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn running(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, FolderTask>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts the task of every configured folder (on a signed-in device).
+    pub fn start_folders(self: &Arc<Self>) {
+        let folders = {
+            let config = self.config();
+            if config.server.is_none() {
+                return;
+            }
+            config.folders.clone()
+        };
+        for folder in folders {
+            self.start_folder(folder);
+        }
+    }
+
+    /// Starts `folder`'s task: it opens the folder's engine (retrying while that fails) and
+    /// then keeps the folder in sync.
+    fn start_folder(self: &Arc<Self>, folder: Folder) {
+        let daemon = Arc::clone(self);
+        let path = folder.path.clone();
+        let open = move || {
+            let daemon = Arc::clone(&daemon);
+            let folder = folder.clone();
+            async move { daemon.open_pass(&folder).await }
+        };
+        let task = FolderTask::spawn(open, schedule::std_jitter());
+        tracing::info!(folder = %path.display(), "folder started");
+        if let Some(old) = self.running().insert(path, task) {
+            old.signal_stop();
+        }
+    }
+
+    /// Opens the engine of `folder` on this signed-in device.
+    async fn open_pass(&self, folder: &Folder) -> Result<FolderPass, String> {
+        let server = {
+            let config = self.config();
+            config.server.clone()
+        };
+        let server = server.ok_or_else(|| "this device isn't signed in".to_owned())?;
+        let trust = server.pin.map_or(Trust::System, Trust::PinnedKey);
+        let api = Api::new(&server.origin, trust)
+            .map_err(|failure| format!("can't reach {}: {failure}", server.origin))?;
+        let store = self
+            .secrets
+            .store(api.origin())
+            .map_err(|failure| failure.to_string())?;
+        let keys = account::open_folder(&api, &*store, folder.collection)
+            .await
+            .map_err(|failure| format!("can't open the collection: {failure}"))?;
+        crate::folder::open_pass(
+            &self.paths,
+            &folder.path,
+            folder.collection,
+            keys,
+            &device_name(),
+        )
+        .await
+        .map_err(|failure| failure.to_string())
+    }
+
+    /// Stops every folder's task, giving running passes their grace to finish.
+    pub async fn stop_folders(&self) {
+        let tasks: Vec<FolderTask> = self.running().drain().map(|(_, task)| task).collect();
+        for task in &tasks {
+            task.signal_stop();
+        }
+        for task in tasks {
+            task.join().await;
+        }
+    }
+
+    /// Asks `folder` (or every folder) for a pass.
+    fn sync(&self, folder: Option<&Path>, allow_mass_delete: bool) -> Response {
+        let paths: Vec<PathBuf> = {
+            let config = self.config();
+            if let Some(folder) = folder
+                && config.folder(folder).is_none()
+            {
+                return error(format!("{} is not a synced folder", folder.display()));
+            }
+            if config.folders.is_empty() {
+                return error("no folders to sync: add one with `oxidrive folder add <path>`");
+            }
+            config
+                .folders
+                .iter()
+                .map(|f| f.path.clone())
+                .filter(|path| folder.is_none_or(|wanted| wanted == path))
+                .collect()
+        };
+        let running = self.running();
+        let mut started = 0usize;
+        for path in &paths {
+            if running
+                .get(path)
+                .is_some_and(|task| task.trigger(Trigger::Manual { allow_mass_delete }))
+            {
+                started += 1;
+            }
+        }
+        if started == 0 {
+            return error("the folder isn't running: is this device signed in?");
+        }
+        Response::Done {
+            message: format!(
+                "sync started for {started} folder{}",
+                if started == 1 { "" } else { "s" }
+            ),
+        }
+    }
+
     /// Answers one request.
     pub async fn handle(self: &Arc<Self>, request: Request) -> Response {
         match request {
@@ -138,18 +257,10 @@ impl Daemon {
                 lines: self.logs.last(lines.min(RING_LINES)),
             },
             Request::FolderRemove { path } => self.remove_folder(&path),
-            Request::Sync { folder, .. } => {
-                let config = self.config();
-                if let Some(folder) = folder
-                    && config.folder(&folder).is_none()
-                {
-                    return error(format!("{} is not a synced folder", folder.display()));
-                }
-                if config.folders.is_empty() {
-                    return error("no folders to sync: add one with `oxidrive folder add <path>`");
-                }
-                error(NOT_YET)
-            }
+            Request::Sync {
+                folder,
+                allow_mass_delete,
+            } => self.sync(folder.as_deref(), allow_mass_delete),
             Request::FolderAdd { path, name } => self.add_folder(path, name).await,
             Request::Approve { .. } if self.config().server.is_none() => {
                 error("this device isn't signed in: only a signed-in device can approve")
@@ -294,7 +405,7 @@ impl Daemon {
         let mut changed = config.clone();
         let origin = server.origin.clone();
         changed.server = Some(server);
-        if let Err(save) = changed.save(&self.config_path) {
+        if let Err(save) = changed.save(&self.paths.config) {
             tracing::error!(error = %save, "signed in, but can't save the config");
             return Err(error(format!(
                 "signed in, but can't save the config: {save}"
@@ -307,26 +418,32 @@ impl Daemon {
 
     fn status(&self) -> Status {
         let config = self.config();
+        let running = self.running();
         Status {
             server: config.server.as_ref().map(|server| server.origin.clone()),
             connected: false,
             folders: config
                 .folders
                 .iter()
-                .map(|folder| FolderStatus {
-                    path: folder.path.clone(),
-                    collection: crate::config::encode_hex(folder.collection.as_bytes()),
-                    state: FolderState::Idle,
-                    last_sync: None,
-                    confirmed: None,
+                .map(|folder| {
+                    let view = running
+                        .get(&folder.path)
+                        .map_or_else(Default::default, FolderTask::view);
+                    FolderStatus {
+                        path: folder.path.clone(),
+                        collection: crate::config::encode_hex(folder.collection.as_bytes()),
+                        state: view.state,
+                        last_sync: view.last_sync,
+                        confirmed: view.confirmed,
+                    }
                 })
                 .collect(),
         }
     }
 
-    /// Joins the collection named `name`, or creates one named after the folder, and
-    /// remembers the folder. Its sync task starts once the sync loop is wired in.
-    async fn add_folder(&self, path: PathBuf, name: Option<String>) -> Response {
+    /// Joins the collection named `name`, or creates one named after the folder,
+    /// remembers the folder and starts its task.
+    async fn add_folder(self: &Arc<Self>, path: PathBuf, name: Option<String>) -> Response {
         let server = {
             let config = self.config();
             let Some(server) = config.server.clone() else {
@@ -371,16 +488,19 @@ impl Daemon {
             return error(format!("{} is already synced", path.display()));
         }
         let mut changed = config.clone();
-        changed.folders.push(Folder {
+        let folder = Folder {
             path: path.clone(),
             collection,
-        });
-        if let Err(save) = changed.save(&self.config_path) {
+        };
+        changed.folders.push(folder.clone());
+        if let Err(save) = changed.save(&self.paths.config) {
             tracing::error!(error = %save, "can't save the config");
             return error(format!("can't save the config: {save}"));
         }
         *config = changed;
+        drop(config);
         tracing::info!(folder = %path.display(), "folder added");
+        self.start_folder(folder);
         let how = match wanted {
             Collection::Join(name) => format!("joined the collection {name:?}"),
             Collection::Create(name) => format!("created the collection {name:?}"),
@@ -397,11 +517,14 @@ impl Daemon {
         };
         let mut changed = config.clone();
         changed.folders.remove(index);
-        if let Err(save) = changed.save(&self.config_path) {
+        if let Err(save) = changed.save(&self.paths.config) {
             tracing::error!(error = %save, "can't save the config");
             return error(format!("can't save the config: {save}"));
         }
         *config = changed;
+        if let Some(task) = self.running().remove(path) {
+            task.signal_stop();
+        }
         tracing::info!(folder = %path.display(), "folder removed");
         Response::Done {
             message: format!("stopped syncing {}; its files stay", path.display()),
@@ -536,7 +659,8 @@ pub fn main() -> ExitCode {
         }
     };
     let secrets = Secrets::from_env(&paths);
-    let daemon = match Daemon::load(&paths.config, ring, secrets) {
+    let socket = paths.socket.clone();
+    let daemon = match Daemon::load(paths.clone(), ring, secrets) {
         Ok(daemon) => Arc::new(daemon),
         Err(error) => {
             tracing::error!("{error}");
@@ -554,7 +678,7 @@ pub fn main() -> ExitCode {
         }
     };
     runtime.block_on(async {
-        let listener = match Listener::bind(&paths.socket) {
+        let listener = match Listener::bind(&socket) {
             Ok(listener) => listener,
             Err(error) => {
                 tracing::error!("{error}");
@@ -566,7 +690,9 @@ pub fn main() -> ExitCode {
             socket = %paths.socket.display(),
             "oxidrived started"
         );
-        serve(listener, daemon, wait_for_stop()).await;
+        daemon.start_folders();
+        serve(listener, Arc::clone(&daemon), wait_for_stop()).await;
+        daemon.stop_folders().await;
         tracing::info!("oxidrived stopped");
         ExitCode::SUCCESS
     })
@@ -603,6 +729,7 @@ mod tests {
 
     use super::*;
     use crate::config::{Folder, Server};
+    use crate::ipc::FolderState;
     #[cfg(unix)]
     use crate::socket;
 
@@ -610,14 +737,23 @@ mod tests {
         Secrets::Memory(Arc::new(MemoryStore::new()))
     }
 
+    fn paths_at(config: PathBuf) -> Paths {
+        let dir = config.parent().unwrap().to_owned();
+        Paths {
+            config,
+            data: dir.join("data"),
+            socket: dir.join("daemon.sock"),
+        }
+    }
+
     fn daemon_with(dir: &Path, config: &Config) -> Arc<Daemon> {
         let path = dir.join("client.toml");
         config.save(&path).unwrap();
-        Arc::new(Daemon::load(&path, Ring::with_capacity(10), memory()).unwrap())
+        Arc::new(Daemon::load(paths_at(path), Ring::with_capacity(10), memory()).unwrap())
     }
 
     fn fresh(dir: &Path) -> Arc<Daemon> {
-        Arc::new(Daemon::load(&dir.join("none.toml"), Ring::default(), memory()).unwrap())
+        Arc::new(Daemon::load(paths_at(dir.join("none.toml")), Ring::default(), memory()).unwrap())
     }
 
     fn signed_in(folders: &[&str]) -> Config {
@@ -698,7 +834,7 @@ mod tests {
     async fn a_failed_save_keeps_the_folder() {
         let dir = tempfile::tempdir().unwrap();
         let mut daemon = daemon_with(dir.path(), &signed_in(&[A]));
-        Arc::get_mut(&mut daemon).unwrap().config_path =
+        Arc::get_mut(&mut daemon).unwrap().paths.config =
             dir.path().join("missing").join("deeper").join("x.toml");
         std::fs::write(dir.path().join("missing"), b"a file, not a dir").unwrap();
         let failed = message(
@@ -768,7 +904,8 @@ mod tests {
             allow_mass_delete: false,
         };
         assert!(message(daemon.handle(sync_other).await).contains("not a synced folder"));
-        assert_eq!(message(daemon.handle(sync_all).await), NOT_YET);
+        // Configured but never started (the test doesn't start folders).
+        assert!(message(daemon.handle(sync_all).await).contains("isn't running"));
         let new_folder = Request::FolderAdd {
             path: B.into(),
             name: None,
@@ -790,7 +927,8 @@ mod tests {
         for n in 0..4 {
             ring.push(format!("l{n}"));
         }
-        let daemon = Arc::new(Daemon::load(&dir.path().join("none.toml"), ring, memory()).unwrap());
+        let daemon =
+            Arc::new(Daemon::load(paths_at(dir.path().join("none.toml")), ring, memory()).unwrap());
         assert_eq!(
             daemon.handle(Request::Logs { lines: 2 }).await,
             Response::Logs {
@@ -840,6 +978,41 @@ mod tests {
             phone_saved.folders[0].collection
         );
         assert_eq!(phone_saved.folders[0].path, phone_docs.path());
+
+        // Both folders run: a file written on the laptop reaches the phone.
+        std::fs::write(docs_path.join("note.txt"), b"hello from the laptop").unwrap();
+        let synced = phone_docs.path().join("note.txt");
+        for round in 0..300 {
+            if std::fs::read(&synced).is_ok_and(|bytes| bytes == b"hello from the laptop") {
+                break;
+            }
+            // Every 2 s: each pass signs in, and the server limits sign-ins.
+            if round % 20 != 19 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+            for daemon in [laptop, phone] {
+                let _ = daemon
+                    .handle(Request::Sync {
+                        folder: None,
+                        allow_mass_delete: false,
+                    })
+                    .await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if !synced.exists() {
+            let l = laptop.handle(Request::Status).await;
+            let p = phone.handle(Request::Status).await;
+            panic!("not synced: laptop {l:?} phone {p:?}");
+        }
+        assert_eq!(std::fs::read(&synced).unwrap(), b"hello from the laptop");
+        let Response::Status(status) = phone.handle(Request::Status).await else {
+            panic!("no status");
+        };
+        assert!(status.folders[0].last_sync.is_some(), "{status:?}");
+        laptop.stop_folders().await;
+        phone.stop_folders().await;
     }
 
     #[test]

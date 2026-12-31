@@ -40,6 +40,9 @@ pub type FolderPass = EnginePass<OsFs, HttpServer, SqliteIndex, SystemClock, OsR
 /// Why a folder's engine couldn't be opened.
 #[derive(Debug, thiserror::Error)]
 pub enum FolderError {
+    /// The data directory (indexes) can't be created.
+    #[error("the data directory can't be created: {0}")]
+    DataDir(std::io::Error),
     /// The folder can't be opened (missing, not a directory, no access).
     #[error("the folder can't be opened: {0}")]
     Folder(FsError),
@@ -133,6 +136,7 @@ pub async fn open_pass(
 ) -> Result<FolderPass, FolderError> {
     let server = HttpServer::new(std::sync::Arc::clone(&keys.session));
     let fs = OsFs::open(root).map_err(FolderError::Folder)?;
+    std::fs::create_dir_all(&paths.data).map_err(FolderError::DataDir)?;
     let index = SqliteIndex::open(&paths.index(&collection))
         .await
         .map_err(FolderError::Index)?;

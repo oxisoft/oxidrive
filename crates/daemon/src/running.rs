@@ -1,0 +1,258 @@
+//! One task per synced folder: opens the folder's engine, retrying with backoff while that
+//! fails (offline at boot, server down), then drives it with [`schedule::run_folder`]. The
+//! daemon keeps a [`FolderTask`] per folder to trigger passes, read the folder's view for
+//! `oxidrive status` and stop it.
+
+use std::future::Future;
+use std::time::Duration;
+
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+use crate::ipc::FolderState;
+use crate::schedule::{self, FolderView, Jitter, Pass, SHUTDOWN_GRACE, Trigger};
+
+/// How many triggers wait for a folder; more are dropped (one pass covers them all).
+pub const TRIGGER_QUEUE: usize = 16;
+
+/// A running folder.
+#[derive(Debug)]
+pub struct FolderTask {
+    triggers: mpsc::Sender<Trigger>,
+    view: watch::Receiver<FolderView>,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl FolderTask {
+    /// Spawns the folder's task: `open` builds its [`Pass`] (called again after each
+    /// failure, with backoff), then the scheduler runs it until stopped.
+    pub fn spawn<P, O, F>(open: O, jitter: Jitter) -> Self
+    where
+        P: Pass + 'static,
+        O: FnMut() -> F + Send + 'static,
+        F: Future<Output = Result<P, String>> + Send + 'static,
+    {
+        let (triggers, trigger_rx) = mpsc::channel(TRIGGER_QUEUE);
+        let (view_tx, view) = watch::channel(FolderView::default());
+        let (stop, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(open, trigger_rx, view_tx, stop_rx, jitter));
+        Self {
+            triggers,
+            view,
+            stop,
+            task,
+        }
+    }
+
+    /// What the folder is doing now.
+    #[must_use]
+    pub fn view(&self) -> FolderView {
+        self.view.borrow().clone()
+    }
+
+    #[must_use = "false means the folder's task has ended"]
+    /// Asks for a pass; `false` once the task has ended. A full queue already holds a
+    /// pending pass, so the trigger is dropped then.
+    pub fn trigger(&self, trigger: Trigger) -> bool {
+        !matches!(
+            self.triggers.try_send(trigger),
+            Err(mpsc::error::TrySendError::Closed(_))
+        )
+    }
+
+    /// Tells the task to stop without waiting for it: a running pass gets
+    /// [`SHUTDOWN_GRACE`] to finish on its own.
+    pub fn signal_stop(&self) {
+        let _ = self.stop.send(true);
+    }
+
+    /// Stops the task and waits for it (at most a little longer than the grace a running
+    /// pass gets).
+    pub async fn stop(self) {
+        self.signal_stop();
+        self.join().await;
+    }
+
+    /// Waits for a task told to stop.
+    pub async fn join(self) {
+        let mut task = self.task;
+        if tokio::time::timeout(SHUTDOWN_GRACE + Duration::from_secs(1), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+        }
+    }
+}
+
+async fn supervise<P, O, F>(
+    mut open: O,
+    mut triggers: mpsc::Receiver<Trigger>,
+    view: watch::Sender<FolderView>,
+    mut stop: watch::Receiver<bool>,
+    mut jitter: Jitter,
+) where
+    P: Pass,
+    O: FnMut() -> F,
+    F: Future<Output = Result<P, String>>,
+{
+    let mut backoff = None;
+    let pass = loop {
+        if *stop.borrow() {
+            return;
+        }
+        view.send_modify(|v| v.state = FolderState::Syncing);
+        let opened = tokio::select! {
+            opened = open() => opened,
+            _ = stop.changed() => return,
+        };
+        match opened {
+            Ok(pass) => break pass,
+            Err(error) => {
+                let delay = schedule::next_backoff(backoff);
+                backoff = Some(delay);
+                let delay = jitter(delay);
+                tracing::warn!(%error, retry_in_s = delay.as_secs(), "can't open the folder");
+                view.send_modify(|v| {
+                    v.state = FolderState::Retrying {
+                        in_secs: delay.as_secs(),
+                        error,
+                    };
+                });
+                // A trigger (e.g. `oxidrive sync`) tries again at once; the first pass
+                // after opening runs anyway, so the trigger itself is not kept.
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    trigger = triggers.recv() => if trigger.is_none() {
+                        // Nobody can trigger any more: the timer alone retries.
+                        tokio::select! {
+                            () = tokio::time::sleep(delay) => {}
+                            _ = stop.changed() => return,
+                        }
+                    },
+                    _ = stop.changed() => return,
+                }
+            }
+        }
+    };
+    tracing::info!("folder opened");
+    schedule::run_folder(pass, triggers, view, stop, jitter).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::schedule::PassOutcome;
+
+    struct Counting(Arc<AtomicUsize>);
+
+    impl Pass for Counting {
+        fn run(&mut self, _allow_mass_delete: bool) -> impl Future<Output = PassOutcome> + Send {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(PassOutcome::Synced)
+        }
+    }
+
+    fn no_jitter() -> Jitter {
+        Box::new(|delay| delay)
+    }
+
+    /// A task whose `open` fails `failures` times; returns it, the open count and the
+    /// pass count.
+    fn task(failures: usize) -> (FolderTask, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let passes = Arc::new(AtomicUsize::new(0));
+        let (o, p) = (Arc::clone(&opens), Arc::clone(&passes));
+        let task = FolderTask::spawn(
+            move || {
+                let n = o.fetch_add(1, Ordering::SeqCst);
+                let p = Arc::clone(&p);
+                async move {
+                    if n < failures {
+                        Err(format!("offline {n}"))
+                    } else {
+                        Ok(Counting(p))
+                    }
+                }
+            },
+            no_jitter(),
+        );
+        (task, opens, passes)
+    }
+
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_open_retries_with_backoff_then_syncs() {
+        let (task, opens, passes) = task(2);
+        settle().await;
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            task.view().state,
+            FolderState::Retrying {
+                in_secs: schedule::next_backoff(None).as_secs(),
+                error: "offline 0".into(),
+            }
+        );
+        // The first retry comes after the shortest backoff, the second after double that.
+        tokio::time::sleep(schedule::next_backoff(None)).await;
+        settle().await;
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            task.view().state,
+            FolderState::Retrying { ref error, .. } if error == "offline 1"
+        ));
+        tokio::time::sleep(schedule::next_backoff(Some(schedule::next_backoff(None)))).await;
+        settle().await;
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
+        // Opened: the first pass runs at once.
+        assert_eq!(passes.load(Ordering::SeqCst), 1);
+        assert_eq!(task.view().state, FolderState::Idle);
+        assert!(task.view().last_sync.is_some());
+        task.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trigger_retries_the_open_at_once() {
+        let (task, opens, passes) = task(1);
+        settle().await;
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert!(task.trigger(Trigger::Manual {
+            allow_mass_delete: false
+        }));
+        settle().await;
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert_eq!(passes.load(Ordering::SeqCst), 1);
+        // Running: a manual trigger runs one more pass.
+        assert!(task.trigger(Trigger::Manual {
+            allow_mass_delete: false
+        }));
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 2);
+        task.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_ends_the_task_while_it_waits_to_retry() {
+        let (task, opens, passes) = task(usize::MAX);
+        settle().await;
+        let view = task.view.clone();
+        let triggers = task.triggers.clone();
+        let before = tokio::time::Instant::now();
+        task.stop().await;
+        // No backoff wait: the stop ends the task at once.
+        assert_eq!(tokio::time::Instant::now(), before);
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(passes.load(Ordering::SeqCst), 0);
+        assert!(matches!(view.borrow().state, FolderState::Retrying { .. }));
+        assert!(triggers.is_closed());
+    }
+}
