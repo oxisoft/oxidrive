@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  oxidrive daemon, launchd user agent (DR-113). Install:
+    sed "s|HOME_DIR|$HOME|g" io.oxisoft.oxidrived.plist > ~/Library/LaunchAgents/io.oxisoft.oxidrived.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.oxisoft.oxidrived.plist
+  Stop and remove:
+    launchctl bootout gui/$(id -u)/io.oxisoft.oxidrived
+  The binary is expected at ~/.cargo/bin/oxidrived (cargo install); adjust the path if not.
+  launchd sends SIGTERM on bootout and logout; oxidrived stops its folders and exits 0.
+  Logs: oxidrive logs, or the files below.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.oxisoft.oxidrived</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>HOME_DIR/.cargo/bin/oxidrived</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Restart after a crash, not after a clean exit. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>Umask</key>
+  <integer>63</integer>
+  <!-- No core dumps: the daemon turns them off itself too (crates/harden). -->
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>HOME_DIR/Library/Logs/oxidrived.log</string>
+  <key>StandardErrorPath</key>
+  <string>HOME_DIR/Library/Logs/oxidrived.log</string>
+</dict>
+</plist>
