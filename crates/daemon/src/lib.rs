@@ -7,6 +7,7 @@ pub mod account;
 pub mod cli;
 pub mod config;
 pub mod daemon;
+pub mod folder;
 pub mod ipc;
 pub mod logs;
 pub mod pass;
