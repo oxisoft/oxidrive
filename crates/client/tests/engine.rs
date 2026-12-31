@@ -65,7 +65,7 @@ async fn engine(prepared: &Prepared, number: usize, folder: &Path, index: &Path)
         .collect();
     let config = EngineConfig {
         collection: COLLECTION,
-        signing_key: device_key(number),
+        signing_key: device_key(number).into(),
         // Every device unwraps the same collection key; a seeded RNG stands in for that.
         keys: CollectionKeys::new(CollectionKey::generate(
             &mut ChaCha20Rng::from_seed([77; 32]),

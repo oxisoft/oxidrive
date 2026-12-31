@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use oxisoft_drive_chunking::{
     ChunkKeys, ChunkParams, Chunker, object_epoch, open_chunk, seal_chunk,
@@ -63,8 +64,8 @@ pub type ConflictTag = Box<dyn Fn(u64) -> String + Send + Sync>;
 pub struct EngineConfig {
     /// The collection this folder syncs.
     pub collection: CollectionId,
-    /// This device's signing key (commits).
-    pub signing_key: SigningKey,
+    /// This device's signing key (commits), shared with its server session.
+    pub signing_key: Arc<SigningKey>,
     /// The collection's keys.
     pub keys: CollectionKeys,
     /// Devices whose commits are trusted, by ID.

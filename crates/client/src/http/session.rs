@@ -43,7 +43,7 @@ pub enum Scope {
 /// A device's session with one server.
 pub struct Session {
     api: Api,
-    key: SigningKey,
+    key: Arc<SigningKey>,
     device: DeviceId,
     scope: Scope,
     token: Mutex<Option<Token>>,
@@ -61,8 +61,10 @@ impl std::fmt::Debug for Session {
 
 impl Session {
     /// The session of the device whose signing key is `key`; it signs in when first needed.
+    /// The key is shared (`Arc`) with the device's sync engines, never copied.
     #[must_use]
-    pub fn new(api: Api, key: SigningKey) -> Arc<Self> {
+    pub fn new(api: Api, key: impl Into<Arc<SigningKey>>) -> Arc<Self> {
+        let key = key.into();
         let device = DeviceId::from_key(&key.verifying_key());
         Arc::new(Self {
             api,
@@ -79,7 +81,7 @@ impl Session {
     pub fn inbox(api: Api, device: DeviceId, inbox_key: SigningKey) -> Arc<Self> {
         Arc::new(Self {
             api,
-            key: inbox_key,
+            key: Arc::new(inbox_key),
             device,
             scope: Scope::Inbox,
             token: Mutex::new(None),
