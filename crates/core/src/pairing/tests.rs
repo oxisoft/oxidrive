@@ -229,6 +229,91 @@ fn the_new_device_refuses_forged_or_foreign_approvals() {
     );
 }
 
+/// An approval whose certificate is for `keys`, signed by the account (so only the key check
+/// can refuse it).
+fn with_certificate(
+    w: &World,
+    approval: &PairingApproval,
+    keys: (VerifyingKey, oxisoft_drive_crypto::kem::KemPublicKey),
+) -> PairingApproval {
+    let mut rng = w.rng.clone();
+    let certificate = DeviceCertificate::new(
+        w.new.request.account,
+        keys,
+        "phone",
+        &w.new.account_key.meta(),
+        &mut rng,
+        NOW,
+    )
+    .unwrap();
+    let mut approval = approval.clone();
+    approval.certificate = Signed::sign(w.new.signing_key.signing_key(), &certificate);
+    approval
+}
+
+#[test]
+fn a_certificate_must_carry_both_of_this_devices_keys() {
+    // Each key on its own: one matching key is not enough (DR-151 mutant).
+    let w = world(6);
+    let request = pairing_request(&w.joiner);
+    let mut rng = w.rng.clone();
+    let approved = approve(&mut rng, &input(&w, &request)).unwrap();
+    let stranger = DeviceIdentity::generate(&mut rng);
+    let other_kem = with_certificate(
+        &w,
+        &approved.approval,
+        (w.joiner.verifying_key(), stranger.kem_public_key()),
+    );
+    assert_eq!(
+        accept_approval(&w.joiner, &w.secret, &other_kem).unwrap_err(),
+        PairingError::Certificate("other keys".into())
+    );
+    let other_signer = with_certificate(
+        &w,
+        &approved.approval,
+        (stranger.verifying_key(), w.joiner.kem_public_key()),
+    );
+    assert_eq!(
+        accept_approval(&w.joiner, &w.secret, &other_signer).unwrap_err(),
+        PairingError::Certificate("other keys".into())
+    );
+}
+
+#[test]
+fn every_envelope_field_is_checked_even_when_it_opens() {
+    // The account key re-wrapped to this device under the changed envelope's own AAD, so the
+    // unwrap succeeds: each field check must refuse it on its own (DR-151 mutants).
+    let w = world(7);
+    let request = pairing_request(&w.joiner);
+    let mut rng = w.rng.clone();
+    let approved = approve(&mut rng, &input(&w, &request)).unwrap();
+    let stranger = DeviceIdentity::generate(&mut rng);
+    for change in 0..3 {
+        let mut approval = approved.approval.clone();
+        let envelope = &mut approval.envelopes[0];
+        match change {
+            0 => envelope.kind = EnvelopeKind::AccountKeyToRecovery,
+            1 => envelope.device = Some(DeviceId::from_key(&stranger.verifying_key())),
+            _ => {
+                envelope.collection = Some(oxisoft_drive_proto::CollectionId::from_bytes([3; 16]));
+            }
+        }
+        envelope.wrapped = wrap_to(
+            &mut rng,
+            &w.joiner.kem_public_key(),
+            WrapContext::AccountKeyToDevice,
+            &envelope.aad(approval.account),
+            &w.new.account_key,
+        )
+        .unwrap();
+        assert_eq!(
+            accept_approval(&w.joiner, &w.secret, &approval).unwrap_err(),
+            PairingError::Envelope,
+            "change {change}"
+        );
+    }
+}
+
 #[test]
 fn older_epochs_are_all_sent_and_the_newest_seals_the_name() {
     let mut w = world(5);

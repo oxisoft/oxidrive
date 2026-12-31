@@ -1311,7 +1311,7 @@ version = "6.11.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.zbus-secret-service-keyring-store]]
-version = "2.1.0"
+version = "2.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.zbus_macros]]

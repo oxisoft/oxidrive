@@ -65,7 +65,8 @@ apple-native-keyring-store = { version = "1.0.3", default-features = false, feat
 ] }
 windows-native-keyring-store = "1.1.0"
 # Secret Service over zbus (pure Rust, no libdbus); its session transport crypto in Rust.
-zbus-secret-service-keyring-store = { version = "2.1.0", default-features = false, features = [
+# 2.0.0: 2.1.0 was yanked (tokio session hang, upstream #54/#55) (DR-151).
+zbus-secret-service-keyring-store = { version = "2.0.0", default-features = false, features = [
   "crypto-rust",
   "rt-default",
 ] }
