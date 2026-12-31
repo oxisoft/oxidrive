@@ -14,7 +14,7 @@ fn the_server_starts_listens_and_stops_with_0() {
     let mut server = ServerProcess::start().unwrap();
     assert!(server.addr().ip().is_loopback());
     assert_eq!(server.url(), format!("http://{}", server.addr()));
-    assert_eq!(server.origin(), "https://drive.example.com");
+    assert_eq!(server.origin(), server.url());
     assert!(server.dir().join("server.toml").is_file());
     TcpStream::connect(server.addr()).unwrap();
     assert_eq!(server.stop().unwrap().code(), Some(0));

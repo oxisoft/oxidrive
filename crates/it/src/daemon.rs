@@ -1,5 +1,9 @@
 //! `oxidrived` with its own config, data and socket in a temporary directory, and the
 //! `oxidrive` CLI pointed at it.
+//!
+//! Each device is headless: its secrets live in the sealed keystore file (the key file made
+//! by `oxidrive keystore init` before the first start), never in the OS keyring, so tests
+//! run the same on a CI runner without a keyring and never touch the developer's own.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -7,6 +11,7 @@ use std::process::{Command, ExitStatus, Output};
 use std::time::{Duration, Instant};
 
 use oxisoft_drive_daemon::config::{CONFIG_VAR, Paths};
+use oxisoft_drive_daemon::secrets::KEY_FILE_VAR;
 use tempfile::TempDir;
 
 use crate::READY_TIMEOUT;
@@ -35,8 +40,8 @@ fn temp_dir() -> std::io::Result<TempDir> {
 }
 
 impl DaemonProcess {
-    /// Starts `oxidrived` as a fresh device (no config file yet) and waits until
-    /// `oxidrive status` answers over its socket.
+    /// Starts `oxidrived` as a fresh device (no config file yet, a new keystore key file)
+    /// and waits until `oxidrive status` answers over its socket.
     ///
     /// # Errors
     ///
@@ -51,6 +56,7 @@ impl DaemonProcess {
             ("XDG_CONFIG_HOME", dir.path().join("config").into()),
             ("XDG_DATA_HOME", dir.path().join("data").into()),
             ("XDG_RUNTIME_DIR", dir.path().join("run").into()),
+            (KEY_FILE_VAR, dir.path().join("keystore.key").into()),
         ];
         let lookup = |name: &str| {
             env.iter()
@@ -58,10 +64,18 @@ impl DaemonProcess {
                 .map(|(_, value)| value.clone())
         };
         let paths = Paths::resolve(None, lookup).map_err(std::io::Error::other)?;
-        let mut command = Command::new(binary(DAEMON)?);
-        command.env_remove(CONFIG_VAR).envs(env.iter().cloned());
+        let init = cli_command(&env, dir.path())?
+            .args(["keystore", "init"])
+            .output()?;
+        if !init.status.success() {
+            return Err(std::io::Error::other(format!(
+                "oxidrive keystore init: {}: {}",
+                init.status,
+                String::from_utf8_lossy(&init.stderr)
+            )));
+        }
         let mut daemon = Self {
-            process: Guard::spawn(&mut command)?,
+            process: spawn(&env)?,
             paths,
             env,
             dir,
@@ -103,12 +117,7 @@ impl DaemonProcess {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
-        Command::new(binary(CLI)?)
-            .env_remove(CONFIG_VAR)
-            .envs(self.env.iter().cloned())
-            .current_dir(self.dir.path())
-            .args(args)
-            .output()
+        cli_command(&self.env, self.dir.path())?.args(args).output()
     }
 
     /// `oxidrive status`.
@@ -161,4 +170,39 @@ impl DaemonProcess {
     pub fn stop(&mut self) -> std::io::Result<ExitStatus> {
         self.process.terminate(READY_TIMEOUT)
     }
+
+    /// Starts the daemon again on the same directory (config, keys, index and folders kept)
+    /// after [`Self::stop`], and waits until it answers.
+    ///
+    /// # Errors
+    ///
+    /// It is still running, or the start failed.
+    pub fn restart(&mut self) -> std::io::Result<()> {
+        if self.process.running() {
+            return Err(std::io::Error::other(
+                "oxidrived is still running: stop it first",
+            ));
+        }
+        self.process = spawn(&self.env)?;
+        self.wait_ready()
+    }
+}
+
+/// `oxidrived` with the device's environment.
+fn spawn(env: &[(&'static str, OsString)]) -> std::io::Result<Guard> {
+    Guard::spawn(
+        Command::new(binary(DAEMON)?)
+            .env_remove(CONFIG_VAR)
+            .envs(env.iter().cloned()),
+    )
+}
+
+/// `oxidrive` with the device's environment, run in its directory.
+fn cli_command(env: &[(&'static str, OsString)], dir: &Path) -> std::io::Result<Command> {
+    let mut command = Command::new(binary(CLI)?);
+    command
+        .env_remove(CONFIG_VAR)
+        .envs(env.iter().cloned())
+        .current_dir(dir);
+    Ok(command)
 }
