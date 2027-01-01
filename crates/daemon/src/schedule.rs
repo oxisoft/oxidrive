@@ -24,10 +24,12 @@
 //!   the user resumes, the periodic passes keep the status current. Warned once per episode.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{mpsc, watch};
+use oxisoft_drive_proto::NodeId;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::ipc::{FolderState, FullStorage, HaltAlarm};
@@ -85,6 +87,29 @@ pub trait Pass: Send {
     fn listing(&self) -> Option<Arc<oxisoft_drive_core::RemoteState>> {
         None
     }
+
+    /// Writes the content of file `node` (last synced version) to the new file `target`
+    /// without touching the synced folder (DR-125: `oxidrive get`); the number of bytes
+    /// written, or why not, for the user.
+    fn export(
+        &mut self,
+        node: NodeId,
+        target: PathBuf,
+    ) -> impl Future<Output = Result<u64, String>> + Send {
+        let _ = (node, target);
+        async { Err("this folder can't export files".to_owned()) }
+    }
+}
+
+/// One export ([`Pass::export`]) a folder's task runs between passes, never during one.
+#[derive(Debug)]
+pub struct Export {
+    /// The file.
+    pub node: NodeId,
+    /// The new local file to write.
+    pub target: PathBuf,
+    /// Gets the result.
+    pub reply: oneshot::Sender<Result<u64, String>>,
 }
 
 /// Why a folder should sync.
@@ -244,6 +269,7 @@ impl Plan {
 pub async fn run_folder<P: Pass>(
     mut pass: P,
     mut triggers: mpsc::Receiver<Trigger>,
+    mut exports: mpsc::Receiver<Export>,
     view: watch::Sender<FolderView>,
     mut stop: watch::Receiver<bool>,
     mut jitter: Jitter,
@@ -258,6 +284,7 @@ pub async fn run_folder<P: Pass>(
         full: None,
     };
     let mut triggers_open = true;
+    let mut exports_open = true;
     loop {
         if *stop.borrow() {
             return;
@@ -271,6 +298,23 @@ pub async fn run_folder<P: Pass>(
                     match trigger {
                         Some(trigger) => plan.apply(trigger),
                         None => triggers_open = false,
+                    }
+                    continue;
+                }
+                export = exports.recv(), if exports_open => {
+                    let Some(Export { node, target, reply }) = export else {
+                        exports_open = false;
+                        continue;
+                    };
+                    // Between passes only: the engine is never shared. A stop drops the
+                    // export (its temporary file goes with it).
+                    let run = pass.export(node, target);
+                    tokio::pin!(run);
+                    tokio::select! {
+                        result = &mut run => {
+                            let _ = reply.send(result);
+                        }
+                        _ = stop.changed() => return,
                     }
                     continue;
                 }
@@ -473,9 +517,12 @@ mod tests {
         let (view_tx, view) = watch::channel(FolderView::default());
         let (stop, stop_rx) = watch::channel(false);
         let start = Instant::now();
+        // No exports here: the closed channel must not disturb the scheduling.
+        let (_, exports_rx) = mpsc::channel(1);
         let task = tokio::spawn(run_folder(
             fake.clone(),
             rx,
+            exports_rx,
             view_tx,
             stop_rx,
             Box::new(|d| d),

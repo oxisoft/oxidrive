@@ -4,17 +4,22 @@
 //! `oxidrive status` and stop it.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, watch};
+use oxisoft_drive_proto::NodeId;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
 use crate::ipc::FolderState;
-use crate::schedule::{self, FolderView, Jitter, Pass, SHUTDOWN_GRACE, Trigger};
+use crate::schedule::{self, Export, FolderView, Jitter, Pass, SHUTDOWN_GRACE, Trigger};
 
 /// How many triggers wait for a folder; more are dropped (one pass covers them all).
 pub const TRIGGER_QUEUE: usize = 16;
+
+/// How many exports (`oxidrive get`) may wait for a folder; more wait for room.
+pub const EXPORT_QUEUE: usize = 4;
 
 /// While a folder can't open, the shortest time between two opens, even when
 /// `oxidrive sync` asks for one sooner (each open signs in).
@@ -24,6 +29,7 @@ pub const OPEN_RETRY_FLOOR: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 pub struct FolderTask {
     triggers: mpsc::Sender<Trigger>,
+    exports: mpsc::Sender<Export>,
     view: watch::Receiver<FolderView>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
@@ -41,13 +47,17 @@ impl FolderTask {
         F: Future<Output = Result<P, String>> + Send + 'static,
     {
         let (triggers, trigger_rx) = mpsc::channel(TRIGGER_QUEUE);
+        let (exports, export_rx) = mpsc::channel(EXPORT_QUEUE);
         let (view_tx, view) = watch::channel(FolderView::default());
         let (stop, stop_rx) = watch::channel(false);
         // Weak: a folder still opening must not keep its own trigger channel open.
         let feed = triggers.downgrade();
-        let task = tokio::spawn(supervise(open, feed, trigger_rx, view_tx, stop_rx, jitter));
+        let task = tokio::spawn(supervise(
+            open, feed, trigger_rx, export_rx, view_tx, stop_rx, jitter,
+        ));
         Self {
             triggers,
+            exports,
             view,
             stop,
             task,
@@ -68,6 +78,34 @@ impl FolderTask {
             self.triggers.try_send(trigger),
             Err(mpsc::error::TrySendError::Closed(_))
         )
+    }
+
+    /// Writes file `node` of the folder's collection to the new local file `target`, between
+    /// two passes ([`Pass::export`]); the bytes written, or why not.
+    ///
+    /// # Errors
+    /// What the export reports, or that the folder stopped.
+    /// The future owns what it needs, so the caller may drop its handle (and any lock on
+    /// it) before awaiting.
+    pub fn export(
+        &self,
+        node: NodeId,
+        target: PathBuf,
+    ) -> impl Future<Output = Result<u64, String>> + Send + use<> {
+        let exports = self.exports.clone();
+        async move {
+            let stopped = || "the folder stopped before the file was saved".to_owned();
+            let (reply, result) = oneshot::channel();
+            exports
+                .send(Export {
+                    node,
+                    target,
+                    reply,
+                })
+                .await
+                .map_err(|_| stopped())?;
+            result.await.map_err(|_| stopped())?
+        }
     }
 
     /// Tells the task to stop without waiting for it: a running pass gets
@@ -99,6 +137,7 @@ async fn supervise<P, O, F>(
     mut open: O,
     feed: mpsc::WeakSender<Trigger>,
     mut triggers: mpsc::Receiver<Trigger>,
+    exports: mpsc::Receiver<Export>,
     view: watch::Sender<FolderView>,
     mut stop: watch::Receiver<bool>,
     mut jitter: Jitter,
@@ -142,7 +181,7 @@ async fn supervise<P, O, F>(
         }
     };
     tracing::info!("folder opened");
-    schedule::run_folder(pass, triggers, view, stop, jitter).await;
+    schedule::run_folder(pass, triggers, exports, view, stop, jitter).await;
 }
 
 /// Waits out a failed open's backoff `delay`; `true` = stop. `oxidrive sync` and a

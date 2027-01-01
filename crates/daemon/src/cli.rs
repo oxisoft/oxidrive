@@ -116,6 +116,16 @@ pub enum Command {
         /// The path inside its collection.
         path: String,
     },
+    /// Saves a file of a synced folder's collection (its last synced version) as a new local
+    /// file, without touching the synced folder; never replaces an existing file.
+    Get {
+        /// The synced folder.
+        folder: PathBuf,
+        /// The file's path inside its collection, like `/Photos/a.jpg`.
+        path: String,
+        /// The new local file.
+        local: PathBuf,
+    },
 }
 
 /// The keystore commands.
@@ -199,6 +209,15 @@ impl Command {
                 folder: absolute(folder),
                 path: path.clone(),
                 keep: matches!(self, Self::Pin { .. }),
+            },
+            Self::Get {
+                folder,
+                path,
+                local,
+            } => Request::Download {
+                folder: absolute(folder),
+                path: path.clone(),
+                local: absolute(local),
             },
             Self::Keystore(_) => return None,
         })
@@ -642,6 +661,14 @@ mod tests {
                 folder: PathBuf::from("/home/me/Docs"),
                 path: "/".to_owned(),
                 keep: false,
+            }
+        );
+        assert_eq!(
+            request(&["get", "Docs", "/a.txt", "a-copy.txt"]),
+            Request::Download {
+                folder: PathBuf::from("/home/me/Docs"),
+                path: "/a.txt".to_owned(),
+                local: PathBuf::from("/home/me/a-copy.txt"),
             }
         );
     }

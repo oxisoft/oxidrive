@@ -5,13 +5,16 @@
 //! daemon and on the testkit doubles in tests. [`outcome`] maps what the engine reports to
 //! what the scheduler and `oxidrive status` need (docs/client.md, "Sync loop").
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use oxisoft_drive_core::{
-    Clock, Engine, EngineError, FileSystem, HeadAttestApi, HeadsReport, IndexStore, Pause,
+    Clock, Engine, EngineError, FileSystem, FsError, HeadAttestApi, HeadsReport, IndexStore, Pause,
     RemoteState, SyncReport,
 };
 use oxisoft_drive_crypto::CryptoRng;
+use oxisoft_drive_proto::NodeId;
 
 use crate::schedule::{Pass, PassOutcome};
 
@@ -177,6 +180,106 @@ where
 
     fn listing(&self) -> Option<Arc<RemoteState>> {
         Some(Arc::clone(&self.listing))
+    }
+
+    async fn export(&mut self, node: NodeId, target: PathBuf) -> Result<u64, String> {
+        let mut part = part_file(&target)?;
+        let written = {
+            let file = part.as_file_mut();
+            self.engine
+                .export_file(node, |bytes| {
+                    file.write_all(bytes)
+                        .map_err(|failure| FsError::Io(failure.to_string()))
+                })
+                .await
+        };
+        let written = written.map_err(|failure| match failure {
+            EngineError::Fs(FsError::NotFound) => {
+                "not found: no file at that path in the collection".to_owned()
+            }
+            failure => failure.to_string(),
+        })?;
+        keep_part(part, &target)?;
+        Ok(written)
+    }
+}
+
+/// A private (owner-only) temporary file next to `target`, removed when dropped: an export
+/// writes into it and keeps it only once the content hash checked out ([`keep_part`]).
+/// Errors never repeat the path.
+fn part_file(target: &Path) -> Result<tempfile::NamedTempFile, String> {
+    let folder = match target.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => return Err("the target must be a file path inside a folder".to_owned()),
+    };
+    if target.symlink_metadata().is_ok() {
+        return Err(EXISTS.to_owned());
+    }
+    tempfile::Builder::new()
+        .prefix(".oxidrive-get-")
+        .suffix(".part")
+        .tempfile_in(folder)
+        .map_err(|failure| format!("can't write next to the target: {}", failure.kind()))
+}
+
+/// Moves a finished `part` to `target` without replacing anything that appeared there
+/// meanwhile; on failure the part is removed.
+fn keep_part(part: tempfile::NamedTempFile, target: &Path) -> Result<(), String> {
+    part.as_file()
+        .sync_all()
+        .map_err(|failure| format!("can't save the file: {}", failure.kind()))?;
+    part.persist_noclobber(target).map(drop).map_err(|failure| {
+        if failure.error.kind() == std::io::ErrorKind::AlreadyExists {
+            EXISTS.to_owned()
+        } else {
+            format!("can't save the file: {}", failure.error.kind())
+        }
+    })
+}
+
+/// Why an export refuses its target.
+const EXISTS: &str = "the target already exists: choose a new file name";
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+
+    #[test]
+    fn a_part_is_kept_only_when_asked_and_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.txt");
+        let mut part = part_file(&target).unwrap();
+        part.write_all(b"abc").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = part.as_file().metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "owner only");
+        }
+        keep_part(part, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"abc");
+        // An existing target is refused up front...
+        assert_eq!(part_file(&target).unwrap_err(), EXISTS);
+        // ...and one that appears while the export runs is not replaced.
+        let late = dir.path().join("late.txt");
+        let mut part = part_file(&late).unwrap();
+        part.write_all(b"new").unwrap();
+        std::fs::write(&late, b"theirs").unwrap();
+        assert_eq!(keep_part(part, &late).unwrap_err(), EXISTS);
+        assert_eq!(std::fs::read(&late).unwrap(), b"theirs");
+        // A dropped part leaves nothing behind.
+        let dropped = part_file(&dir.path().join("b.txt")).unwrap();
+        drop(dropped);
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.txt", "late.txt"]);
+        // No folder to write into; errors don't repeat the path.
+        assert!(part_file(Path::new("a.txt")).is_err());
+        let error = part_file(&dir.path().join("gone/secret.txt")).unwrap_err();
+        assert!(!error.contains("secret"), "{error}");
     }
 }
 

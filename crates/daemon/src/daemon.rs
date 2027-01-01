@@ -305,6 +305,45 @@ impl Daemon {
                 }
                 Err(response) => response,
             },
+            Request::Download {
+                folder,
+                path,
+                local,
+            } => self.download(&folder, &path, local).await,
+        }
+    }
+
+    /// Answers [`Request::Download`]: resolves `path` in the folder's key-free listing, then
+    /// lets the folder's task export the file between two passes. Answers never repeat the
+    /// path.
+    async fn download(&self, folder: &Path, path: &str, local: PathBuf) -> Response {
+        if !local.is_absolute() {
+            return error("the local file must be an absolute path");
+        }
+        let state = match self.listing(folder) {
+            Ok((_, state)) => state,
+            Err(response) => return response,
+        };
+        let node =
+            match tree::parse_account_path(path).and_then(|path| tree::resolve(&state, &path)) {
+                Ok(Some(node)) => node,
+                Ok(None) | Err(DriveError::NotFound) => {
+                    return error("not found: no file at that path in the collection");
+                }
+                Err(failure) => return error(failure.to_string()),
+            };
+        let export = {
+            let running = self.running();
+            let Some(task) = running.get(folder) else {
+                return error("the folder stopped before the file was saved");
+            };
+            task.export(node, local)
+        };
+        match export.await {
+            Ok(bytes) => Response::Done {
+                message: format!("saved ({bytes} bytes)"),
+            },
+            Err(message) => error(message),
         }
     }
 
@@ -1168,7 +1207,7 @@ mod tests {
         phone.stop_folders().await;
     }
 
-    /// `ls` and `pin` over a folder that has synced `note.txt` from the server.
+    /// `ls`, `pin` and `get` over a folder that has synced `note.txt` from the server.
     async fn listing_and_pins_follow_the_synced_collection(
         daemon: &Arc<Daemon>,
         folder: &Path,
@@ -1227,6 +1266,49 @@ mod tests {
         );
         let missing = message(pin("/nope.txt", true).await);
         assert_eq!(missing, "not found: nothing at that path in the collection");
+
+        // `get` saves the file elsewhere, never replaces a file, and keeps no part file.
+        let out = tempfile::tempdir().unwrap();
+        let get = |path: &str, local: PathBuf| {
+            daemon.handle(Request::Download {
+                folder: folder.to_owned(),
+                path: path.to_owned(),
+                local,
+            })
+        };
+        let copy = out.path().join("copy.txt");
+        assert_eq!(
+            message(get("/note.txt", copy.clone()).await),
+            "saved (21 bytes)"
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), b"hello from the laptop");
+        assert_eq!(
+            message(get("/note.txt", copy.clone()).await),
+            "the target already exists: choose a new file name"
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), b"hello from the laptop");
+        for path in ["/", "/nope.txt"] {
+            let other = out.path().join("other.txt");
+            assert_eq!(
+                message(get(path, other.clone()).await),
+                "not found: no file at that path in the collection"
+            );
+            assert!(!other.exists());
+        }
+        assert_eq!(
+            message(get("/note.txt", "relative.txt".into()).await),
+            "the local file must be an absolute path"
+        );
+        let left: Vec<_> = std::fs::read_dir(out.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["copy.txt"], "no part file left");
+        // The synced folder is untouched by the export.
+        assert_eq!(
+            std::fs::read(folder.join("note.txt")).unwrap(),
+            b"hello from the laptop"
+        );
     }
 
     #[test]

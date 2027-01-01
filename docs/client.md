@@ -123,6 +123,7 @@ oxidrive logs [-n 100]
 oxidrive ls <folder> [<path>] [--json]                   # the collection as of the last sync; * = offline
 oxidrive pin <folder> <path>                              # keep an entry offline on this device (/ = all)
 oxidrive unpin <folder> <path>
+oxidrive get <folder> <path> <local>                      # save a file's last synced version as a new local file
 ```
 
 Account setup runs in the daemon. `signup` prints the recovery key's 24 words once. `pair`

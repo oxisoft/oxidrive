@@ -89,6 +89,13 @@ upload, download, backup status, devices, wipe.
    caller writes into a temporary file and keeps it only on success. A folder, a deleted or
    an unknown node is `NotFound`; wrong chunks from the server fail the export. The engine's
    own download (the sync pass) shares the same key and chunk steps.
-   Next: the bridge's `download` over `export_file` (daemon IPC + CLI), upload through the
-   engine, backup status over the inbox.
+   The daemon's IPC `download {folder, path, local}` resolves the path in the folder's
+   key-free view, then hands the node to the folder's task, which runs the export between
+   two passes (never during one: the engine is not shared) and answers over a oneshot
+   channel. The export writes into an owner-only `.oxidrive-get-*.part` file next to the
+   target, fsyncs it and moves it into place without replacing anything (an existing target
+   is refused up front and again at the move); any failure or a stop drops the part file.
+   A folder, the root or an unknown path reads "not found" without repeating the path; the
+   local path must be absolute (the CLI makes it so). CLI: `oxidrive get`.
+   Next: upload through the engine, backup status over the inbox.
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.

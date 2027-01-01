@@ -146,6 +146,14 @@ impl<P: Pass> Pass for Fed<P> {
     fn listing(&self) -> Option<Arc<oxisoft_drive_core::RemoteState>> {
         self.pass.listing()
     }
+
+    fn export(
+        &mut self,
+        node: oxisoft_drive_proto::NodeId,
+        target: std::path::PathBuf,
+    ) -> impl Future<Output = Result<u64, String>> + Send {
+        self.pass.export(node, target)
+    }
 }
 
 #[cfg(test)]

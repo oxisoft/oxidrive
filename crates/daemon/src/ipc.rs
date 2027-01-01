@@ -92,6 +92,16 @@ pub enum Request {
         /// Pin (`true`) or unpin.
         keep: bool,
     },
+    /// Save a file of a synced folder's collection (its last synced version) as the new
+    /// local file `local`, without touching the synced folder (docs/ffi.md, stage 3c).
+    Download {
+        /// The synced folder (absolute).
+        folder: PathBuf,
+        /// The file's account path inside its collection, `/`-separated.
+        path: String,
+        /// The new local file (absolute; must not exist yet).
+        local: PathBuf,
+    },
 }
 
 /// What the daemon answers.
@@ -437,6 +447,11 @@ mod tests {
                 folder: "/a".into(),
                 path: "/".into(),
                 keep: true,
+            },
+            Request::Download {
+                folder: "/a".into(),
+                path: "/Photos/a.jpg".into(),
+                local: "/tmp/a.jpg".into(),
             },
         ];
         for request in requests {
