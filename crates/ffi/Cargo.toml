@@ -1,0 +1,21 @@
+[package]
+name = "oxisoft-drive-ffi"
+description = "oxidrive bridge API: the one high-level, secret-free interface the mobile app (flutter_rust_bridge) and the daemon's IPC both use."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

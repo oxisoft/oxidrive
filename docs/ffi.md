@@ -1,0 +1,41 @@
+# Bridge API: `oxisoft-drive-ffi` (DR-125)
+
+The app architecture (oxidrive-app `docs/architecture.md` §3) asks for one high-level API over
+the core, used by both the mobile app (in process, `flutter_rust_bridge`) and the desktop app
+(through the `oxidrived` daemon's IPC). This crate is that API. The app pins it by release tag.
+
+## The operations
+
+The `Drive` trait, in the architecture's words: sign in, pair, unlock, list, pin offline,
+upload, download, backup status, devices, wipe.
+
+- `status`: account state, server, online, storage use, synced folders.
+- `sign_up(server, invite)` -> the recovery phrase, once.
+- `pair_request(server)` -> pairing code (shown as a QR code); `pair_finish()` waits for the
+  approval; `approve(code, name)` on a signed-in device.
+- `unlock` / `lock`: open or drop this device's keys.
+- `list(path)`, `pin_offline(path, keep)` (per device), `upload(local, remote)`,
+  `download(remote, local)`.
+- `backup_status`: photos waiting, items in the inbox (DR-123), last upload.
+- `devices`, `revoke(device)`, `wipe(device)`: wipe always revokes too (§4). What a revoked
+  device may still read of the past is the account's revoke policy (DR-143, the owner's
+  decision), not part of this API.
+
+## Secret boundary
+
+- No value that crosses the API carries key material. Views are plain data (names, sizes,
+  times, states), serialisable for the IPC.
+- The single exception is the recovery phrase of a new account: `RecoveryPhrase` is wiped on
+  drop, not `Clone`, not `Serialize`, redacted in `Debug`, and `reveal()` consumes it.
+- `DriveError` holds no file name, path or key, because front ends log errors (§8).
+
+## Stages
+
+1. API surface (this crate): trait, views, errors, recovery phrase; tests for the wire form and
+   the redaction.
+2. Implementation next to the core: the account setup that lives in `oxidrived` today
+   (`crates/daemon/src/account.rs`, the `SecretStore` trait) moves here, so mobile and daemon
+   share it; the daemon implements its IPC requests through it. Mobile supplies its own
+   `SecretStore` backed by the hardware-wrapped keys of the platform glue.
+3. Listing, pin offline, upload and download over the engine; backup status over the inbox.
+4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.

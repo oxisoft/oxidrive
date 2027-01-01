@@ -2072,6 +2072,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxisoft-drive-ffi"
+version = "0.2.3"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "oxisoft-drive-harden"
 version = "0.2.3"
 dependencies = [
