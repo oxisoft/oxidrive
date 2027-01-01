@@ -7,16 +7,18 @@
 //!
 //! Offline pins are kept per device and by node, not by path: a pinned folder stays pinned
 //! when it is renamed or moved, and everything below it counts as offline. A pin whose node
-//! is deleted is dropped by [`Pins::retain_live`].
+//! is deleted is dropped by [`Pins::retain_live`]. The device keeps its pins in a
+//! [`PinStore`] (one record per collection, [`Pins::encode`] form), so they survive a restart.
 //!
 //! Errors are [`DriveError::NotFound`] without the path: a listing of an unknown, deleted
 //! or invalid path and of a file all answer the same.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 use oxisoft_drive_core::{RelPath, RemoteKind, RemoteState};
-use oxisoft_drive_proto::NodeId;
+use oxisoft_drive_proto::{CollectionId, ID_LEN, NodeId};
 
 use crate::{DriveError, Entry, EntryKind};
 
@@ -148,6 +150,138 @@ impl Pins {
     pub const fn everything(&self) -> bool {
         self.everything
     }
+
+    /// The stored form, version 1: the version byte, `1` if the whole account is pinned
+    /// (else `0`), then every pinned node ID ([`ID_LEN`] bytes each) in ascending order.
+    /// Node IDs only: no names, no keys.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(2 + self.nodes.len() * ID_LEN);
+        bytes.push(PINS_VERSION);
+        bytes.push(u8::from(self.everything));
+        for node in &self.nodes {
+            bytes.extend_from_slice(node.as_bytes());
+        }
+        bytes
+    }
+
+    /// Reads the [`Pins::encode`] form. Only the canonical form is accepted (known version,
+    /// flag `0` or `1`, whole IDs strictly ascending), so one set of pins has one encoding.
+    ///
+    /// # Errors
+    ///
+    /// [`DriveError::Local`] for anything else (damaged or foreign data).
+    pub fn decode(bytes: &[u8]) -> Result<Self, DriveError> {
+        let damaged = || DriveError::Local("the offline pins are damaged".to_owned());
+        let [version, everything, ids @ ..] = bytes else {
+            return Err(damaged());
+        };
+        let (ids, rest) = ids.as_chunks::<ID_LEN>();
+        if *version != PINS_VERSION || !rest.is_empty() {
+            return Err(damaged());
+        }
+        let everything = match everything {
+            0 => false,
+            1 => true,
+            _ => return Err(damaged()),
+        };
+        let mut nodes = BTreeSet::new();
+        let mut last: Option<NodeId> = None;
+        for chunk in ids {
+            let node = NodeId::from_bytes(*chunk);
+            if last.is_some_and(|last| last >= node) {
+                return Err(damaged());
+            }
+            last = Some(node);
+            nodes.insert(node);
+        }
+        Ok(Self { everything, nodes })
+    }
+}
+
+/// The version byte of [`Pins::encode`].
+const PINS_VERSION: u8 = 1;
+
+/// Where a front end keeps this device's offline pins, one record per collection (the daemon
+/// brings a file in its state directory, the mobile app its own storage). Pins are not
+/// secret, but they say what matters to the user, so a store keeps them on the device.
+pub trait PinStore: Send + Sync {
+    /// The stored [`Pins::encode`] bytes of `collection`, or `None` if nothing is stored.
+    ///
+    /// # Errors
+    ///
+    /// [`DriveError::Local`] if the store fails.
+    fn load(&self, collection: CollectionId) -> Result<Option<Vec<u8>>, DriveError>;
+
+    /// Replaces the stored bytes of `collection`; a failed save keeps the earlier ones.
+    ///
+    /// # Errors
+    ///
+    /// [`DriveError::Local`] if the store fails.
+    fn save(&self, collection: CollectionId, pins: &[u8]) -> Result<(), DriveError>;
+}
+
+/// A [`PinStore`] in memory, for tests: pins stored here last one run.
+#[derive(Debug, Default)]
+pub struct MemoryPinStore {
+    records: Mutex<BTreeMap<CollectionId, Vec<u8>>>,
+}
+
+impl PinStore for MemoryPinStore {
+    fn load(&self, collection: CollectionId) -> Result<Option<Vec<u8>>, DriveError> {
+        let records = self.records.lock().map_err(|_| poisoned())?;
+        Ok(records.get(&collection).cloned())
+    }
+
+    fn save(&self, collection: CollectionId, pins: &[u8]) -> Result<(), DriveError> {
+        let mut records = self.records.lock().map_err(|_| poisoned())?;
+        records.insert(collection, pins.to_vec());
+        Ok(())
+    }
+}
+
+fn poisoned() -> DriveError {
+    DriveError::Local("the pin store lock is poisoned".to_owned())
+}
+
+/// This device's pins of `collection` from `store`, without pins of nodes deleted since
+/// (nothing stored = nothing pinned).
+///
+/// # Errors
+///
+/// [`DriveError::Local`] if the store fails or holds damaged data.
+pub fn load_pins(
+    store: &impl PinStore,
+    collection: CollectionId,
+    state: &RemoteState,
+) -> Result<Pins, DriveError> {
+    let mut pins = match store.load(collection)? {
+        Some(bytes) => Pins::decode(&bytes)?,
+        None => Pins::new(),
+    };
+    pins.retain_live(state);
+    Ok(pins)
+}
+
+/// [`pin_offline`] against the stored pins of `collection`: loads them, applies the change,
+/// drops pins of deleted nodes and stores the result. Nothing is stored when `path` is not
+/// found.
+///
+/// # Errors
+///
+/// [`DriveError::NotFound`] as [`pin_offline`]; [`DriveError::Local`] if the store fails or
+/// holds damaged data.
+pub fn pin_offline_stored(
+    store: &impl PinStore,
+    collection: CollectionId,
+    state: &RemoteState,
+    path: &str,
+    keep: bool,
+) -> Result<Pins, DriveError> {
+    let mut pins = load_pins(store, collection, state)?;
+    pin_offline(state, &mut pins, path, keep)?;
+    store.save(collection, &pins.encode())?;
+    Ok(pins)
 }
 
 /// The live entries directly inside the folder at `path`: folders first, then files, each by
@@ -423,5 +557,83 @@ mod tests {
         assert!(!pins.is_offline(&state, id(1)));
         pins.set(Some(id(2)), true);
         assert!(pins.is_offline(&state, id(1)));
+    }
+
+    #[test]
+    fn pins_encode_canonically_and_round_trip() {
+        let mut pins = Pins::new();
+        assert_eq!(pins.encode(), [1, 0]);
+        pins.set(Some(id(9)), true);
+        pins.set(Some(id(2)), true);
+        pins.set(None, true);
+        let bytes = pins.encode();
+        assert_eq!(bytes.len(), 2 + 2 * ID_LEN);
+        assert_eq!(&bytes[..3], &[1, 1, 2]);
+        assert_eq!(bytes[2 + ID_LEN], 9);
+        assert_eq!(Pins::decode(&bytes), Ok(pins));
+        assert_eq!(Pins::decode(&[1, 0]), Ok(Pins::new()));
+    }
+
+    #[test]
+    fn damaged_pins_are_refused_without_names() {
+        let ids = |nodes: [u8; 2]| nodes.map(|n| *id(n).as_bytes()).concat();
+        let with = |head: &[u8], ids: &[u8]| [head, ids].concat();
+        let two = ids([2, 9]);
+        assert!(Pins::decode(&with(&[1, 0], &two)).is_ok());
+        for bad in [
+            Vec::new(),
+            vec![1],
+            vec![2, 0],
+            vec![0, 0],
+            vec![1, 2],
+            with(&[1, 0], &two[..=ID_LEN]),
+            with(&[1, 0], &ids([9, 2])),
+            with(&[1, 0], &ids([2, 2])),
+        ] {
+            assert_eq!(
+                Pins::decode(&bad),
+                Err(DriveError::Local("the offline pins are damaged".to_owned())),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_pins_survive_per_collection_and_drop_deleted_nodes() {
+        let state = sample();
+        let store = MemoryPinStore::default();
+        let photos = CollectionId::from_bytes([1; 16]);
+        let other = CollectionId::from_bytes([2; 16]);
+        assert_eq!(load_pins(&store, photos, &state), Ok(Pins::new()));
+
+        let pins = pin_offline_stored(&store, photos, &state, "/Photos", true).unwrap();
+        assert!(pins.is_offline(&state, id(3)));
+        assert_eq!(load_pins(&store, photos, &state), Ok(pins.clone()));
+        assert_eq!(load_pins(&store, other, &state), Ok(Pins::new()));
+
+        // Not found: the store keeps what it had.
+        assert_eq!(
+            pin_offline_stored(&store, photos, &state, "/nope", true),
+            Err(DriveError::NotFound)
+        );
+        assert_eq!(store.load(photos).unwrap(), Some(pins.encode()));
+
+        // A pin of a node deleted since is dropped on load and on the next save.
+        let mut later = state.clone();
+        put(&mut later, 1, None, "Photos", RemoteKind::Deleted);
+        assert_eq!(load_pins(&store, photos, &later), Ok(Pins::new()));
+        let pins = pin_offline_stored(&store, photos, &later, "/notes.txt", true).unwrap();
+        assert_eq!(pins.nodes().collect::<Vec<_>>(), [id(5)]);
+        assert_eq!(store.load(photos).unwrap(), Some(pins.encode()));
+
+        // Unpinning stores the empty set; damaged bytes are refused.
+        let pins = pin_offline_stored(&store, photos, &later, "/notes.txt", false).unwrap();
+        assert_eq!(pins, Pins::new());
+        assert_eq!(store.load(photos).unwrap(), Some(vec![1, 0]));
+        store.save(photos, &[7]).unwrap();
+        assert!(matches!(
+            load_pins(&store, photos, &later),
+            Err(DriveError::Local(_))
+        ));
     }
 }

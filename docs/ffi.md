@@ -62,6 +62,12 @@ upload, download, backup status, devices, wipe.
    pinned when renamed or moved, everything below it is offline, unpinning a child does not
    override its folder, the root pins the whole account, and pins of deleted nodes are
    dropped. The parent walk is bounded, so a damaged state with a parent cycle cannot hang
-   it. Next: keeping the pins in the device's local store, upload and download through the
+   it. The device keeps its pins in a `PinStore` (one record per collection; the daemon
+   brings a file, the mobile app its own storage; `MemoryPinStore` for tests). The record is
+   `Pins::encode`: a version byte (1), `1`/`0` for the whole-account pin, then the pinned node
+   IDs in ascending order; node IDs only, no names or keys. Only that canonical form is read
+   back, anything else is a name-free `Local` error. `load_pins` drops pins of nodes deleted
+   since; `pin_offline_stored` loads, applies, prunes and saves, and stores nothing when the
+   path is not found. Next: a file `PinStore` in the daemon, upload and download through the
    engine, backup status over the inbox.
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.
