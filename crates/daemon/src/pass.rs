@@ -5,7 +5,7 @@
 //! daemon and on the testkit doubles in tests. [`outcome`] maps what the engine reports to
 //! what the scheduler and `oxidrive status` need (docs/client.md, "Sync loop").
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ use oxisoft_drive_core::{
     RemoteState, SyncReport,
 };
 use oxisoft_drive_crypto::CryptoRng;
-use oxisoft_drive_proto::NodeId;
+use oxisoft_drive_proto::{Name, NodeId};
 
 use crate::schedule::{Pass, PassOutcome};
 
@@ -202,6 +202,103 @@ where
         keep_part(part, &target)?;
         Ok(written)
     }
+
+    async fn import(
+        &mut self,
+        parent: Option<NodeId>,
+        name: Name,
+        source: PathBuf,
+    ) -> Result<u64, String> {
+        let mut local = LocalSource::open(&source)?;
+        let (mtime_ms, executable) = (local.mtime_ms, local.executable);
+        let result = self
+            .engine
+            .import_file(parent, name, mtime_ms, executable, |limit| {
+                local.next(limit)
+            })
+            .await;
+        self.refresh_listing();
+        result.map(|_| local.read).map_err(|failure| match failure {
+            EngineError::Fs(FsError::NotFound) => {
+                "not found: no folder at that path in the collection".to_owned()
+            }
+            EngineError::Fs(FsError::AlreadyExists) => {
+                "the collection already has an entry of that name: choose a new name".to_owned()
+            }
+            EngineError::Fs(FsError::Changed) => {
+                "the local file changed while it was read: nothing was added, try again".to_owned()
+            }
+            EngineError::Fs(FsError::Io(message)) if message.starts_with(LOCAL_READ) => message,
+            failure => failure.to_string(),
+        })
+    }
+}
+
+/// Prefix of the errors reading the local file of an import (they never repeat its path).
+const LOCAL_READ: &str = "can't read the local file";
+
+/// The local file an import reads: a regular file, read in blocks; growing or shrinking
+/// while read fails the import ([`FsError::Changed`]), so nothing half-read is committed.
+struct LocalSource {
+    file: std::fs::File,
+    size: u64,
+    read: u64,
+    mtime_ms: i64,
+    executable: bool,
+}
+
+impl LocalSource {
+    /// Opens `path`. Errors never repeat the path.
+    fn open(path: &Path) -> Result<Self, String> {
+        if !path.is_absolute() {
+            return Err("the local file must be an absolute path".to_owned());
+        }
+        let file = std::fs::File::open(path).map_err(|failure| match failure.kind() {
+            std::io::ErrorKind::NotFound => "no local file at that path".to_owned(),
+            kind => format!("{LOCAL_READ}: {kind}"),
+        })?;
+        let meta = file
+            .metadata()
+            .map_err(|failure| format!("{LOCAL_READ}: {}", failure.kind()))?;
+        if !meta.is_file() {
+            return Err("the local path is not a regular file".to_owned());
+        }
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|since| i64::try_from(since.as_millis()).ok())
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = false;
+        Ok(Self {
+            file,
+            size: meta.len(),
+            read: 0,
+            mtime_ms,
+            executable,
+        })
+    }
+
+    /// Up to `limit` bytes; shorter only at the end of the file.
+    fn next(&mut self, limit: usize) -> Result<Vec<u8>, FsError> {
+        let mut block = Vec::with_capacity(limit.min(1 << 20));
+        (&mut self.file)
+            .take(limit as u64)
+            .read_to_end(&mut block)
+            .map_err(|failure| FsError::Io(format!("{LOCAL_READ}: {}", failure.kind())))?;
+        self.read += block.len() as u64;
+        let at_end = block.len() < limit;
+        if self.read > self.size || (at_end && self.read != self.size) {
+            return Err(FsError::Changed);
+        }
+        Ok(block)
+    }
 }
 
 /// A private (owner-only) temporary file next to `target`, removed when dropped: an export
@@ -280,6 +377,45 @@ mod part_tests {
         assert!(part_file(Path::new("a.txt")).is_err());
         let error = part_file(&dir.path().join("gone/secret.txt")).unwrap_err();
         assert!(!error.contains("secret"), "{error}");
+    }
+
+    #[test]
+    fn a_local_source_reads_blocks_and_fails_when_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.txt");
+        std::fs::write(&path, b"abcdefg").unwrap();
+        let mut source = LocalSource::open(&path).unwrap();
+        assert_eq!(source.next(3).unwrap(), b"abc");
+        assert_eq!(source.next(3).unwrap(), b"def");
+        assert_eq!(source.next(3).unwrap(), b"g");
+        assert_eq!(source.read, 7);
+        // Grown while read: refused, not half-committed.
+        let mut grown = LocalSource::open(&path).unwrap();
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        assert_eq!(grown.next(3).unwrap(), b"abc");
+        assert_eq!(grown.next(3).unwrap(), b"def");
+        assert!(matches!(grown.next(3), Err(FsError::Changed)));
+        // Shrunk while read.
+        let mut shrunk = LocalSource::open(&path).unwrap();
+        std::fs::write(&path, b"ab").unwrap();
+        assert!(matches!(shrunk.next(3), Err(FsError::Changed)));
+        // Relative, missing, folder; errors don't repeat the path.
+        for (bad, want) in [
+            (
+                PathBuf::from("a.txt"),
+                "the local file must be an absolute path",
+            ),
+            (dir.path().join("secret-gone"), "no local file at that path"),
+            (
+                dir.path().to_path_buf(),
+                "the local path is not a regular file",
+            ),
+        ] {
+            let Err(error) = LocalSource::open(&bad) else {
+                panic!("opened");
+            };
+            assert_eq!(error, want);
+        }
     }
 }
 

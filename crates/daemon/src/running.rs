@@ -7,18 +7,18 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use oxisoft_drive_proto::NodeId;
+use oxisoft_drive_proto::{Name, NodeId};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
 use crate::ipc::FolderState;
-use crate::schedule::{self, Export, FolderView, Jitter, Pass, SHUTDOWN_GRACE, Trigger};
+use crate::schedule::{self, FolderView, Jitter, Pass, SHUTDOWN_GRACE, Transfer, Trigger};
 
 /// How many triggers wait for a folder; more are dropped (one pass covers them all).
 pub const TRIGGER_QUEUE: usize = 16;
 
-/// How many exports (`oxidrive get`) may wait for a folder; more wait for room.
+/// How many transfers (`oxidrive get`/`put`) may wait for a folder; more wait for room.
 pub const EXPORT_QUEUE: usize = 4;
 
 /// While a folder can't open, the shortest time between two opens, even when
@@ -29,7 +29,7 @@ pub const OPEN_RETRY_FLOOR: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 pub struct FolderTask {
     triggers: mpsc::Sender<Trigger>,
-    exports: mpsc::Sender<Export>,
+    exports: mpsc::Sender<Transfer>,
     view: watch::Receiver<FolderView>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
@@ -97,9 +97,38 @@ impl FolderTask {
             let stopped = || "the folder stopped before the file was saved".to_owned();
             let (reply, result) = oneshot::channel();
             exports
-                .send(Export {
+                .send(Transfer::Export {
                     node,
                     target,
+                    reply,
+                })
+                .await
+                .map_err(|_| stopped())?;
+            result.await.map_err(|_| stopped())?
+        }
+    }
+
+    /// Adds the local file `source` to the folder's collection as `name` in folder `parent`,
+    /// between two passes ([`Pass::import`]); the bytes read, or why not.
+    ///
+    /// # Errors
+    /// What the import reports, or that the folder stopped.
+    /// The future owns what it needs, like [`Self::export`].
+    pub fn import(
+        &self,
+        parent: Option<NodeId>,
+        name: Name,
+        source: PathBuf,
+    ) -> impl Future<Output = Result<u64, String>> + Send + use<> {
+        let exports = self.exports.clone();
+        async move {
+            let stopped = || "the folder stopped before the file was added".to_owned();
+            let (reply, result) = oneshot::channel();
+            exports
+                .send(Transfer::Import {
+                    parent,
+                    name,
+                    source,
                     reply,
                 })
                 .await
@@ -137,7 +166,7 @@ async fn supervise<P, O, F>(
     mut open: O,
     feed: mpsc::WeakSender<Trigger>,
     mut triggers: mpsc::Receiver<Trigger>,
-    exports: mpsc::Receiver<Export>,
+    exports: mpsc::Receiver<Transfer>,
     view: watch::Sender<FolderView>,
     mut stop: watch::Receiver<bool>,
     mut jitter: Jitter,

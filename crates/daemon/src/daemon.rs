@@ -310,6 +310,50 @@ impl Daemon {
                 path,
                 local,
             } => self.download(&folder, &path, local).await,
+            Request::Upload {
+                folder,
+                local,
+                path,
+            } => self.upload(&folder, local, &path).await,
+        }
+    }
+
+    /// Answers [`Request::Upload`]: resolves the parent folder of `path` in the folder's
+    /// key-free listing, then lets the folder's task import the file between two passes.
+    /// Answers never repeat a path.
+    async fn upload(&self, folder: &Path, local: PathBuf, path: &str) -> Response {
+        if !local.is_absolute() {
+            return error("the local file must be an absolute path");
+        }
+        let state = match self.listing(folder) {
+            Ok((_, state)) => state,
+            Err(response) => return response,
+        };
+        let Ok(path) = tree::parse_account_path(path) else {
+            return error("not a valid path for a new file in the collection");
+        };
+        let (Some(parent), Some(name)) = (path.parent(), path.name().cloned()) else {
+            return error("not a valid path for a new file in the collection");
+        };
+        let parent = match tree::resolve(&state, &parent) {
+            Ok(parent) => parent,
+            Err(DriveError::NotFound) => {
+                return error("not found: no folder at that path in the collection");
+            }
+            Err(failure) => return error(failure.to_string()),
+        };
+        let import = {
+            let running = self.running();
+            let Some(task) = running.get(folder) else {
+                return error("the folder stopped before the file was added");
+            };
+            task.import(parent, name, local)
+        };
+        match import.await {
+            Ok(bytes) => Response::Done {
+                message: format!("added ({bytes} bytes)"),
+            },
+            Err(message) => error(message),
         }
     }
 
@@ -1186,6 +1230,7 @@ mod tests {
             panic!("no sync recorded: laptop {l:?} phone {p:?}");
         }
         listing_and_pins_follow_the_synced_collection(phone, phone_docs.path(), phone_dir).await;
+        put_adds_a_file_to_the_collection(phone, phone_docs.path()).await;
 
         // No `oxidrive sync` from here: the phone's watcher wakes its pass, the server's
         // event socket tells the laptop, and the file arrives on its own.
@@ -1309,6 +1354,72 @@ mod tests {
             std::fs::read(folder.join("note.txt")).unwrap(),
             b"hello from the laptop"
         );
+    }
+
+    /// `put` over a folder that syncs: the new file shows in the listing at once and reaches
+    /// the synced folder by the pass the import asks for.
+    async fn put_adds_a_file_to_the_collection(daemon: &Arc<Daemon>, folder: &Path) {
+        // `put` adds a local file to the collection, never replaces an entry, and the synced
+        // folder gets it by its next pass.
+        let inbox = tempfile::tempdir().unwrap();
+        let source = inbox.path().join("up.txt");
+        std::fs::write(&source, b"added by put").unwrap();
+        let put = |local: PathBuf, path: &str| {
+            daemon.handle(Request::Upload {
+                folder: folder.to_owned(),
+                local,
+                path: path.to_owned(),
+            })
+        };
+        assert_eq!(
+            message(put(source.clone(), "/up.txt").await),
+            "added (12 bytes)"
+        );
+        assert_eq!(
+            message(put(source.clone(), "/up.txt").await),
+            "the collection already has an entry of that name: choose a new name"
+        );
+        assert_eq!(
+            message(put(source.clone(), "/nope/up.txt").await),
+            "not found: no folder at that path in the collection"
+        );
+        assert_eq!(
+            message(put(source.clone(), "/note.txt/up.txt").await),
+            "not found: no folder at that path in the collection"
+        );
+        for path in ["/", "//"] {
+            assert_eq!(
+                message(put(source.clone(), path).await),
+                "not a valid path for a new file in the collection"
+            );
+        }
+        assert_eq!(
+            message(put("relative.txt".into(), "/r.txt").await),
+            "the local file must be an absolute path"
+        );
+        assert_eq!(
+            message(put(inbox.path().join("gone.txt"), "/gone.txt").await),
+            "no local file at that path"
+        );
+        // The listing shows the new file at once: `get` round-trips it.
+        let out = tempfile::tempdir().unwrap();
+        let back = out.path().join("up-copy.txt");
+        let get = daemon.handle(Request::Download {
+            folder: folder.to_owned(),
+            path: "/up.txt".to_owned(),
+            local: back.clone(),
+        });
+        assert_eq!(message(get.await), "saved (12 bytes)");
+        assert_eq!(std::fs::read(&back).unwrap(), b"added by put");
+        // The import asked for a pass: the synced folder gets the file without a trigger.
+        let synced = folder.join("up.txt");
+        for _ in 0..200 {
+            if synced.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(std::fs::read(&synced).unwrap(), b"added by put");
     }
 
     #[test]

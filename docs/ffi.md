@@ -108,6 +108,15 @@ upload, download, backup status, devices, wipe.
    sync by the usual download. A source error or a refused upload commits nothing; a full
    server pauses later content uploads as in a sync. The sync pass's upload shares the same
    chunking step (`ChunkUpload`).
-   Next: the daemon's IPC `upload {folder, local, path}` over `import_file` + CLI
-   `oxidrive put`, then backup status over the inbox.
+   The daemon's IPC `upload {folder, local, path}` resolves the parent folder of `path` in
+   the folder's key-free view and hands parent + name to the folder's task, which runs the
+   import between two passes like an export. The local file must be an absolute path to a
+   regular file; it is read in blocks, and one that grows or shrinks while read fails the
+   import (`Changed`), so nothing half-read is committed. mtime and the executable bit come
+   from the local file. After the import the view's listing is refreshed (`ls` and `get` see
+   the new file at once) and the folder's next pass is due at once, so the synced folder gets
+   the file right away. Answers never repeat a path: "not found" for a missing parent, "already
+   has an entry of that name" for a taken name, "not a valid path" for the root. CLI:
+   `oxidrive put`.
+   Next: backup status over the inbox.
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.

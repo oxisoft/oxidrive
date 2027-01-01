@@ -102,6 +102,18 @@ pub enum Request {
         /// The new local file (absolute; must not exist yet).
         local: PathBuf,
     },
+    /// Add the local file `local` to a synced folder's collection as the new file `path`,
+    /// without touching the synced folder (docs/ffi.md, stage 3d); the folder itself gets it
+    /// on its next pass, like any other device's upload.
+    Upload {
+        /// The synced folder (absolute).
+        folder: PathBuf,
+        /// The local file (absolute).
+        local: PathBuf,
+        /// The new file's account path inside the collection, `/`-separated; its folder must
+        /// exist and the name must be free.
+        path: String,
+    },
 }
 
 /// What the daemon answers.
@@ -452,6 +464,11 @@ mod tests {
                 folder: "/a".into(),
                 path: "/Photos/a.jpg".into(),
                 local: "/tmp/a.jpg".into(),
+            },
+            Request::Upload {
+                folder: "/a".into(),
+                local: "/tmp/a.jpg".into(),
+                path: "/Photos/a.jpg".into(),
             },
         ];
         for request in requests {

@@ -126,6 +126,16 @@ pub enum Command {
         /// The new local file.
         local: PathBuf,
     },
+    /// Adds a local file to a synced folder's collection as a new file, without touching the
+    /// synced folder (it gets the file on its next pass); never replaces an entry.
+    Put {
+        /// The synced folder.
+        folder: PathBuf,
+        /// The local file to add.
+        local: PathBuf,
+        /// The new file's path inside the collection, like `/Photos/a.jpg`.
+        path: String,
+    },
 }
 
 /// The keystore commands.
@@ -218,6 +228,15 @@ impl Command {
                 folder: absolute(folder),
                 path: path.clone(),
                 local: absolute(local),
+            },
+            Self::Put {
+                folder,
+                local,
+                path,
+            } => Request::Upload {
+                folder: absolute(folder),
+                local: absolute(local),
+                path: path.clone(),
             },
             Self::Keystore(_) => return None,
         })
@@ -669,6 +688,18 @@ mod tests {
                 folder: PathBuf::from("/home/me/Docs"),
                 path: "/a.txt".to_owned(),
                 local: PathBuf::from("/home/me/a-copy.txt"),
+            }
+        );
+    }
+
+    #[test]
+    fn put_becomes_an_upload() {
+        assert_eq!(
+            request(&["put", "Docs", "a.txt", "/Inbox/a.txt"]),
+            Request::Upload {
+                folder: PathBuf::from("/home/me/Docs"),
+                local: PathBuf::from("/home/me/a.txt"),
+                path: "/Inbox/a.txt".to_owned(),
             }
         );
     }
