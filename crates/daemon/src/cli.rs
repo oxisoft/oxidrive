@@ -136,6 +136,21 @@ pub enum Command {
         /// The new file's path inside the collection, like `/Photos/a.jpg`.
         path: String,
     },
+    /// Shows this device's photo backup record for a synced folder's collection; `--on` or
+    /// `--off` turns backup on or off first.
+    Backup {
+        /// The synced folder.
+        folder: PathBuf,
+        /// Turn backup on.
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// Turn backup off (what is already in the inbox stays counted).
+        #[arg(long)]
+        off: bool,
+        /// Print it as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// The keystore commands.
@@ -237,6 +252,12 @@ impl Command {
                 folder: absolute(folder),
                 local: absolute(local),
                 path: path.clone(),
+            },
+            Self::Backup {
+                folder, on, off, ..
+            } => Request::Backup {
+                folder: absolute(folder),
+                enabled: (*on || *off).then_some(*on),
             },
             Self::Keystore(_) => return None,
         })
@@ -392,7 +413,9 @@ pub async fn send(
         Ok(response) => {
             let json = matches!(
                 command,
-                Command::Status { json: true } | Command::Ls { json: true, .. }
+                Command::Status { json: true }
+                    | Command::Ls { json: true, .. }
+                    | Command::Backup { json: true, .. }
             );
             print(&response, json, now(), out, err)
         }
@@ -422,6 +445,10 @@ pub fn print(
             .map_err(io::Error::other)
             .and_then(|text| writeln!(out, "{text}")),
         Response::Entries { entries } => write_entries(entries, out),
+        Response::Backup { status } if json => serde_json::to_string_pretty(status)
+            .map_err(io::Error::other)
+            .and_then(|text| writeln!(out, "{text}")),
+        Response::Backup { status } => write_backup(status, now, out),
         Response::PairCode { code } => writeln!(
             out,
             "Approve this device on one already signed in:\n  oxidrive approve {code}"
@@ -438,6 +465,24 @@ pub fn print(
             ExitCode::FAILURE
         }
     }
+}
+
+/// The backup switch, the uploads the inbox still holds and the last upload.
+fn write_backup(
+    status: &oxisoft_drive_ffi::BackupStatus,
+    now: u64,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let last = status.last_upload.map_or_else(
+        || "never".to_owned(),
+        |at| ago(now.saturating_sub(u64::try_from(at).unwrap_or(0))),
+    );
+    writeln!(
+        out,
+        "backup: {}\nin the inbox, not yet moved into the library: {}\nlast upload: {last}",
+        if status.enabled { "on" } else { "off" },
+        status.in_inbox,
+    )
 }
 
 /// One line per entry: `*` if kept offline, the size (`-` for folders), the name (folders
@@ -579,6 +624,60 @@ mod tests {
 
     fn request(args: &[&str]) -> Request {
         parse(args).to_request(Path::new("/home/me")).unwrap()
+    }
+
+    #[test]
+    fn backup_parses_and_prints() {
+        assert_eq!(
+            request(&["backup", "Docs"]),
+            Request::Backup {
+                folder: PathBuf::from("/home/me/Docs"),
+                enabled: None,
+            }
+        );
+        assert_eq!(
+            request(&["backup", "Docs", "--on"]),
+            Request::Backup {
+                folder: PathBuf::from("/home/me/Docs"),
+                enabled: Some(true),
+            }
+        );
+        assert_eq!(
+            request(&["backup", "/srv/p", "--off", "--json"]),
+            Request::Backup {
+                folder: PathBuf::from("/srv/p"),
+                enabled: Some(false),
+            }
+        );
+        assert!(
+            Cli::try_parse_from(["oxidrive", "backup", "Docs", "--on", "--off"]).is_err(),
+            "on and off together"
+        );
+        let status = |enabled, in_inbox, last_upload| Response::Backup {
+            status: oxisoft_drive_ffi::BackupStatus {
+                enabled,
+                waiting: 0,
+                in_inbox,
+                last_upload,
+            },
+        };
+        let (code, text, err) = printed(&status(true, 3, Some(9_880)), false);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            text,
+            "backup: on\nin the inbox, not yet moved into the library: 3\nlast upload: 2 min ago\n"
+        );
+        assert_eq!(err, "");
+        let (_, never, _) = printed(&status(false, 0, None), false);
+        assert_eq!(
+            never,
+            "backup: off\nin the inbox, not yet moved into the library: 0\nlast upload: never\n"
+        );
+        let (_, json, _) = printed(&status(true, 1, Some(5)), true);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["enabled"], true);
+        assert_eq!(value["in_inbox"], 1);
+        assert_eq!(value["last_upload"], 5);
     }
 
     fn printed(response: &Response, json: bool) -> (ExitCode, String, String) {

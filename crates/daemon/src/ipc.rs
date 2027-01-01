@@ -114,6 +114,15 @@ pub enum Request {
         /// exist and the name must be free.
         path: String,
     },
+    /// This device's photo backup record for a synced folder's collection (docs/ffi.md,
+    /// stage 3e); with `enabled`, turn backup on or off first.
+    Backup {
+        /// The synced folder (absolute).
+        folder: PathBuf,
+        /// Turn backup on (`true`) or off; the status only without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    },
 }
 
 /// What the daemon answers.
@@ -141,6 +150,12 @@ pub enum Response {
     Entries {
         /// The entries.
         entries: Vec<oxisoft_drive_ffi::Entry>,
+    },
+    /// The answer to [`Request::Backup`].
+    Backup {
+        /// The backup record as the app shows it (`waiting` is 0: the daemon keeps no
+        /// queue of local photos).
+        status: oxisoft_drive_ffi::BackupStatus,
     },
     /// The request failed.
     Error {
@@ -470,6 +485,14 @@ mod tests {
                 local: "/tmp/a.jpg".into(),
                 path: "/Photos/a.jpg".into(),
             },
+            Request::Backup {
+                folder: "/a".into(),
+                enabled: None,
+            },
+            Request::Backup {
+                folder: "/a".into(),
+                enabled: Some(false),
+            },
         ];
         for request in requests {
             let mut bytes = Vec::new();
@@ -547,6 +570,14 @@ mod tests {
                 }],
             },
             Response::Entries { entries: vec![] },
+            Response::Backup {
+                status: oxisoft_drive_ffi::BackupStatus {
+                    enabled: true,
+                    waiting: 0,
+                    in_inbox: 2,
+                    last_upload: Some(1_798_761_600),
+                },
+            },
             Response::Error {
                 message: "no".into(),
             },

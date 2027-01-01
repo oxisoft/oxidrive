@@ -131,6 +131,14 @@ upload, download, backup status, devices, wipe.
    `1` + u64 BE milliseconds or `0` for the last upload, then per item its ID and u32 BE epoch
    by ascending ID; canonical only, anything else a name-free `Local` error. IDs, epochs and a
    time only: no photo names, no local asset IDs, no keys.
+   The daemon keeps the ledger in `FileBackupStore` (`oxidrived`'s `backups` module): one
+   `<collection id hex>.backup` file per collection in the data directory, written like the
+   pins files (atomic, 0600 in 0700, over 16 MiB refused, name-free errors). The IPC request
+   `backup {folder, enabled}` answers `backup` with the `BackupStatus` of the folder's
+   collection (`waiting` is 0: the daemon has no queue of local photos); with `enabled` it
+   turns backup on or off first, one change at a time. It needs no finished pass (the record
+   is the device's own) and a status read stores nothing; a damaged record is refused and a
+   change on top of it keeps the file as it was. CLI: `oxidrive backup [--on|--off]`.
    Next: wire the ledger into the mobile upload path (record after each `InboxUploader`
-   upload) and the daemon (IPC `backup` status), then rebase on origin/main before merge.
+   upload), then merge (the branch already contains origin/main, DR-151).
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.

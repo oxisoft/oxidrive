@@ -4,6 +4,7 @@
 //! over a local socket ([`ipc`]) and prints the answer. Design: docs/client.md.
 
 pub use oxisoft_drive_ffi::account;
+pub mod backups;
 pub mod cli;
 pub mod config;
 pub mod daemon;

@@ -14,11 +14,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use clap::Parser;
 use oxisoft_drive_client::http::{Api, Trust};
 use oxisoft_drive_ffi::device::decode_pairing_code;
-use oxisoft_drive_ffi::{Device, DriveError, tree};
+use oxisoft_drive_ffi::{Device, DriveError, backup, tree};
 use oxisoft_drive_proto::CollectionId;
 use tokio::sync::mpsc;
 
 use crate::account::{self, Collection};
+use crate::backups::FileBackupStore;
 use crate::config::{Config, ConfigError, Folder, Paths, Server};
 use crate::feeds::{self, Fed};
 use crate::folder::FolderPass;
@@ -113,6 +114,8 @@ pub struct Daemon {
     pairing: Mutex<bool>,
     /// Held while an offline pin changes, so two changes can't lose one another.
     pin_lock: Mutex<()>,
+    /// Held while a backup record changes, for the same reason.
+    backup_lock: Mutex<()>,
 }
 
 impl Daemon {
@@ -132,6 +135,7 @@ impl Daemon {
             secrets,
             pairing: Mutex::new(false),
             pin_lock: Mutex::new(()),
+            backup_lock: Mutex::new(()),
         })
     }
 
@@ -315,6 +319,35 @@ impl Daemon {
                 local,
                 path,
             } => self.upload(&folder, local, &path).await,
+            Request::Backup { folder, enabled } => self.backup(&folder, enabled),
+        }
+    }
+
+    /// Answers [`Request::Backup`] from this device's backup record of the folder's
+    /// collection; with `enabled`, turns backup on or off first. Needs no pass: the record
+    /// is the device's own, not the server's.
+    fn backup(&self, folder: &Path, enabled: Option<bool>) -> Response {
+        let Some(collection) = self.config().folder(folder).map(|synced| synced.collection) else {
+            return error(format!("{} is not a synced folder", folder.display()));
+        };
+        let store = FileBackupStore::for_paths(&self.paths);
+        let answer = match enabled {
+            None => backup::load_ledger(&store, collection).map(|ledger| ledger.status(0)),
+            Some(on) => {
+                // One change at a time: each loads, changes and saves the whole record.
+                let _one = self
+                    .backup_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                backup::update_ledger(&store, collection, |ledger| {
+                    ledger.set_enabled(on);
+                    ledger.status(0)
+                })
+            }
+        };
+        match answer {
+            Ok(status) => Response::Backup { status },
+            Err(failure) => error(failure.to_string()),
         }
     }
 
@@ -1011,6 +1044,55 @@ mod tests {
             assert!(text.starts_with("the folder hasn't synced yet"), "{text}");
         }
         assert!(!dir.path().join("data").exists(), "nothing stored");
+    }
+
+    #[tokio::test]
+    async fn backup_status_and_switch_live_in_the_device_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon_with(dir.path(), &signed_in(&[A]));
+        let backup = |folder: &str, enabled| {
+            daemon.handle(Request::Backup {
+                folder: folder.into(),
+                enabled,
+            })
+        };
+        let text = message(backup(B, Some(true)).await);
+        assert!(text.ends_with("is not a synced folder"), "{text}");
+        assert!(!dir.path().join("data").exists(), "nothing stored");
+        // A configured folder answers before its first pass; nothing stored until a change.
+        let off = oxisoft_drive_ffi::BackupStatus {
+            enabled: false,
+            waiting: 0,
+            in_inbox: 0,
+            last_upload: None,
+        };
+        assert_eq!(backup(A, None).await, Response::Backup { status: off });
+        assert!(
+            !dir.path().join("data").exists(),
+            "a status read stores nothing"
+        );
+        let on = oxisoft_drive_ffi::BackupStatus {
+            enabled: true,
+            ..off
+        };
+        assert_eq!(backup(A, Some(true)).await, Response::Backup { status: on });
+        assert_eq!(backup(A, None).await, Response::Backup { status: on });
+        let collection = daemon.config().folder(Path::new(A)).unwrap().collection;
+        let file = crate::backups::backup_file(&dir.path().join("data"), collection);
+        assert_eq!(std::fs::read(&file).unwrap(), vec![1, 1, 0]);
+        assert_eq!(
+            backup(A, Some(false)).await,
+            Response::Backup { status: off }
+        );
+        // A damaged record is refused without a path, and a change keeps it as it was.
+        std::fs::write(&file, [7]).unwrap();
+        for enabled in [None, Some(true)] {
+            assert_eq!(
+                message(backup(A, enabled).await),
+                "local file error: the backup record is damaged"
+            );
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), vec![7]);
     }
 
     #[tokio::test]
