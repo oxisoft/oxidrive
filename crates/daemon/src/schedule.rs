@@ -24,6 +24,7 @@
 //!   the user resumes, the periodic passes keep the status current. Warned once per episode.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, watch};
@@ -78,6 +79,12 @@ pub trait Pass: Send {
     fn confirmed(&self) -> Option<u64> {
         None
     }
+
+    /// The folder's collection as of the last pass, without keys or chunk lists (DR-125:
+    /// what `oxidrive ls` and `oxidrive pin` answer from); `None` before the engine is open.
+    fn listing(&self) -> Option<Arc<oxisoft_drive_core::RemoteState>> {
+        None
+    }
 }
 
 /// Why a folder should sync.
@@ -109,6 +116,8 @@ pub struct FolderView {
     pub last_sync: Option<u64>,
     /// When another trusted device last confirmed the head, in seconds since the Unix epoch.
     pub confirmed: Option<u64>,
+    /// The collection as of the last pass, without keys or chunk lists ([`Pass::listing`]).
+    pub listing: Option<Arc<oxisoft_drive_core::RemoteState>>,
 }
 
 impl Default for FolderView {
@@ -117,6 +126,7 @@ impl Default for FolderView {
             state: FolderState::Idle,
             last_sync: None,
             confirmed: None,
+            listing: None,
         }
     }
 }
@@ -300,9 +310,16 @@ pub async fn run_folder<P: Pass>(
         };
         record(&mut plan, outcome, &view, &mut jitter);
         let confirmed = pass.confirmed();
+        let listing = pass.listing();
         view.send_if_modified(|v| {
-            let changed = v.confirmed != confirmed;
+            let changed = v.confirmed != confirmed
+                || match (&v.listing, &listing) {
+                    (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+                    (None, None) => false,
+                    _ => true,
+                };
             v.confirmed = confirmed;
+            v.listing = listing;
             changed
         });
         // Collect what came in during the pass: one more pass covers all of it.

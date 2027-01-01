@@ -71,6 +71,11 @@ upload, download, backup status, devices, wipe.
    path is not found. The daemon's store is `FilePinStore` (`oxidrived`'s `pins` module): one
    `<collection id hex>.pins` file per collection in the data directory next to the indexes,
    written atomically (temporary file, synced, renamed over) 0600 in a 0700 directory; a file
-   over 16 MiB is refused as damage, and its errors name no path or collection. Next: upload
-   and download through the engine, backup status over the inbox.
+   over 16 MiB is refused as damage, and its errors name no path or collection. The daemon
+   answers `list` and `pin offline` from each folder's view: after every pass (and at the
+   open) the pass publishes `Engine::listing()`, a copy of the replayed collection made by
+   `RemoteState::without_keys` (same tree, sizes and times, no node key, no content key, no
+   chunk list), so what the IPC side holds opens no record and no chunk; an unchanged
+   collection keeps the same `Arc`. Next: the `ls` / `pin` IPC requests over that view and
+   `FilePinStore`, then upload and download through the engine, backup status over the inbox.
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.

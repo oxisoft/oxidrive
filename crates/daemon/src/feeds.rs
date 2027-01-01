@@ -142,6 +142,10 @@ impl<P: Pass> Pass for Fed<P> {
     fn confirmed(&self) -> Option<u64> {
         self.pass.confirmed()
     }
+
+    fn listing(&self) -> Option<Arc<oxisoft_drive_core::RemoteState>> {
+        self.pass.listing()
+    }
 }
 
 #[cfg(test)]

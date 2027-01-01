@@ -5,9 +5,11 @@
 //! daemon and on the testkit doubles in tests. [`outcome`] maps what the engine reports to
 //! what the scheduler and `oxidrive status` need (docs/client.md, "Sync loop").
 
+use std::sync::Arc;
+
 use oxisoft_drive_core::{
     Clock, Engine, EngineError, FileSystem, HeadAttestApi, HeadsReport, IndexStore, Pause,
-    SyncReport,
+    RemoteState, SyncReport,
 };
 use oxisoft_drive_crypto::CryptoRng;
 
@@ -85,15 +87,19 @@ pub struct EnginePass<F, S, I, C, R> {
     engine: Engine<F, S, I, C, R>,
     /// The last freshness the attestation pass reported, in seconds since the Unix epoch.
     confirmed: Option<u64>,
+    /// The engine's collection without keys, as of the last pass (or the open).
+    listing: Arc<RemoteState>,
 }
 
 impl<F, S, I, C, R> EnginePass<F, S, I, C, R> {
     /// Wraps an opened engine.
     #[must_use]
-    pub const fn new(engine: Engine<F, S, I, C, R>) -> Self {
+    pub fn new(engine: Engine<F, S, I, C, R>) -> Self {
+        let listing = Arc::new(engine.listing());
         Self {
             engine,
             confirmed: None,
+            listing,
         }
     }
 
@@ -101,6 +107,15 @@ impl<F, S, I, C, R> EnginePass<F, S, I, C, R> {
     #[must_use]
     pub const fn engine(&self) -> &Engine<F, S, I, C, R> {
         &self.engine
+    }
+
+    /// Takes a new listing copy when the pass changed the collection (a new head or other
+    /// entries); an unchanged one keeps its `Arc`, so the folder view stays as it is.
+    fn refresh_listing(&mut self) {
+        let listing = self.engine.listing();
+        if *self.listing != listing {
+            self.listing = Arc::new(listing);
+        }
     }
 }
 
@@ -114,6 +129,7 @@ where
 {
     async fn run(&mut self, allow_mass_delete: bool) -> PassOutcome {
         let result = self.engine.sync_once(allow_mass_delete).await;
+        self.refresh_listing();
         let mut outcome = outcome(&result);
         // Check the other devices' signed heads after every pass that reached the server, so a
         // freeze or fork shows up within one pass (DR-136, docs/head-attestations.md).
@@ -157,6 +173,10 @@ where
 
     fn confirmed(&self) -> Option<u64> {
         self.confirmed
+    }
+
+    fn listing(&self) -> Option<Arc<RemoteState>> {
+        Some(Arc::clone(&self.listing))
     }
 }
 
@@ -265,6 +285,41 @@ mod tests {
         pass.resume_uploads();
         assert_eq!(pass.run(false).await, PassOutcome::Synced);
         assert_eq!(pass.engine().full(), None);
+    }
+
+    // DR-125: the listing follows the collection: empty at the open, the new file after a
+    // pass, the same `Arc` after a pass that changed nothing, and never a key or chunk list.
+    #[tokio::test]
+    async fn the_listing_follows_the_collection_without_keys() {
+        use oxisoft_drive_core::{FsRules, RelPath, RemoteKind};
+        use oxisoft_drive_testkit::World;
+
+        let world = World::new(FsRules::default(), 0);
+        let device = world.device(0).unwrap();
+        let fs = device.fs.clone();
+        let mut pass = EnginePass::new(device.engine);
+        let opened = pass.listing().unwrap();
+        assert_eq!(opened.entries.len(), 0, "nothing synced yet");
+
+        fs.write(&RelPath::parse("a.txt").unwrap(), b"hello");
+        assert_eq!(pass.run(false).await, PassOutcome::Synced);
+        let synced = pass.listing().unwrap();
+        assert!(!Arc::ptr_eq(&opened, &synced));
+        let (_, entry) = synced
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.node.name.as_str() == "a.txt")
+            .unwrap();
+        assert!(matches!(entry.node.kind, RemoteKind::File { size: 5, .. }));
+        for entry in synced.entries.values() {
+            assert!(entry.key.is_none());
+            if let Some(file) = &entry.file {
+                assert!(file.chunks.is_empty() && file.content_key.is_none());
+            }
+        }
+
+        assert_eq!(pass.run(false).await, PassOutcome::Synced);
+        assert!(Arc::ptr_eq(&synced, &pass.listing().unwrap()));
     }
 
     #[test]

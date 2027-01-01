@@ -178,6 +178,15 @@ impl<F, S, I, C, R> fmt::Debug for Engine<F, S, I, C, R> {
     }
 }
 
+impl<F, S, I, C, R> Engine<F, S, I, C, R> {
+    /// The replayed collection as of the last sync, without any key or chunk list
+    /// ([`RemoteState::without_keys`]): what `list` and `pin offline` answer from.
+    #[must_use]
+    pub fn listing(&self) -> RemoteState {
+        self.remote.without_keys()
+    }
+}
+
 impl<F, S, I, C, R> Engine<F, S, I, C, R>
 where
     F: FileSystem,
