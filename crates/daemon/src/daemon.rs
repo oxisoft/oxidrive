@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use clap::Parser;
 use oxisoft_drive_client::http::{Api, Trust};
-use oxisoft_drive_ffi::Device;
 use oxisoft_drive_ffi::device::decode_pairing_code;
+use oxisoft_drive_ffi::{Device, DriveError, tree};
+use oxisoft_drive_proto::CollectionId;
 use tokio::sync::mpsc;
 
 use crate::account::{self, Collection};
@@ -23,6 +24,7 @@ use crate::feeds::{self, Fed};
 use crate::folder::FolderPass;
 use crate::ipc::{self, FolderStatus, Request, Response, Status};
 use crate::logs::{RING_LINES, Ring, Tee};
+use crate::pins::FilePinStore;
 use crate::running::FolderTask;
 use crate::schedule::{self, Trigger};
 use crate::secrets::{self, FileStore, KeyringStore, MemoryStore, OsRng, SecretError, SecretStore};
@@ -109,6 +111,8 @@ pub struct Daemon {
     secrets: Secrets,
     /// Whether a `pair` is waiting for its approval.
     pairing: Mutex<bool>,
+    /// Held while an offline pin changes, so two changes can't lose one another.
+    pin_lock: Mutex<()>,
 }
 
 impl Daemon {
@@ -127,6 +131,7 @@ impl Daemon {
             logs,
             secrets,
             pairing: Mutex::new(false),
+            pin_lock: Mutex::new(()),
         })
     }
 
@@ -286,7 +291,53 @@ impl Daemon {
             } => self.signup(&origin, &invite, pin.as_deref()).await,
             Request::Pair { origin, pin } => self.pair(&origin, pin.as_deref()).await,
             Request::Approve { code, name } => self.approve(&code, name).await,
+            Request::List { folder, path } => match self.listing(&folder) {
+                Ok((collection, state)) => {
+                    list_entries(&self.pin_store(), collection, &state, &path)
+                }
+                Err(response) => response,
+            },
+            Request::Pin { folder, path, keep } => match self.listing(&folder) {
+                Ok((collection, state)) => {
+                    // One pin change at a time: each loads, changes and saves the whole record.
+                    let _one = self.pin_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    pin_entry(&self.pin_store(), collection, &state, &path, keep)
+                }
+                Err(response) => response,
+            },
         }
+    }
+
+    /// Where this device keeps its offline pins.
+    fn pin_store(&self) -> FilePinStore {
+        FilePinStore::for_paths(&self.paths)
+    }
+
+    /// The collection of the synced folder `folder` and its key-free listing as of the last
+    /// pass.
+    fn listing(
+        &self,
+        folder: &Path,
+    ) -> Result<(CollectionId, Arc<oxisoft_drive_core::RemoteState>), Response> {
+        let collection = {
+            let config = self.config();
+            let Some(synced) = config.folder(folder) else {
+                return Err(error(format!(
+                    "{} is not a synced folder",
+                    folder.display()
+                )));
+            };
+            synced.collection
+        };
+        let listing = self
+            .running()
+            .get(folder)
+            .and_then(|task| task.view().listing);
+        listing.map(|state| (collection, state)).ok_or_else(|| {
+            error(
+                "the folder hasn't synced yet: try again after its first sync (`oxidrive status`)",
+            )
+        })
     }
 
     /// The bridge's [`Device`] over this device's secrets for the server at `origin`.
@@ -587,6 +638,51 @@ fn error(message: impl Into<String>) -> Response {
     }
 }
 
+/// Answers [`Request::List`] from `state` and the stored pins of `collection`. The answer
+/// never repeats the path: an unknown path, a file and a deleted folder all read the same.
+fn list_entries(
+    store: &FilePinStore,
+    collection: CollectionId,
+    state: &oxisoft_drive_core::RemoteState,
+    path: &str,
+) -> Response {
+    let listed =
+        tree::load_pins(store, collection, state).and_then(|pins| tree::list(state, path, &pins));
+    match listed {
+        Ok(entries) => Response::Entries { entries },
+        Err(DriveError::NotFound) => error("not found: no folder at that path in the collection"),
+        Err(failure) => error(failure.to_string()),
+    }
+}
+
+/// Answers [`Request::Pin`]: changes the stored pins of `collection` and says whether the
+/// entry is kept offline now (an unpinned entry below a pinned folder still is).
+fn pin_entry(
+    store: &FilePinStore,
+    collection: CollectionId,
+    state: &oxisoft_drive_core::RemoteState,
+    path: &str,
+    keep: bool,
+) -> Response {
+    let changed = tree::pin_offline_stored(store, collection, state, path, keep).and_then(|pins| {
+        let node = tree::resolve(state, &tree::parse_account_path(path)?)?;
+        Ok(node.map_or_else(|| pins.everything(), |node| pins.is_offline(state, node)))
+    });
+    match changed {
+        Ok(true) if keep => Response::Done {
+            message: "kept offline on this device".to_owned(),
+        },
+        Ok(true) => Response::Done {
+            message: "unpinned, but still kept offline through a pin above it".to_owned(),
+        },
+        Ok(false) => Response::Done {
+            message: "no longer kept offline on this device".to_owned(),
+        },
+        Err(DriveError::NotFound) => error("not found: nothing at that path in the collection"),
+        Err(failure) => error(failure.to_string()),
+    }
+}
+
 /// Serves the CLI on `listener` until `stop` completes, one task per connection.
 pub async fn serve(mut listener: Listener, daemon: Arc<Daemon>, stop: impl Future<Output = ()>) {
     let mut stop = std::pin::pin!(stop);
@@ -796,6 +892,42 @@ mod tests {
             fresh.handle(Request::Status).await,
             Response::Status(Status::default())
         );
+    }
+
+    #[tokio::test]
+    async fn list_and_pin_need_a_synced_folder_that_has_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon_with(dir.path(), &signed_in(&[A]));
+        for request in [
+            Request::List {
+                folder: B.into(),
+                path: "/".into(),
+            },
+            Request::Pin {
+                folder: B.into(),
+                path: "/".into(),
+                keep: true,
+            },
+        ] {
+            let text = message(daemon.handle(request).await);
+            assert!(text.ends_with("is not a synced folder"), "{text}");
+        }
+        // Configured but not running (no pass yet): no listing to answer from.
+        for request in [
+            Request::List {
+                folder: A.into(),
+                path: "/".into(),
+            },
+            Request::Pin {
+                folder: A.into(),
+                path: "/".into(),
+                keep: true,
+            },
+        ] {
+            let text = message(daemon.handle(request).await);
+            assert!(text.starts_with("the folder hasn't synced yet"), "{text}");
+        }
+        assert!(!dir.path().join("data").exists(), "nothing stored");
     }
 
     #[tokio::test]
@@ -1014,6 +1146,7 @@ mod tests {
             let p = phone.handle(Request::Status).await;
             panic!("no sync recorded: laptop {l:?} phone {p:?}");
         }
+        listing_and_pins_follow_the_synced_collection(phone, phone_docs.path(), phone_dir).await;
 
         // No `oxidrive sync` from here: the phone's watcher wakes its pass, the server's
         // event socket tells the laptop, and the file arrives on its own.
@@ -1033,6 +1166,67 @@ mod tests {
         assert_eq!(std::fs::read(&back).unwrap(), b"hello from the phone");
         laptop.stop_folders().await;
         phone.stop_folders().await;
+    }
+
+    /// `ls` and `pin` over a folder that has synced `note.txt` from the server.
+    async fn listing_and_pins_follow_the_synced_collection(
+        daemon: &Arc<Daemon>,
+        folder: &Path,
+        dir: &Path,
+    ) {
+        let list = |path: &str| {
+            daemon.handle(Request::List {
+                folder: folder.to_owned(),
+                path: path.to_owned(),
+            })
+        };
+        let pin = |path: &str, keep| {
+            daemon.handle(Request::Pin {
+                folder: folder.to_owned(),
+                path: path.to_owned(),
+                keep,
+            })
+        };
+        let Response::Entries { entries } = list("/").await else {
+            panic!("no listing");
+        };
+        let note = entries
+            .iter()
+            .find(|entry| entry.name == "note.txt")
+            .unwrap_or_else(|| panic!("note.txt not listed: {entries:?}"));
+        assert_eq!(note.kind, oxisoft_drive_ffi::EntryKind::File);
+        assert_eq!(note.size, 21);
+        assert!(!note.offline);
+        // A file is not a folder to list; the error does not repeat the path.
+        let not_found = message(list("/note.txt").await);
+        assert!(!not_found.contains("note"), "{not_found}");
+
+        assert_eq!(
+            message(pin("/note.txt", true).await),
+            "kept offline on this device"
+        );
+        let Response::Entries { entries } = list("").await else {
+            panic!("no listing");
+        };
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.name == "note.txt" && entry.offline)
+        );
+        let collection = daemon.config().folder(folder).unwrap().collection;
+        assert!(crate::pins::pins_file(&dir.join("data"), collection).exists());
+        // The whole-collection pin covers the file; unpinning the file leaves it offline.
+        assert_eq!(message(pin("/", true).await), "kept offline on this device");
+        assert_eq!(
+            message(pin("/note.txt", false).await),
+            "unpinned, but still kept offline through a pin above it"
+        );
+        assert_eq!(
+            message(pin("/", false).await),
+            "no longer kept offline on this device"
+        );
+        let missing = message(pin("/nope.txt", true).await);
+        assert_eq!(missing, "not found: nothing at that path in the collection");
     }
 
     #[test]

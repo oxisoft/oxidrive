@@ -90,6 +90,32 @@ pub enum Command {
     /// The keystore key of a headless device (no OS keyring). Runs here, not in the daemon.
     #[command(subcommand)]
     Keystore(KeystoreCommand),
+    /// Lists one folder of a synced folder's collection as of its last sync; `*` marks
+    /// what this device keeps offline.
+    Ls {
+        /// The synced folder.
+        folder: PathBuf,
+        /// The path inside its collection, like `/Photos/2027`; the root without it.
+        #[arg(default_value = "/")]
+        path: String,
+        /// Print it as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Keeps an entry of a synced folder's collection offline on this device (`/` = all).
+    Pin {
+        /// The synced folder.
+        folder: PathBuf,
+        /// The path inside its collection, like `/Photos/2027`.
+        path: String,
+    },
+    /// Stops keeping an entry offline on this device.
+    Unpin {
+        /// The synced folder.
+        folder: PathBuf,
+        /// The path inside its collection.
+        path: String,
+    },
 }
 
 /// The keystore commands.
@@ -165,6 +191,15 @@ impl Command {
                 allow_mass_delete: *allow_mass_delete,
             },
             Self::Logs { lines } => Request::Logs { lines: *lines },
+            Self::Ls { folder, path, .. } => Request::List {
+                folder: absolute(folder),
+                path: path.clone(),
+            },
+            Self::Pin { folder, path } | Self::Unpin { folder, path } => Request::Pin {
+                folder: absolute(folder),
+                path: path.clone(),
+                keep: matches!(self, Self::Pin { .. }),
+            },
             Self::Keystore(_) => return None,
         })
     }
@@ -317,7 +352,10 @@ pub async fn send(
     };
     match ipc::exchange(stream, &request).await {
         Ok(response) => {
-            let json = matches!(command, Command::Status { json: true });
+            let json = matches!(
+                command,
+                Command::Status { json: true } | Command::Ls { json: true, .. }
+            );
             print(&response, json, now(), out, err)
         }
         Err(error) => {
@@ -342,6 +380,10 @@ pub fn print(
             .and_then(|text| writeln!(out, "{text}")),
         Response::Status(status) => write_status(status, now, out),
         Response::Logs { lines } => lines.iter().try_for_each(|line| writeln!(out, "{line}")),
+        Response::Entries { entries } if json => serde_json::to_string_pretty(entries)
+            .map_err(io::Error::other)
+            .and_then(|text| writeln!(out, "{text}")),
+        Response::Entries { entries } => write_entries(entries, out),
         Response::PairCode { code } => writeln!(
             out,
             "Approve this device on one already signed in:\n  oxidrive approve {code}"
@@ -358,6 +400,26 @@ pub fn print(
             ExitCode::FAILURE
         }
     }
+}
+
+/// One line per entry: `*` if kept offline, the size (`-` for folders), the name (folders
+/// end in `/`).
+fn write_entries(entries: &[oxisoft_drive_ffi::Entry], out: &mut dyn Write) -> io::Result<()> {
+    if entries.is_empty() {
+        return writeln!(out, "(empty)");
+    }
+    for entry in entries {
+        let mark = if entry.offline { '*' } else { ' ' };
+        match entry.kind {
+            oxisoft_drive_ffi::EntryKind::Folder => {
+                writeln!(out, "{mark} {:>12}  {}/", "-", entry.name)?;
+            }
+            oxisoft_drive_ffi::EntryKind::File => {
+                writeln!(out, "{mark} {:>12}  {}", entry.size, entry.name)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_status(status: &Status, now: u64, out: &mut dyn Write) -> io::Result<()> {
@@ -552,6 +614,63 @@ mod tests {
         );
         assert_eq!(request(&["logs"]), Request::Logs { lines: 100 });
         assert_eq!(request(&["logs", "-n", "5"]), Request::Logs { lines: 5 });
+        assert_eq!(
+            request(&["ls", "Docs"]),
+            Request::List {
+                folder: PathBuf::from("/home/me/Docs"),
+                path: "/".to_owned(),
+            }
+        );
+        assert_eq!(
+            request(&["ls", "/srv/photos", "/2027", "--json"]),
+            Request::List {
+                folder: PathBuf::from("/srv/photos"),
+                path: "/2027".to_owned(),
+            }
+        );
+        assert_eq!(
+            request(&["pin", "Docs", "/a.txt"]),
+            Request::Pin {
+                folder: PathBuf::from("/home/me/Docs"),
+                path: "/a.txt".to_owned(),
+                keep: true,
+            }
+        );
+        assert_eq!(
+            request(&["unpin", "Docs", "/"]),
+            Request::Pin {
+                folder: PathBuf::from("/home/me/Docs"),
+                path: "/".to_owned(),
+                keep: false,
+            }
+        );
+    }
+
+    #[test]
+    fn listings_are_printed_with_offline_marks() {
+        let entry = |name: &str, kind, size, offline| oxisoft_drive_ffi::Entry {
+            name: name.to_owned(),
+            kind,
+            size,
+            modified: 0,
+            offline,
+        };
+        let entries = Response::Entries {
+            entries: vec![
+                entry("Photos", oxisoft_drive_ffi::EntryKind::Folder, 0, true),
+                entry("a.txt", oxisoft_drive_ffi::EntryKind::File, 21, false),
+            ],
+        };
+        let (code, text, err) = printed(&entries, false);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(text, "*            -  Photos/\n            21  a.txt\n");
+        assert_eq!(err, "");
+        let (_, json, _) = printed(&entries, true);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value[1]["name"], "a.txt");
+        assert_eq!(value[0]["offline"], true);
+        let (_, empty, _) = printed(&Response::Entries { entries: vec![] }, false);
+        assert_eq!(empty, "(empty)\n");
     }
 
     #[test]

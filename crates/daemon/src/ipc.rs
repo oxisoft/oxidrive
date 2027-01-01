@@ -74,6 +74,24 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    /// The entries directly inside one folder of a synced folder's collection, as of its
+    /// last pass (docs/ffi.md, stage 3b).
+    List {
+        /// The synced folder (absolute).
+        folder: PathBuf,
+        /// The account path inside its collection, `/`-separated (`/` = the root).
+        path: String,
+    },
+    /// Keep (`keep`) or stop keeping an entry of a synced folder's collection offline on
+    /// this device; the root pins the whole collection.
+    Pin {
+        /// The synced folder (absolute).
+        folder: PathBuf,
+        /// The account path inside its collection, `/`-separated (`/` = the root).
+        path: String,
+        /// Pin (`true`) or unpin.
+        keep: bool,
+    },
 }
 
 /// What the daemon answers.
@@ -96,6 +114,11 @@ pub enum Response {
     PairCode {
         /// The code to approve on a signed-in device.
         code: String,
+    },
+    /// The answer to [`Request::List`]: folders first, then files, each by name.
+    Entries {
+        /// The entries.
+        entries: Vec<oxisoft_drive_ffi::Entry>,
     },
     /// The request failed.
     Error {
@@ -406,6 +429,15 @@ mod tests {
                 code: "c".into(),
                 name: Some("phone".into()),
             },
+            Request::List {
+                folder: "/a".into(),
+                path: "/Photos".into(),
+            },
+            Request::Pin {
+                folder: "/a".into(),
+                path: "/".into(),
+                keep: true,
+            },
         ];
         for request in requests {
             let mut bytes = Vec::new();
@@ -473,6 +505,16 @@ mod tests {
                 lines: vec!["a".into(), "b".into()],
             },
             Response::PairCode { code: "c".into() },
+            Response::Entries {
+                entries: vec![oxisoft_drive_ffi::Entry {
+                    name: "a.jpg".into(),
+                    kind: oxisoft_drive_ffi::EntryKind::File,
+                    size: 3,
+                    modified: 1_798_761_600,
+                    offline: true,
+                }],
+            },
+            Response::Entries { entries: vec![] },
             Response::Error {
                 message: "no".into(),
             },

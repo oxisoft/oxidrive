@@ -76,6 +76,11 @@ upload, download, backup status, devices, wipe.
    open) the pass publishes `Engine::listing()`, a copy of the replayed collection made by
    `RemoteState::without_keys` (same tree, sizes and times, no node key, no content key, no
    chunk list), so what the IPC side holds opens no record and no chunk; an unchanged
-   collection keeps the same `Arc`. Next: the `ls` / `pin` IPC requests over that view and
-   `FilePinStore`, then upload and download through the engine, backup status over the inbox.
+   collection keeps the same `Arc`. The IPC requests `list {folder, path}` (answer
+   `entries`) and `pin {folder, path, keep}` read that view and `FilePinStore`; a folder that
+   has not finished a pass yet has no view to answer from and says so. Pin changes run one at
+   a time (each rewrites the whole record), and a pin answer says whether the entry is
+   offline now (an unpinned file below a pinned folder still is). Not-found answers never
+   repeat the path. CLI: `oxidrive ls`, `oxidrive pin`, `oxidrive unpin` (docs/client.md).
+   Next: upload and download through the engine, backup status over the inbox.
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.
