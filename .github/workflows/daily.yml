@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "17 5 * * *"
   workflow_dispatch:
+    inputs:
+      seeds:
+        description: "converge: comma-separated seeds to replay (empty = this run's 20 new ones)"
+        required: false
+        default: ""
 
 permissions: {}
 
@@ -31,7 +36,8 @@ jobs:
 
   # End to end (crates/it/tests/converge.rs, DR-114): one server and two daemons, random
   # offline edits and a conflict. Every push runs one fixed seed; this runs 20 new ones a
-  # day. A failure names its seed: replay it with OXIDRIVE_IT_SEEDS=<seed>.
+  # day. A failure names its seed: replay it with OXIDRIVE_IT_SEEDS=<seed>, locally or here
+  # with `gh workflow run Daily --field seeds=<seed,...>`.
   converge:
     name: it converge (${{ matrix.os }})
     strategy:
@@ -52,8 +58,9 @@ jobs:
       - name: cargo nextest (20 seeds)
         env:
           RUN: ${{ github.run_number }}
+          SEEDS: ${{ inputs.seeds }}
         run: |
-          OXIDRIVE_IT_SEEDS="$(seq -s, $((RUN * 20)) $((RUN * 20 + 19)))"
+          OXIDRIVE_IT_SEEDS="${SEEDS:-$(seq -s, $((RUN * 20)) $((RUN * 20 + 19)))}"
           export OXIDRIVE_IT_SEEDS
           echo "seeds: $OXIDRIVE_IT_SEEDS"
           cargo nextest run -p oxisoft-drive-it --profile ci -E 'test(converge)'
