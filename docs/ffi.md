@@ -40,6 +40,13 @@ upload, download, backup status, devices, wipe.
    Done so far: `oxisoft_drive_ffi::account` (signup, pairing, approve, folder keys) and
    `oxisoft_drive_ffi::secrets` (`SecretStore`, `DeviceSecrets`, `SecretError`, `MemoryStore`).
    The daemon re-exports both under its old paths and keeps only its own stores (keystore
-   file, OS keyring). Next: a `Drive` implementation over them.
+   file, OS keyring). `oxisoft_drive_ffi::Device` (stage 3a) carries the account half of
+   `Drive` over them: `account_state`, `sign_up`, `pair_request`, `pair_finish` (and
+   `pair_finish_within` for a polling caller), `approve`, `unlock`, `lock`. It takes the store,
+   the remembered server, the device name and a CSPRNG factory (a fresh generator per
+   operation). Pairing codes travel as hex (`encode_pairing_code` / `decode_pairing_code`).
+   Errors map to `DriveError` from fixed reasons only: collection names, store paths and
+   server messages never pass. Next: the daemon's IPC signup/pair/approve run through
+   `Device`, replacing its own copies of the code helpers.
 3. Listing, pin offline, upload and download over the engine; backup status over the inbox.
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.

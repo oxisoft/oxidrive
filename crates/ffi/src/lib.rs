@@ -14,11 +14,13 @@
 //! front ends log errors and logs must stay free of both (app architecture §8).
 
 pub mod account;
+pub mod device;
 mod error;
 mod recovery;
 pub mod secrets;
 mod view;
 
+pub use device::Device;
 pub use error::DriveError;
 pub use recovery::RecoveryPhrase;
 pub use view::{
