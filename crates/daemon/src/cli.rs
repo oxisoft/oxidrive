@@ -508,8 +508,11 @@ fn write_entries(entries: &[oxisoft_drive_ffi::Entry], out: &mut dyn Write) -> i
 fn write_status(status: &Status, now: u64, out: &mut dyn Write) -> io::Result<()> {
     match &status.server {
         Some(origin) => {
+            // Only a folder opens an event socket: with none, "offline" would be wrong.
             let link = if status.connected {
                 "connected"
+            } else if status.folders.is_empty() {
+                "signed in, no folders"
             } else {
                 "offline"
             };
@@ -979,6 +982,22 @@ mod tests {
         assert_eq!(
             empty,
             "server: not signed in\nfolders: none (oxidrive folder add <path>)\n"
+        );
+        let signed_in = |connected, folders| Status {
+            server: Some("https://d.example".to_owned()),
+            connected,
+            folders,
+        };
+        let (_, bare, _) = printed(&Response::Status(signed_in(false, vec![])), false);
+        assert_eq!(
+            bare,
+            "server: https://d.example (signed in, no folders)\nfolders: none (oxidrive folder add <path>)\n"
+        );
+        let idle = vec![folder("/a", FolderState::Idle, None)];
+        let (_, down, _) = printed(&Response::Status(signed_in(false, idle)), false);
+        assert!(
+            down.starts_with("server: https://d.example (offline)\n"),
+            "{down}"
         );
     }
 

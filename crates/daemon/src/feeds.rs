@@ -10,6 +10,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use oxisoft_drive_client::FolderWatcher;
@@ -51,6 +52,51 @@ pub fn notice_trigger(notice: &Notice, collection: &CollectionId) -> Option<Trig
     }
 }
 
+/// How many folders' event sockets are connected right now, shared by every folder of the
+/// daemon: `oxidrive status` reports the link as connected while any is.
+#[derive(Debug, Clone, Default)]
+pub struct Links(Arc<AtomicUsize>);
+
+impl Links {
+    /// Whether any folder's event socket is connected.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0
+    }
+}
+
+/// One folder's share of [`Links`]: counted while its socket is up, and no longer once the
+/// socket drops or its feed stops (dropped with the aborted task).
+#[derive(Debug)]
+struct Link {
+    links: Links,
+    up: bool,
+}
+
+impl Link {
+    fn new(links: Links) -> Self {
+        Self { links, up: false }
+    }
+
+    fn set(&mut self, up: bool) {
+        if up == self.up {
+            return;
+        }
+        if up {
+            self.links.0.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.links.0.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.up = up;
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
 /// The watcher and event-socket tasks of one folder; dropping it stops them.
 #[derive(Debug, Default)]
 pub struct Feeds {
@@ -66,21 +112,29 @@ impl Drop for Feeds {
 }
 
 /// Starts the feeds of the folder at `root` syncing `collection`: its watcher and the
-/// event socket of `session`, both sending into `triggers`. Needs a tokio runtime.
+/// event socket of `session`, both sending into `triggers`; the socket counts in `links`
+/// while it is connected. Needs a tokio runtime.
 #[must_use]
 pub fn start(
     root: &Path,
     collection: CollectionId,
     session: Arc<Session>,
     triggers: &mpsc::Sender<Trigger>,
+    links: &Links,
 ) -> Feeds {
     let mut feeds = watch(root, triggers);
     let mut events = Events::start(session);
     let sender = triggers.clone();
+    let mut link = Link::new(links.clone());
     feeds.tasks.push(tokio::spawn(async move {
         while let Some(notice) = events.next().await {
-            if let Notice::Disconnected(reason) = &notice {
-                tracing::info!(%reason, "event socket down, polling every minute");
+            match &notice {
+                Notice::Connected => link.set(true),
+                Notice::Disconnected(reason) => {
+                    link.set(false);
+                    tracing::info!(%reason, "event socket down, polling every minute");
+                }
+                Notice::Event(_) => {}
             }
             if let Some(trigger) = notice_trigger(&notice, &collection)
                 && sender.send(trigger).await.is_err()
@@ -242,6 +296,36 @@ mod tests {
         assert_eq!(storage(Some(100), None), None);
         assert_eq!(storage(Some(80), Some(100)), None);
         assert_eq!(storage(None, Some(100)), None);
+    }
+
+    #[test]
+    fn links_count_each_socket_once_until_dropped() {
+        let links = Links::default();
+        let count = || links.0.load(Ordering::SeqCst);
+        assert!(!links.any());
+        let mut a = Link::new(links.clone());
+        let mut b = Link::new(links.clone());
+        a.set(true);
+        a.set(true);
+        assert!(links.any());
+        assert_eq!(count(), 1);
+        b.set(true);
+        assert_eq!(count(), 2);
+        a.set(false);
+        a.set(false);
+        assert_eq!(count(), 1);
+        assert!(links.any(), "b is still up");
+        drop(b);
+        assert_eq!(count(), 0);
+        assert!(!links.any());
+        a.set(true);
+        drop(a);
+        assert_eq!(count(), 0);
+        // A link that never came up takes nothing away when dropped.
+        let mut c = Link::new(links.clone());
+        c.set(true);
+        drop(Link::new(links.clone()));
+        assert_eq!(count(), 1);
     }
 
     #[tokio::test]

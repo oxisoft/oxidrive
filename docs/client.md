@@ -139,6 +139,10 @@ joins the account's collection of that name. Names are sealed inside each collec
 config, so the daemon opens every collection to read them. A new collection is refused
 when another one already has its name, so a later join by name stays unambiguous.
 
+`status` shows the server as `connected` while at least one folder's event socket is up,
+`offline` while none is (changes then arrive by the minute-by-minute polling), and
+`signed in, no folders` when there is no folder to open a socket for.
+
 **Running it.** Sample service files ship in `contrib/`: a systemd user unit
 (`contrib/systemd/oxidrived.service`, `systemctl --user enable --now oxidrived`, sandboxed and
 kept out of swap with `MemorySwapMax=0`) and a launchd user agent

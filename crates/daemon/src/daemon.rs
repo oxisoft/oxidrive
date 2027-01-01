@@ -116,6 +116,8 @@ pub struct Daemon {
     pin_lock: Mutex<()>,
     /// Held while a backup record changes, for the same reason.
     backup_lock: Mutex<()>,
+    /// The folders' event sockets that are connected now.
+    links: feeds::Links,
 }
 
 impl Daemon {
@@ -136,6 +138,7 @@ impl Daemon {
             pairing: Mutex::new(false),
             pin_lock: Mutex::new(()),
             backup_lock: Mutex::new(()),
+            links: feeds::Links::default(),
         })
     }
 
@@ -214,7 +217,13 @@ impl Daemon {
         )
         .await
         .map_err(|failure| failure.to_string())?;
-        let feeds = feeds::start(&folder.path, folder.collection, session, triggers);
+        let feeds = feeds::start(
+            &folder.path,
+            folder.collection,
+            session,
+            triggers,
+            &self.links,
+        );
         Ok(Fed::new(pass, feeds))
     }
 
@@ -596,7 +605,7 @@ impl Daemon {
         let running = self.running();
         Status {
             server: config.server.as_ref().map(|server| server.origin.clone()),
-            connected: false,
+            connected: self.links.any(),
             folders: config
                 .folders
                 .iter()
@@ -1330,8 +1339,28 @@ mod tests {
             panic!("not pushed back: laptop {l:?} phone {p:?}");
         }
         assert_eq!(std::fs::read(&back).unwrap(), b"hello from the phone");
-        laptop.stop_folders().await;
-        phone.stop_folders().await;
+        // Both folders' event sockets are up: `oxidrive status` says connected (DR-152).
+        for daemon in [laptop, phone] {
+            assert!(
+                linked(daemon, true).await,
+                "not connected: {:?}",
+                daemon.status()
+            );
+        }
+    }
+
+    /// Whether `daemon`'s status reports the event socket as `connected` within 30 s.
+    async fn linked(daemon: &Arc<Daemon>, connected: bool) -> bool {
+        for _ in 0..300 {
+            let Response::Status(status) = daemon.handle(Request::Status).await else {
+                panic!("no status");
+            };
+            if status.connected == connected {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
     }
 
     /// `ls`, `pin` and `get` over a folder that has synced `note.txt` from the server.
@@ -1581,7 +1610,18 @@ mod tests {
             assert!(saved.server.is_some());
 
             folders_share_a_collection(&laptop, laptop_dir.path(), &phone, phone_dir.path()).await;
+            // The server goes: the sockets drop and the status says offline again.
             stop(server).await;
+            for daemon in [&laptop, &phone] {
+                assert!(
+                    linked(daemon, false).await,
+                    "still connected: {:?}",
+                    daemon.status()
+                );
+            }
+            laptop.stop_folders().await;
+            phone.stop_folders().await;
+            assert!(!laptop.status().connected && !phone.status().connected);
         });
     }
 
