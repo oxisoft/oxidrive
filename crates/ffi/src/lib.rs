@@ -14,6 +14,7 @@
 //! front ends log errors and logs must stay free of both (app architecture §8).
 
 pub mod account;
+pub mod backup;
 pub mod device;
 mod error;
 mod recovery;

@@ -118,5 +118,19 @@ upload, download, backup status, devices, wipe.
    the file right away. Answers never repeat a path: "not found" for a missing parent, "already
    has an entry of that name" for a taken name, "not a valid path" for the root. CLI:
    `oxidrive put`.
-   Next: backup status over the inbox.
+   Backup status (`oxisoft_drive_ffi::backup`): a locked phone cannot list the inbox, so the
+   status comes from the device's own `BackupLedger` per library collection: the backup
+   switch, the last upload time (never goes back) and the uploads not seen claimed yet (item
+   ID + chunk epoch from core's `Uploaded`). `status(waiting)` gives `BackupStatus`; `waiting`
+   is the app's own queue of local photos, which the crate never sees. On unlock, after the
+   claim pass, the app runs `Engine::check_uploads(&ledger.uploads())` and
+   `apply_check`: claimed and missing items leave the list, waiting ones stay, and the missing
+   ones come back to the app to upload again through the normal sync. Turning backup off
+   keeps the pending items. Stored in a `BackupStore` (`MemoryBackupStore` for tests;
+   `load_ledger`, `update_ledger`) as `BackupLedger::encode`: version byte (1), `1`/`0` switch,
+   `1` + u64 BE milliseconds or `0` for the last upload, then per item its ID and u32 BE epoch
+   by ascending ID; canonical only, anything else a name-free `Local` error. IDs, epochs and a
+   time only: no photo names, no local asset IDs, no keys.
+   Next: wire the ledger into the mobile upload path (record after each `InboxUploader`
+   upload) and the daemon (IPC `backup` status), then rebase on origin/main before merge.
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.
