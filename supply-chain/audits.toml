@@ -7,6 +7,24 @@ criteria = "safe-to-deploy"
 delta = "2.11.1 -> 2.12.0"
 notes = "Docs, lint-name renames, checked_add + SAFETY comment in encode_append, bounded 128-byte stack fast path in encode_write, precomputed Vec capacity in Specification::encoding. No new unsafe, no build script, no I/O. (DR-146)"
 
+[[audits.zbus]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "6.11.0 -> 6.12.0"
+notes = "Reviewed for RUSTSEC-2026-0752 (object tree deadlock fix): new unsafe is a refactor of to_writer_for_signature into to_writer_in with the same safety contract; zbus_utils string::from_bytes uses from_utf8_unchecked only after a checked word scan of all bytes for null/non-ASCII (verified all lengths covered). No build script, process, network or file access added."
+
+[[audits.zbus_macros]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "6.11.0 -> 6.12.0"
+notes = "Reviewed for RUSTSEC-2026-0752 (object tree deadlock fix): new unsafe is a refactor of to_writer_for_signature into to_writer_in with the same safety contract; zbus_utils string::from_bytes uses from_utf8_unchecked only after a checked word scan of all bytes for null/non-ASCII (verified all lengths covered). No build script, process, network or file access added."
+
+[[audits.zbus_utils]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "6.2.1 -> 6.3.0"
+notes = "Reviewed for RUSTSEC-2026-0752 (object tree deadlock fix): new unsafe is a refactor of to_writer_for_signature into to_writer_in with the same safety contract; zbus_utils string::from_bytes uses from_utf8_unchecked only after a checked word scan of all bytes for null/non-ASCII (verified all lengths covered). No build script, process, network or file access added."
+
 [[trusted.async-trait]]
 criteria = "safe-to-deploy"
 user-id = 3618 # David Tolnay (dtolnay)

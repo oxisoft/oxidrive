@@ -237,6 +237,9 @@ where
 /// Prefix of the errors reading the local file of an import (they never repeat its path).
 const LOCAL_READ: &str = "can't read the local file";
 
+/// The error for a local path that is a folder or another non-file.
+const NOT_REGULAR: &str = "the local path is not a regular file";
+
 /// The local file an import reads: a regular file, read in blocks; growing or shrinking
 /// while read fails the import ([`FsError::Changed`]), so nothing half-read is committed.
 struct LocalSource {
@@ -255,13 +258,16 @@ impl LocalSource {
         }
         let file = std::fs::File::open(path).map_err(|failure| match failure.kind() {
             std::io::ErrorKind::NotFound => "no local file at that path".to_owned(),
+            // Windows refuses to open a folder as a file (access denied): name it the same
+            // as on Unix, where the open works and the metadata check below refuses it.
+            _ if path.is_dir() => NOT_REGULAR.to_owned(),
             kind => format!("{LOCAL_READ}: {kind}"),
         })?;
         let meta = file
             .metadata()
             .map_err(|failure| format!("{LOCAL_READ}: {}", failure.kind()))?;
         if !meta.is_file() {
-            return Err("the local path is not a regular file".to_owned());
+            return Err(NOT_REGULAR.to_owned());
         }
         let mtime_ms = meta
             .modified()
@@ -416,6 +422,38 @@ mod part_tests {
             };
             assert_eq!(error, want);
         }
+    }
+
+    /// A folder or file that can't be opened: a folder still says so (as on Windows,
+    /// where folders never open as files), a file says it can't be read.
+    #[cfg(unix)]
+    #[test]
+    fn an_unopenable_folder_is_not_a_regular_file_and_an_unopenable_file_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("locked");
+        std::fs::create_dir(&folder).unwrap();
+        let file = dir.path().join("locked.txt");
+        std::fs::write(&file, b"x").unwrap();
+        for path in [&folder, &file] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let results = [
+            LocalSource::open(&folder).err(),
+            LocalSource::open(&file).err(),
+        ];
+        for path in [&folder, &file] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        if results[1].is_none() {
+            // Running as root: permissions don't stop the open, nothing to check.
+            return;
+        }
+        assert_eq!(results[0].as_deref(), Some(NOT_REGULAR));
+        assert_eq!(
+            results[1].as_deref(),
+            Some("can't read the local file: permission denied")
+        );
     }
 }
 
