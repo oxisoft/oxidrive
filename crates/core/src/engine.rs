@@ -131,6 +131,56 @@ struct Pending {
     base: Option<BaseEntry>,
 }
 
+/// One file's content on its way up: cut into chunks, hashed, and batched for the server.
+struct ChunkUpload {
+    chunker: Chunker,
+    keys: ChunkKeys,
+    hasher: KeyedHasher,
+    chunks: Vec<ChunkRef>,
+    batch: Vec<(ChunkId, Vec<u8>)>,
+    batch_bytes: usize,
+    buffer: Vec<u8>,
+}
+
+impl ChunkUpload {
+    fn new(file_key: &FileKey, keys: &CollectionKeys, params: ChunkParams) -> Self {
+        let key = keys.current();
+        Self {
+            chunker: Chunker::new(&file_key.chunking(), params),
+            keys: ChunkKeys::new(file_key, key.epoch()),
+            hasher: KeyedHasher::new(&key.id()),
+            chunks: Vec::new(),
+            batch: Vec::new(),
+            batch_bytes: 0,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// Adds `block` and cuts every chunk that is complete (all that is left at `eof`).
+    fn push(&mut self, block: &[u8], eof: bool) {
+        self.buffer.extend_from_slice(block);
+        while eof || self.buffer.len() >= self.chunker.params().max() as usize {
+            let Some(cut) = self.chunker.next_cut(&self.buffer, eof) else {
+                break;
+            };
+            let chunk: Vec<u8> = self.buffer.drain(..cut).collect();
+            let id = ChunkId(self.keys.chunk_id(&chunk));
+            self.hasher.update(&chunk);
+            self.chunks.push(ChunkRef {
+                id,
+                len: u32::try_from(chunk.len()).unwrap_or(u32::MAX),
+            });
+            self.batch_bytes += chunk.len();
+            self.batch.push((id, chunk));
+        }
+    }
+
+    fn take_batch(&mut self) -> Vec<(ChunkId, Vec<u8>)> {
+        self.batch_bytes = 0;
+        std::mem::take(&mut self.batch)
+    }
+}
+
 /// Mutable bookkeeping while one plan executes.
 struct Run {
     /// Where each node is now.
@@ -1209,63 +1259,232 @@ where
         stat: Stat,
         file_key: &FileKey,
     ) -> Result<Option<(FileInfo, Stat)>, EngineError> {
-        let key = self.config.keys.current();
-        let chunker = Chunker::new(&file_key.chunking(), self.config.chunk_params);
-        let chunk_keys = ChunkKeys::new(file_key, key.epoch());
-        let mut hasher = KeyedHasher::new(&key.id());
-        let mut chunks = Vec::new();
-        let mut batch: Vec<(ChunkId, Vec<u8>)> = Vec::new();
-        let mut batch_bytes = 0;
-        let mut buffer = Vec::new();
+        let mut upload = ChunkUpload::new(file_key, &self.config.keys, self.config.chunk_params);
         let mut offset = 0;
-        let mut eof = false;
         loop {
-            while !eof && buffer.len() < chunker.params().max() as usize {
-                let block = match self.fs.read(path, offset, READ_BLOCK).await {
-                    Ok(block) => block,
-                    Err(FsError::NotFound) => return Ok(None),
-                    Err(error) => return Err(error.into()),
-                };
-                offset += block.len() as u64;
-                eof = block.len() < READ_BLOCK;
-                buffer.extend_from_slice(&block);
-            }
-            let Some(cut) = chunker.next_cut(&buffer, eof) else {
-                break;
+            let block = match self.fs.read(path, offset, READ_BLOCK).await {
+                Ok(block) => block,
+                Err(FsError::NotFound) => return Ok(None),
+                Err(error) => return Err(error.into()),
             };
-            let chunk: Vec<u8> = buffer.drain(..cut).collect();
-            let id = ChunkId(chunk_keys.chunk_id(&chunk));
-            hasher.update(&chunk);
-            chunks.push(ChunkRef {
-                id,
-                len: u32::try_from(chunk.len()).unwrap_or(u32::MAX),
-            });
-            batch_bytes += chunk.len();
-            batch.push((id, chunk));
-            if batch_bytes >= UPLOAD_BATCH_BYTES {
-                self.flush_chunks(&chunk_keys, std::mem::take(&mut batch))
-                    .await?;
-                batch_bytes = 0;
+            offset += block.len() as u64;
+            let eof = block.len() < READ_BLOCK;
+            self.feed_chunks(&mut upload, &block, eof).await?;
+            if eof {
+                break;
             }
         }
-        self.flush_chunks(&chunk_keys, batch).await?;
         let Some(FsEntry::File(after)) = self.fs.stat(path).await? else {
             return Ok(None);
         };
         if after.size != stat.size || after.mtime_ms != stat.mtime_ms || offset != stat.size {
             return Ok(None);
         }
+        let (content_hash, chunks) = self.finish_chunks(upload).await?;
         Ok(Some((
             FileInfo {
                 sealed: None,
                 size: stat.size,
                 mtime_ms: stat.mtime_ms,
                 executable: stat.executable,
-                content_hash: ContentHash(hasher.finalize()),
+                content_hash,
                 chunks,
             },
             after,
         )))
+    }
+
+    /// Adds a new file to the collection from `source`, without the synced folder or its
+    /// index: the bridge's `upload` for a device that keeps no full copy (docs/ffi.md).
+    /// `parent` is a live folder (`None`: the root) and `name` must be free in it. `source`
+    /// is asked for up to the given number of bytes at a time; a shorter answer ends the
+    /// file. Returns the new node. A device with a full copy gets the file on its next sync,
+    /// like any other device's upload.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::NotFound`] when `parent` is not a live folder, [`FsError::AlreadyExists`]
+    /// when a live entry of that name is there (checked again after every lost race), the
+    /// source's own error, a server or verification error (a full server pauses later
+    /// content uploads as in a sync), [`EngineError::Halted`],
+    /// [`EngineError::DeviceList`], or [`EngineError::TooManyRetries`].
+    pub async fn import_file<Src>(
+        &mut self,
+        parent: Option<NodeId>,
+        name: Name,
+        mtime_ms: i64,
+        executable: bool,
+        mut source: Src,
+    ) -> Result<NodeId, EngineError>
+    where
+        Src: FnMut(usize) -> Result<Vec<u8>, FsError> + Send,
+    {
+        if let Some(alarm) = self.state.halted {
+            return Err(EngineError::Halted(alarm));
+        }
+        if let Some(error) = &self.refused {
+            return Err(EngineError::DeviceList(error.clone()));
+        }
+        let result = self
+            .import_attempts(parent, name, mtime_ms, executable, &mut source)
+            .await;
+        if result.is_err()
+            && let Ok(state) = self.index.load().await
+        {
+            // As after a failed sync: continue from the index.
+            self.remote = RemoteState {
+                head: state.head,
+                entries: state.remote.clone(),
+            };
+            self.state = state;
+        }
+        result
+    }
+
+    async fn import_attempts<Src>(
+        &mut self,
+        parent: Option<NodeId>,
+        name: Name,
+        mtime_ms: i64,
+        executable: bool,
+        source: &mut Src,
+    ) -> Result<NodeId, EngineError>
+    where
+        Src: FnMut(usize) -> Result<Vec<u8>, FsError> + Send,
+    {
+        self.refresh_remote().await?;
+        self.import_place(parent, &name)?;
+        let node = NodeId::random(&mut self.rng);
+        // The file's key comes first: its chunks are sealed under it (DR-121).
+        let (key, key_gen) = self.node_key(node, false);
+        let mut upload = ChunkUpload::new(
+            &key.to_file_key(),
+            &self.config.keys,
+            self.config.chunk_params,
+        );
+        let mut size = 0u64;
+        let sent = async {
+            loop {
+                let block = source(READ_BLOCK)?;
+                size += block.len() as u64;
+                let eof = block.len() < READ_BLOCK;
+                self.feed_chunks(&mut upload, &block, eof).await?;
+                if eof {
+                    break;
+                }
+            }
+            self.finish_chunks(upload).await
+        }
+        .await;
+        let (content_hash, chunks) = match sent {
+            Err(EngineError::Server(error)) if error.full().is_some() => {
+                self.full = error.full();
+                return Err(EngineError::Server(error));
+            }
+            other => other?,
+        };
+        let info = FileInfo {
+            sealed: None,
+            size,
+            mtime_ms,
+            executable,
+            content_hash,
+            chunks,
+        };
+        let mut report = SyncReport::default();
+        for attempt in 0..MAX_ATTEMPTS {
+            if attempt > 0 {
+                self.refresh_remote().await?;
+                self.import_place(parent, &name)?;
+            }
+            let version = self.next_version();
+            let pending = Pending {
+                node,
+                payload: NodePayload {
+                    format: NODE_FORMAT,
+                    parent,
+                    name: name.clone(),
+                    kind: NodeKind::File(info.clone()),
+                    version,
+                    base: None,
+                    key: Some(key.clone()),
+                    key_gen,
+                },
+                // Not in the synced folder: the index keeps no entry for it.
+                base: None,
+            };
+            if self.commit_uploads(vec![pending], &mut report).await? {
+                return Ok(node);
+            }
+        }
+        Err(EngineError::TooManyRetries)
+    }
+
+    /// Fetches and verifies new commits into the replayed state and the index.
+    async fn refresh_remote(&mut self) -> Result<(), EngineError> {
+        let chain_keys = devices::chain_keys(&self.config.trusted, &self.revoked);
+        let txn = self
+            .remote
+            .refresh(
+                &self.server,
+                self.config.collection,
+                &self.config.keys,
+                &chain_keys,
+            )
+            .await?;
+        drop(chain_keys);
+        self.commit_index(txn).await
+    }
+
+    /// Checks that `parent` is the root or a live folder and that no live entry there is
+    /// called `name` (by the folder's name rules, so no device sees two entries at one place).
+    fn import_place(&self, parent: Option<NodeId>, name: &Name) -> Result<(), EngineError> {
+        if let Some(parent) = parent
+            && !self
+                .remote_entry(parent)
+                .is_some_and(|entry| matches!(entry.node.kind, RemoteKind::Folder))
+        {
+            return Err(EngineError::Fs(FsError::NotFound));
+        }
+        let case_insensitive = self.fs.rules().case_insensitive;
+        let taken = self.remote.entries.values().any(|entry| {
+            entry.node.parent == parent
+                && !matches!(entry.node.kind, RemoteKind::Deleted)
+                && if case_insensitive {
+                    entry.node.name.fold_case() == name.fold_case()
+                } else {
+                    entry.node.name == *name
+                }
+        });
+        if taken {
+            return Err(EngineError::Fs(FsError::AlreadyExists));
+        }
+        Ok(())
+    }
+
+    /// Cuts what `block` completes into chunks and sends a batch once it is big enough.
+    async fn feed_chunks(
+        &mut self,
+        upload: &mut ChunkUpload,
+        block: &[u8],
+        eof: bool,
+    ) -> Result<(), EngineError> {
+        upload.push(block, eof);
+        if upload.batch_bytes >= UPLOAD_BATCH_BYTES {
+            let batch = upload.take_batch();
+            self.flush_chunks(&upload.keys, batch).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends the last batch; the content hash and the chunk list of the whole file.
+    async fn finish_chunks(
+        &mut self,
+        mut upload: ChunkUpload,
+    ) -> Result<(ContentHash, Vec<ChunkRef>), EngineError> {
+        let batch = upload.take_batch();
+        self.flush_chunks(&upload.keys, batch).await?;
+        Ok((ContentHash(upload.hasher.finalize()), upload.chunks))
     }
 
     /// Uploads the chunks of `batch` the server doesn't have.

@@ -769,3 +769,109 @@ fn export_streams_a_files_content_without_touching_the_folder() {
     let result = oxisoft_drive_testkit::block_on(a.engine.export_file(big_node, |_| Ok(())));
     assert!(result.is_err(), "{result:?}");
 }
+
+/// `import_file` (the bridge's upload, docs/ffi.md) adds a file to the collection from a
+/// source without touching the importing device's folder; another device gets it on its next
+/// sync. A missing or non-folder parent is not found, a taken name (by the folder's rules)
+/// already exists, and a source error stops the import with nothing committed.
+#[test]
+fn import_adds_a_file_without_touching_the_folder() {
+    use oxisoft_drive_core::{EngineError, FsError};
+    let world = World::new(FsRules::default(), 2);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("docs/old.txt"), b"old");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    let docs = node_named(&a, "docs");
+    let old = node_named(&a, "old.txt");
+    let head = a.engine.state().head;
+
+    let mut big = vec![0; 3_000_000];
+    ChaCha20Rng::from_seed([7; 32]).fill_bytes(&mut big);
+    let mut at = 0;
+    let mut asks = 0;
+    let node = oxisoft_drive_testkit::block_on(a.engine.import_file(
+        Some(docs),
+        oxisoft_drive_proto::Name::new("new.bin").unwrap(),
+        1_700_000_000_000,
+        false,
+        |max| {
+            asks += 1;
+            let end = (at + max).min(big.len());
+            let block = big[at..end].to_vec();
+            at = end;
+            Ok(block)
+        },
+    ))
+    .unwrap();
+    assert!(asks > 1, "read block by block");
+    assert_ne!(a.engine.state().head, head);
+    // The importing device's folder has no copy, and its index no entry for it.
+    assert!(a.fs.content(&path("docs/new.bin")).is_none());
+    assert!(!a.engine.state().base.contains_key(&node));
+
+    let mut out = Vec::new();
+    oxisoft_drive_testkit::block_on(a.engine.export_file(node, |bytes| {
+        out.extend_from_slice(bytes);
+        Ok(())
+    }))
+    .unwrap();
+    assert_eq!(out, big);
+
+    // Another device downloads it like any upload.
+    b.sync().unwrap();
+    assert_eq!(
+        b.fs.content(&path("docs/new.bin")).as_deref(),
+        Some(&big[..])
+    );
+
+    let head = a.engine.state().head;
+    let one = |max: usize| -> Result<Vec<u8>, FsError> { Ok(b"x"[..1.min(max)].to_vec()) };
+    for (parent, name, expected) in [
+        (Some(docs), "new.bin", FsError::AlreadyExists),
+        (Some(docs), "old.txt", FsError::AlreadyExists),
+        (Some(old), "x.txt", FsError::NotFound),
+        (
+            Some(oxisoft_drive_proto::NodeId::from_bytes([0xee; 16])),
+            "x.txt",
+            FsError::NotFound,
+        ),
+    ] {
+        let name = oxisoft_drive_proto::Name::new(name).unwrap();
+        let result =
+            oxisoft_drive_testkit::block_on(a.engine.import_file(parent, name, 0, false, one));
+        assert_eq!(result, Err(EngineError::Fs(expected)));
+    }
+    let failed = oxisoft_drive_testkit::block_on(a.engine.import_file(
+        None,
+        oxisoft_drive_proto::Name::new("broken.txt").unwrap(),
+        0,
+        false,
+        |_| Err(FsError::Io("unreadable".into())),
+    ));
+    assert_eq!(
+        failed,
+        Err(EngineError::Fs(FsError::Io("unreadable".into())))
+    );
+    assert_eq!(a.engine.state().head, head, "nothing committed");
+
+    // At the root, and the name is then taken there.
+    let root_file = oxisoft_drive_testkit::block_on(a.engine.import_file(
+        None,
+        oxisoft_drive_proto::Name::new("top.txt").unwrap(),
+        0,
+        true,
+        one,
+    ));
+    assert!(root_file.is_ok());
+    b.sync().unwrap();
+    assert_eq!(b.fs.content(&path("top.txt")).as_deref(), Some(&b"x"[..]));
+    a.sync().unwrap();
+    assert_eq!(a.fs.content(&path("top.txt")).as_deref(), Some(&b"x"[..]));
+    assert_eq!(
+        a.fs.content(&path("docs/new.bin")).as_deref(),
+        Some(&big[..]),
+        "a's own folder gets the imports by the usual download"
+    );
+}

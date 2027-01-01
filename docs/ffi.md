@@ -97,5 +97,17 @@ upload, download, backup status, devices, wipe.
    is refused up front and again at the move); any failure or a stop drops the part file.
    A folder, the root or an unknown path reads "not found" without repeating the path; the
    local path must be absolute (the CLI makes it so). CLI: `oxidrive get`.
-   Next: upload through the engine, backup status over the inbox.
+   Upload for a device without a full copy starts at `Engine::import_file(parent, name,
+   mtime, executable, source)`: after fetching new commits it checks that the parent is the
+   root or a live folder (else `NotFound`) and that no live entry there has the name, by the
+   folder's name rules (else `AlreadyExists`), reads the source block by block (a short block
+   ends the file), chunks and uploads it under a fresh file key, and commits one new file
+   record. A lost race fetches again and checks the place again before the next try; the
+   chunks are not sent twice. The importing device's folder and index are not touched: a
+   device with a full copy (the importer's own daemon included) gets the file on its next
+   sync by the usual download. A source error or a refused upload commits nothing; a full
+   server pauses later content uploads as in a sync. The sync pass's upload shares the same
+   chunking step (`ChunkUpload`).
+   Next: the daemon's IPC `upload {folder, local, path}` over `import_file` + CLI
+   `oxidrive put`, then backup status over the inbox.
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.
