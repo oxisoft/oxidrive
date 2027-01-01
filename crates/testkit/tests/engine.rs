@@ -885,7 +885,10 @@ fn import_adds_a_file_without_touching_the_folder() {
     );
 }
 
-#[expect(clippy::unnecessary_wraps, reason = "the reader `import_file` takes is fallible")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the reader `import_file` takes is fallible"
+)]
 fn one_byte(max: usize) -> Result<Vec<u8>, oxisoft_drive_core::FsError> {
     Ok(b"x"[..1.min(max)].to_vec())
 }
