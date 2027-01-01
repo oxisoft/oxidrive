@@ -124,6 +124,7 @@ oxisoft-drive-chunking = { version = "0.2.3", path = "crates/chunking" }
 oxisoft-drive-client = { version = "0.2.3", path = "crates/client" }
 oxisoft-drive-core = { version = "0.2.3", path = "crates/core" }
 oxisoft-drive-crypto = { version = "0.2.3", path = "crates/crypto" }
+oxisoft-drive-ffi = { version = "0.2.3", path = "crates/ffi" }
 oxisoft-drive-harden = { version = "0.2.3", path = "crates/harden" }
 oxisoft-drive-proto = { version = "0.2.3", path = "crates/proto" }
 oxisoft-drive-server = { version = "0.2.3", path = "crates/server" }

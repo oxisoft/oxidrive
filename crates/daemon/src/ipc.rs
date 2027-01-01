@@ -74,6 +74,55 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    /// The entries directly inside one folder of a synced folder's collection, as of its
+    /// last pass (docs/ffi.md, stage 3b).
+    List {
+        /// The synced folder (absolute).
+        folder: PathBuf,
+        /// The account path inside its collection, `/`-separated (`/` = the root).
+        path: String,
+    },
+    /// Keep (`keep`) or stop keeping an entry of a synced folder's collection offline on
+    /// this device; the root pins the whole collection.
+    Pin {
+        /// The synced folder (absolute).
+        folder: PathBuf,
+        /// The account path inside its collection, `/`-separated (`/` = the root).
+        path: String,
+        /// Pin (`true`) or unpin.
+        keep: bool,
+    },
+    /// Save a file of a synced folder's collection (its last synced version) as the new
+    /// local file `local`, without touching the synced folder (docs/ffi.md, stage 3c).
+    Download {
+        /// The synced folder (absolute).
+        folder: PathBuf,
+        /// The file's account path inside its collection, `/`-separated.
+        path: String,
+        /// The new local file (absolute; must not exist yet).
+        local: PathBuf,
+    },
+    /// Add the local file `local` to a synced folder's collection as the new file `path`,
+    /// without touching the synced folder (docs/ffi.md, stage 3d); the folder itself gets it
+    /// on its next pass, like any other device's upload.
+    Upload {
+        /// The synced folder (absolute).
+        folder: PathBuf,
+        /// The local file (absolute).
+        local: PathBuf,
+        /// The new file's account path inside the collection, `/`-separated; its folder must
+        /// exist and the name must be free.
+        path: String,
+    },
+    /// This device's photo backup record for a synced folder's collection (docs/ffi.md,
+    /// stage 3e); with `enabled`, turn backup on or off first.
+    Backup {
+        /// The synced folder (absolute).
+        folder: PathBuf,
+        /// Turn backup on (`true`) or off; the status only without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    },
 }
 
 /// What the daemon answers.
@@ -96,6 +145,17 @@ pub enum Response {
     PairCode {
         /// The code to approve on a signed-in device.
         code: String,
+    },
+    /// The answer to [`Request::List`]: folders first, then files, each by name.
+    Entries {
+        /// The entries.
+        entries: Vec<oxisoft_drive_ffi::Entry>,
+    },
+    /// The answer to [`Request::Backup`].
+    Backup {
+        /// The backup record as the app shows it (`waiting` is 0: the daemon keeps no
+        /// queue of local photos).
+        status: oxisoft_drive_ffi::BackupStatus,
     },
     /// The request failed.
     Error {
@@ -406,6 +466,33 @@ mod tests {
                 code: "c".into(),
                 name: Some("phone".into()),
             },
+            Request::List {
+                folder: "/a".into(),
+                path: "/Photos".into(),
+            },
+            Request::Pin {
+                folder: "/a".into(),
+                path: "/".into(),
+                keep: true,
+            },
+            Request::Download {
+                folder: "/a".into(),
+                path: "/Photos/a.jpg".into(),
+                local: "/tmp/a.jpg".into(),
+            },
+            Request::Upload {
+                folder: "/a".into(),
+                local: "/tmp/a.jpg".into(),
+                path: "/Photos/a.jpg".into(),
+            },
+            Request::Backup {
+                folder: "/a".into(),
+                enabled: None,
+            },
+            Request::Backup {
+                folder: "/a".into(),
+                enabled: Some(false),
+            },
         ];
         for request in requests {
             let mut bytes = Vec::new();
@@ -473,6 +560,24 @@ mod tests {
                 lines: vec!["a".into(), "b".into()],
             },
             Response::PairCode { code: "c".into() },
+            Response::Entries {
+                entries: vec![oxisoft_drive_ffi::Entry {
+                    name: "a.jpg".into(),
+                    kind: oxisoft_drive_ffi::EntryKind::File,
+                    size: 3,
+                    modified: 1_798_761_600,
+                    offline: true,
+                }],
+            },
+            Response::Entries { entries: vec![] },
+            Response::Backup {
+                status: oxisoft_drive_ffi::BackupStatus {
+                    enabled: true,
+                    waiting: 0,
+                    in_inbox: 2,
+                    last_upload: Some(1_798_761_600),
+                },
+            },
             Response::Error {
                 message: "no".into(),
             },

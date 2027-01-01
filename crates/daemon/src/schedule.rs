@@ -24,9 +24,12 @@
 //!   the user resumes, the periodic passes keep the status current. Warned once per episode.
 
 use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{mpsc, watch};
+use oxisoft_drive_proto::{Name, NodeId};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::ipc::{FolderState, FullStorage, HaltAlarm};
@@ -78,6 +81,62 @@ pub trait Pass: Send {
     fn confirmed(&self) -> Option<u64> {
         None
     }
+
+    /// The folder's collection as of the last pass, without keys or chunk lists (DR-125:
+    /// what `oxidrive ls` and `oxidrive pin` answer from); `None` before the engine is open.
+    fn listing(&self) -> Option<Arc<oxisoft_drive_core::RemoteState>> {
+        None
+    }
+
+    /// Writes the content of file `node` (last synced version) to the new file `target`
+    /// without touching the synced folder (DR-125: `oxidrive get`); the number of bytes
+    /// written, or why not, for the user.
+    fn export(
+        &mut self,
+        node: NodeId,
+        target: PathBuf,
+    ) -> impl Future<Output = Result<u64, String>> + Send {
+        let _ = (node, target);
+        async { Err("this folder can't export files".to_owned()) }
+    }
+
+    /// Adds the local file `source` to the collection as the new file `name` in folder
+    /// `parent` (`None`: the root) without touching the synced folder (DR-125: `oxidrive
+    /// put`); the number of bytes read, or why not, for the user.
+    fn import(
+        &mut self,
+        parent: Option<NodeId>,
+        name: Name,
+        source: PathBuf,
+    ) -> impl Future<Output = Result<u64, String>> + Send {
+        let _ = (parent, name, source);
+        async { Err("this folder can't import files".to_owned()) }
+    }
+}
+
+/// One transfer a folder's task runs between passes, never during one.
+#[derive(Debug)]
+pub enum Transfer {
+    /// [`Pass::export`] (`oxidrive get`).
+    Export {
+        /// The file.
+        node: NodeId,
+        /// The new local file to write.
+        target: PathBuf,
+        /// Gets the result.
+        reply: oneshot::Sender<Result<u64, String>>,
+    },
+    /// [`Pass::import`] (`oxidrive put`).
+    Import {
+        /// The folder to add the file to (`None`: the root).
+        parent: Option<NodeId>,
+        /// The new file's name.
+        name: Name,
+        /// The local file to read.
+        source: PathBuf,
+        /// Gets the result.
+        reply: oneshot::Sender<Result<u64, String>>,
+    },
 }
 
 /// Why a folder should sync.
@@ -109,6 +168,8 @@ pub struct FolderView {
     pub last_sync: Option<u64>,
     /// When another trusted device last confirmed the head, in seconds since the Unix epoch.
     pub confirmed: Option<u64>,
+    /// The collection as of the last pass, without keys or chunk lists ([`Pass::listing`]).
+    pub listing: Option<Arc<oxisoft_drive_core::RemoteState>>,
 }
 
 impl Default for FolderView {
@@ -117,6 +178,7 @@ impl Default for FolderView {
             state: FolderState::Idle,
             last_sync: None,
             confirmed: None,
+            listing: None,
         }
     }
 }
@@ -234,6 +296,7 @@ impl Plan {
 pub async fn run_folder<P: Pass>(
     mut pass: P,
     mut triggers: mpsc::Receiver<Trigger>,
+    mut transfers: mpsc::Receiver<Transfer>,
     view: watch::Sender<FolderView>,
     mut stop: watch::Receiver<bool>,
     mut jitter: Jitter,
@@ -248,6 +311,7 @@ pub async fn run_folder<P: Pass>(
         full: None,
     };
     let mut triggers_open = true;
+    let mut transfers_open = true;
     loop {
         if *stop.borrow() {
             return;
@@ -262,6 +326,36 @@ pub async fn run_folder<P: Pass>(
                         Some(trigger) => plan.apply(trigger),
                         None => triggers_open = false,
                     }
+                    continue;
+                }
+                transfer = transfers.recv(), if transfers_open => {
+                    let Some(transfer) = transfer else {
+                        transfers_open = false;
+                        continue;
+                    };
+                    // Between passes only: the engine is never shared. A stop drops the
+                    // transfer (an export's temporary file goes with it; an import commits
+                    // all or nothing).
+                    let import = matches!(transfer, Transfer::Import { .. });
+                    let (mut run, reply): (TransferRun<'_>, _) = match transfer {
+                        Transfer::Export { node, target, reply } => {
+                            (Box::pin(pass.export(node, target)), reply)
+                        }
+                        Transfer::Import { parent, name, source, reply } => {
+                            (Box::pin(pass.import(parent, name, source)), reply)
+                        }
+                    };
+                    let result = tokio::select! {
+                        result = &mut run => result,
+                        _ = stop.changed() => return,
+                    };
+                    drop(run);
+                    if import && result.is_ok() {
+                        // The synced folder gets the new file on the next pass, right away.
+                        plan.dirty = true;
+                    }
+                    let _ = reply.send(result);
+                    publish(&pass, &view);
                     continue;
                 }
                 changed = stop.changed() => {
@@ -299,17 +393,33 @@ pub async fn run_folder<P: Pass>(
             }
         };
         record(&mut plan, outcome, &view, &mut jitter);
-        let confirmed = pass.confirmed();
-        view.send_if_modified(|v| {
-            let changed = v.confirmed != confirmed;
-            v.confirmed = confirmed;
-            changed
-        });
+        publish(&pass, &view);
         // Collect what came in during the pass: one more pass covers all of it.
         while let Ok(trigger) = triggers.try_recv() {
             plan.apply(trigger);
         }
     }
+}
+
+/// A running transfer: export and import are different futures.
+type TransferRun<'a> = std::pin::Pin<Box<dyn Future<Output = Result<u64, String>> + Send + 'a>>;
+
+/// Shows the pass's confirmed time and listing in the folder view (only a change wakes the
+/// watchers).
+fn publish<P: Pass>(pass: &P, view: &watch::Sender<FolderView>) {
+    let confirmed = pass.confirmed();
+    let listing = pass.listing();
+    view.send_if_modified(|v| {
+        let changed = v.confirmed != confirmed
+            || match (&v.listing, &listing) {
+                (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+                (None, None) => false,
+                _ => true,
+            };
+        v.confirmed = confirmed;
+        v.listing = listing;
+        changed
+    });
 }
 
 /// Updates the plan and the folder view after one pass.
@@ -456,9 +566,12 @@ mod tests {
         let (view_tx, view) = watch::channel(FolderView::default());
         let (stop, stop_rx) = watch::channel(false);
         let start = Instant::now();
+        // No exports here: the closed channel must not disturb the scheduling.
+        let (_, transfers_rx) = mpsc::channel(1);
         let task = tokio::spawn(run_folder(
             fake.clone(),
             rx,
+            transfers_rx,
             view_tx,
             stop_rx,
             Box::new(|d| d),

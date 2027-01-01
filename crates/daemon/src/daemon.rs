@@ -13,18 +13,22 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use clap::Parser;
 use oxisoft_drive_client::http::{Api, Trust};
-use oxisoft_drive_proto::PairingCode;
+use oxisoft_drive_ffi::device::decode_pairing_code;
+use oxisoft_drive_ffi::{Device, DriveError, backup, tree};
+use oxisoft_drive_proto::CollectionId;
 use tokio::sync::mpsc;
 
-use crate::account::{self, ApproveRequest, Collection, PendingPairing, SignupRequest};
+use crate::account::{self, Collection};
+use crate::backups::FileBackupStore;
 use crate::config::{Config, ConfigError, Folder, Paths, Server};
 use crate::feeds::{self, Fed};
 use crate::folder::FolderPass;
 use crate::ipc::{self, FolderStatus, Request, Response, Status};
 use crate::logs::{RING_LINES, Ring, Tee};
+use crate::pins::FilePinStore;
 use crate::running::FolderTask;
 use crate::schedule::{self, Trigger};
-use crate::secrets::{self, FileStore, KeyringStore, MemoryStore, SecretError, SecretStore};
+use crate::secrets::{self, FileStore, KeyringStore, MemoryStore, OsRng, SecretError, SecretStore};
 use crate::socket::Listener;
 
 /// The command line of `oxidrived`.
@@ -108,6 +112,10 @@ pub struct Daemon {
     secrets: Secrets,
     /// Whether a `pair` is waiting for its approval.
     pairing: Mutex<bool>,
+    /// Held while an offline pin changes, so two changes can't lose one another.
+    pin_lock: Mutex<()>,
+    /// Held while a backup record changes, for the same reason.
+    backup_lock: Mutex<()>,
 }
 
 impl Daemon {
@@ -126,6 +134,8 @@ impl Daemon {
             logs,
             secrets,
             pairing: Mutex::new(false),
+            pin_lock: Mutex::new(()),
+            backup_lock: Mutex::new(()),
         })
     }
 
@@ -284,11 +294,180 @@ impl Daemon {
                 pin,
             } => self.signup(&origin, &invite, pin.as_deref()).await,
             Request::Pair { origin, pin } => self.pair(&origin, pin.as_deref()).await,
-            Request::Approve { code, name } => {
-                self.approve(&code, name.as_deref().unwrap_or(NEW_DEVICE_NAME))
-                    .await
-            }
+            Request::Approve { code, name } => self.approve(&code, name).await,
+            Request::List { folder, path } => match self.listing(&folder) {
+                Ok((collection, state)) => {
+                    list_entries(&self.pin_store(), collection, &state, &path)
+                }
+                Err(response) => response,
+            },
+            Request::Pin { folder, path, keep } => match self.listing(&folder) {
+                Ok((collection, state)) => {
+                    // One pin change at a time: each loads, changes and saves the whole record.
+                    let _one = self.pin_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    pin_entry(&self.pin_store(), collection, &state, &path, keep)
+                }
+                Err(response) => response,
+            },
+            Request::Download {
+                folder,
+                path,
+                local,
+            } => self.download(&folder, &path, local).await,
+            Request::Upload {
+                folder,
+                local,
+                path,
+            } => self.upload(&folder, local, &path).await,
+            Request::Backup { folder, enabled } => self.backup(&folder, enabled),
         }
+    }
+
+    /// Answers [`Request::Backup`] from this device's backup record of the folder's
+    /// collection; with `enabled`, turns backup on or off first. Needs no pass: the record
+    /// is the device's own, not the server's.
+    fn backup(&self, folder: &Path, enabled: Option<bool>) -> Response {
+        let Some(collection) = self.config().folder(folder).map(|synced| synced.collection) else {
+            return error(format!("{} is not a synced folder", folder.display()));
+        };
+        let store = FileBackupStore::for_paths(&self.paths);
+        let answer = match enabled {
+            None => backup::load_ledger(&store, collection).map(|ledger| ledger.status(0)),
+            Some(on) => {
+                // One change at a time: each loads, changes and saves the whole record.
+                let _one = self
+                    .backup_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                backup::update_ledger(&store, collection, |ledger| {
+                    ledger.set_enabled(on);
+                    ledger.status(0)
+                })
+            }
+        };
+        match answer {
+            Ok(status) => Response::Backup { status },
+            Err(failure) => error(failure.to_string()),
+        }
+    }
+
+    /// Answers [`Request::Upload`]: resolves the parent folder of `path` in the folder's
+    /// key-free listing, then lets the folder's task import the file between two passes.
+    /// Answers never repeat a path.
+    async fn upload(&self, folder: &Path, local: PathBuf, path: &str) -> Response {
+        if !local.is_absolute() {
+            return error("the local file must be an absolute path");
+        }
+        let state = match self.listing(folder) {
+            Ok((_, state)) => state,
+            Err(response) => return response,
+        };
+        let Ok(path) = tree::parse_account_path(path) else {
+            return error("not a valid path for a new file in the collection");
+        };
+        let (Some(parent), Some(name)) = (path.parent(), path.name().cloned()) else {
+            return error("not a valid path for a new file in the collection");
+        };
+        let parent = match tree::resolve(&state, &parent) {
+            Ok(parent) => parent,
+            Err(DriveError::NotFound) => {
+                return error("not found: no folder at that path in the collection");
+            }
+            Err(failure) => return error(failure.to_string()),
+        };
+        let import = {
+            let running = self.running();
+            let Some(task) = running.get(folder) else {
+                return error("the folder stopped before the file was added");
+            };
+            task.import(parent, name, local)
+        };
+        match import.await {
+            Ok(bytes) => Response::Done {
+                message: format!("added ({bytes} bytes)"),
+            },
+            Err(message) => error(message),
+        }
+    }
+
+    /// Answers [`Request::Download`]: resolves `path` in the folder's key-free listing, then
+    /// lets the folder's task export the file between two passes. Answers never repeat the
+    /// path.
+    async fn download(&self, folder: &Path, path: &str, local: PathBuf) -> Response {
+        if !local.is_absolute() {
+            return error("the local file must be an absolute path");
+        }
+        let state = match self.listing(folder) {
+            Ok((_, state)) => state,
+            Err(response) => return response,
+        };
+        let node =
+            match tree::parse_account_path(path).and_then(|path| tree::resolve(&state, &path)) {
+                Ok(Some(node)) => node,
+                Ok(None) | Err(DriveError::NotFound) => {
+                    return error("not found: no file at that path in the collection");
+                }
+                Err(failure) => return error(failure.to_string()),
+            };
+        let export = {
+            let running = self.running();
+            let Some(task) = running.get(folder) else {
+                return error("the folder stopped before the file was saved");
+            };
+            task.export(node, local)
+        };
+        match export.await {
+            Ok(bytes) => Response::Done {
+                message: format!("saved ({bytes} bytes)"),
+            },
+            Err(message) => error(message),
+        }
+    }
+
+    /// Where this device keeps its offline pins.
+    fn pin_store(&self) -> FilePinStore {
+        FilePinStore::for_paths(&self.paths)
+    }
+
+    /// The collection of the synced folder `folder` and its key-free listing as of the last
+    /// pass.
+    fn listing(
+        &self,
+        folder: &Path,
+    ) -> Result<(CollectionId, Arc<oxisoft_drive_core::RemoteState>), Response> {
+        let collection = {
+            let config = self.config();
+            let Some(synced) = config.folder(folder) else {
+                return Err(error(format!(
+                    "{} is not a synced folder",
+                    folder.display()
+                )));
+            };
+            synced.collection
+        };
+        let listing = self
+            .running()
+            .get(folder)
+            .and_then(|task| task.view().listing);
+        listing.map(|state| (collection, state)).ok_or_else(|| {
+            error(
+                "the folder hasn't synced yet: try again after its first sync (`oxidrive status`)",
+            )
+        })
+    }
+
+    /// The bridge's [`Device`] over this device's secrets for the server at `origin`.
+    fn device(
+        &self,
+        origin: &str,
+        server: Option<oxisoft_drive_ffi::Server>,
+    ) -> Result<BridgeDevice, String> {
+        let store = self
+            .secrets
+            .store(origin)
+            .map_err(|failure| failure.to_string())?;
+        let rng: fn() -> OsRng = secrets::os_rng;
+        Ok(Device::new(store, server, device_name(), rng))
     }
 
     async fn signup(&self, origin: &str, invite: &str, pin: Option<&str>) -> Response {
@@ -296,27 +475,26 @@ impl Daemon {
             Ok(connected) => connected,
             Err(message) => return error(message),
         };
-        let store = match self.secrets.store(api.origin()) {
-            Ok(store) => store,
-            Err(failure) => return error(failure.to_string()),
+        let device = match self.device(api.origin(), None) {
+            Ok(device) => device,
+            Err(message) => return error(message),
         };
-        let request = SignupRequest {
-            invite,
-            device_name: &device_name(),
-            now_ms: now_ms(),
-        };
-        let done = match account::signup(&mut secrets::os_rng(), &api, &*store, request).await {
-            Ok(done) => done,
+        let phrase = match device
+            .sign_up(bridge_server(&server), invite.to_owned())
+            .await
+        {
+            Ok(phrase) => phrase,
             Err(failure) => return error(format!("signup failed: {failure}")),
         };
         if let Err(response) = self.signed_in(server) {
             return response;
         }
+        let words = phrase.reveal();
         Response::Done {
             message: format!(
                 "Signed up on {}.\n\nYour recovery key, shown once. Write the 24 words down and keep them offline:\n\n  {}\n",
                 api.origin(),
-                done.recovery_words.as_str()
+                words.as_str()
             ),
         }
     }
@@ -326,9 +504,9 @@ impl Daemon {
             Ok(connected) => connected,
             Err(message) => return error(message),
         };
-        let store = match self.secrets.store(api.origin()) {
-            Ok(store) => store,
-            Err(failure) => return error(failure.to_string()),
+        let device = match self.device(api.origin(), None) {
+            Ok(device) => device,
+            Err(message) => return error(message),
         };
         {
             let mut pairing = self.pairing();
@@ -337,10 +515,9 @@ impl Daemon {
             }
             *pairing = true;
         }
-        match account::request_pairing(&mut secrets::os_rng(), &api, &*store).await {
-            Ok(pending) => {
-                let code = encode_code(pending.code());
-                self.wait_for_approval(api, store, server, pending);
+        match device.pair_request(bridge_server(&server)).await {
+            Ok(code) => {
+                self.wait_for_approval(device, server);
                 Response::PairCode { code }
             }
             Err(failure) => {
@@ -350,24 +527,18 @@ impl Daemon {
         }
     }
 
-    /// Waits on its own task until `pending` is approved (then this device is signed in),
-    /// expires or fails.
-    fn wait_for_approval(
-        self: &Arc<Self>,
-        api: Api,
-        store: Arc<dyn SecretStore>,
-        server: Server,
-        mut pending: PendingPairing,
-    ) {
+    /// Waits on its own task until the pending pairing of `device` is approved (then this
+    /// device is signed in), expires or fails.
+    fn wait_for_approval(self: &Arc<Self>, device: BridgeDevice, server: Server) {
         let daemon = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                match account::finish_pairing(&api, &*store, pending, PAIR_WAIT_S).await {
-                    Ok(Ok(_)) => {
+                match device.pair_finish_within(PAIR_WAIT_S).await {
+                    Ok(true) => {
                         let _ = daemon.signed_in(server);
                         break;
                     }
-                    Ok(Err(waiting)) => pending = waiting,
+                    Ok(false) => {}
                     Err(failure) => {
                         tracing::warn!(error = %failure, "pairing ended without an approval");
                         break;
@@ -378,31 +549,25 @@ impl Daemon {
         });
     }
 
-    async fn approve(&self, code: &str, device_name: &str) -> Response {
-        let Some(code) = decode_code(code) else {
+    async fn approve(&self, code: &str, name: Option<String>) -> Response {
+        if decode_pairing_code(code).is_none() {
             return error(
                 "that isn't a pairing code: copy it exactly as `oxidrive pair` printed it",
             );
-        };
+        }
         let Some(server) = self.config().server.clone() else {
             return error("this device isn't signed in: only a signed-in device can approve");
         };
-        let trust = server.pin.map_or(Trust::System, Trust::PinnedKey);
-        let api = match Api::new(&server.origin, trust) {
-            Ok(api) => api,
-            Err(failure) => return error(format!("can't reach {}: {failure}", server.origin)),
+        let device = match self.device(&server.origin, Some(bridge_server(&server))) {
+            Ok(device) => device,
+            Err(message) => return error(message),
         };
-        let store = match self.secrets.store(api.origin()) {
-            Ok(store) => store,
-            Err(failure) => return error(failure.to_string()),
+        let approved = match device.unlock() {
+            Ok(()) => device.approve(code.to_owned(), name).await,
+            Err(failure) => Err(failure),
         };
-        let request = ApproveRequest {
-            code: &code,
-            device_name,
-            now_ms: now_ms(),
-        };
-        match account::approve_pairing(&mut secrets::os_rng(), &api, &*store, request).await {
-            Ok(_) => Response::Done {
+        match approved {
+            Ok(()) => Response::Done {
                 message: "approved: the new device is joining the account".to_owned(),
             },
             Err(failure) => error(format!("approval failed: {failure}")),
@@ -542,8 +707,16 @@ impl Daemon {
     }
 }
 
-/// The name a newly approved device gets in the device list.
-const NEW_DEVICE_NAME: &str = "paired device";
+/// The bridge device the daemon drives its account requests through (DR-125).
+type BridgeDevice = Device<fn() -> OsRng>;
+
+/// `server` as the bridge names it: the pin in hex.
+fn bridge_server(server: &Server) -> oxisoft_drive_ffi::Server {
+    oxisoft_drive_ffi::Server {
+        origin: server.origin.clone(),
+        pin: server.pin.map(|pin| crate::config::encode_hex(&pin)),
+    }
+}
 
 /// The API of the server at `origin`, and the config entry that remembers it.
 fn connect(origin: &str, pin: Option<&str>) -> Result<(Api, Server), String> {
@@ -564,25 +737,6 @@ fn connect(origin: &str, pin: Option<&str>) -> Result<(Api, Server), String> {
     Ok((api, server))
 }
 
-/// A pairing code as the user copies it: its bytes in hex.
-fn encode_code(code: &PairingCode) -> String {
-    crate::config::encode_hex(&code.to_bytes())
-}
-
-fn decode_code(text: &str) -> Option<PairingCode> {
-    let text = text.trim().as_bytes();
-    if text.is_empty() || text.len() % 2 != 0 {
-        return None;
-    }
-    let bytes = text
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect::<Option<Vec<u8>>>()?;
-    PairingCode::from_bytes(&bytes).ok()
-}
-
 /// This machine's name, for its certificate.
 fn device_name() -> String {
     ["HOSTNAME", "COMPUTERNAME"]
@@ -594,17 +748,54 @@ fn device_name() -> String {
         .unwrap_or_else(|| "oxidrive device".to_owned())
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
 fn error(message: impl Into<String>) -> Response {
     Response::Error {
         message: message.into(),
+    }
+}
+
+/// Answers [`Request::List`] from `state` and the stored pins of `collection`. The answer
+/// never repeats the path: an unknown path, a file and a deleted folder all read the same.
+fn list_entries(
+    store: &FilePinStore,
+    collection: CollectionId,
+    state: &oxisoft_drive_core::RemoteState,
+    path: &str,
+) -> Response {
+    let listed =
+        tree::load_pins(store, collection, state).and_then(|pins| tree::list(state, path, &pins));
+    match listed {
+        Ok(entries) => Response::Entries { entries },
+        Err(DriveError::NotFound) => error("not found: no folder at that path in the collection"),
+        Err(failure) => error(failure.to_string()),
+    }
+}
+
+/// Answers [`Request::Pin`]: changes the stored pins of `collection` and says whether the
+/// entry is kept offline now (an unpinned entry below a pinned folder still is).
+fn pin_entry(
+    store: &FilePinStore,
+    collection: CollectionId,
+    state: &oxisoft_drive_core::RemoteState,
+    path: &str,
+    keep: bool,
+) -> Response {
+    let changed = tree::pin_offline_stored(store, collection, state, path, keep).and_then(|pins| {
+        let node = tree::resolve(state, &tree::parse_account_path(path)?)?;
+        Ok(node.map_or_else(|| pins.everything(), |node| pins.is_offline(state, node)))
+    });
+    match changed {
+        Ok(true) if keep => Response::Done {
+            message: "kept offline on this device".to_owned(),
+        },
+        Ok(true) => Response::Done {
+            message: "unpinned, but still kept offline through a pin above it".to_owned(),
+        },
+        Ok(false) => Response::Done {
+            message: "no longer kept offline on this device".to_owned(),
+        },
+        Err(DriveError::NotFound) => error("not found: nothing at that path in the collection"),
+        Err(failure) => error(failure.to_string()),
     }
 }
 
@@ -817,6 +1008,91 @@ mod tests {
             fresh.handle(Request::Status).await,
             Response::Status(Status::default())
         );
+    }
+
+    #[tokio::test]
+    async fn list_and_pin_need_a_synced_folder_that_has_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon_with(dir.path(), &signed_in(&[A]));
+        for request in [
+            Request::List {
+                folder: B.into(),
+                path: "/".into(),
+            },
+            Request::Pin {
+                folder: B.into(),
+                path: "/".into(),
+                keep: true,
+            },
+        ] {
+            let text = message(daemon.handle(request).await);
+            assert!(text.ends_with("is not a synced folder"), "{text}");
+        }
+        // Configured but not running (no pass yet): no listing to answer from.
+        for request in [
+            Request::List {
+                folder: A.into(),
+                path: "/".into(),
+            },
+            Request::Pin {
+                folder: A.into(),
+                path: "/".into(),
+                keep: true,
+            },
+        ] {
+            let text = message(daemon.handle(request).await);
+            assert!(text.starts_with("the folder hasn't synced yet"), "{text}");
+        }
+        assert!(!dir.path().join("data").exists(), "nothing stored");
+    }
+
+    #[tokio::test]
+    async fn backup_status_and_switch_live_in_the_device_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon_with(dir.path(), &signed_in(&[A]));
+        let backup = |folder: &str, enabled| {
+            daemon.handle(Request::Backup {
+                folder: folder.into(),
+                enabled,
+            })
+        };
+        let text = message(backup(B, Some(true)).await);
+        assert!(text.ends_with("is not a synced folder"), "{text}");
+        assert!(!dir.path().join("data").exists(), "nothing stored");
+        // A configured folder answers before its first pass; nothing stored until a change.
+        let off = oxisoft_drive_ffi::BackupStatus {
+            enabled: false,
+            waiting: 0,
+            in_inbox: 0,
+            last_upload: None,
+        };
+        assert_eq!(backup(A, None).await, Response::Backup { status: off });
+        assert!(
+            !dir.path().join("data").exists(),
+            "a status read stores nothing"
+        );
+        let on = oxisoft_drive_ffi::BackupStatus {
+            enabled: true,
+            ..off
+        };
+        assert_eq!(backup(A, Some(true)).await, Response::Backup { status: on });
+        assert_eq!(backup(A, None).await, Response::Backup { status: on });
+        let collection = daemon.config().folder(Path::new(A)).unwrap().collection;
+        let file = crate::backups::backup_file(&dir.path().join("data"), collection);
+        assert_eq!(std::fs::read(&file).unwrap(), vec![1, 1, 0]);
+        assert_eq!(
+            backup(A, Some(false)).await,
+            Response::Backup { status: off }
+        );
+        // A damaged record is refused without a path, and a change keeps it as it was.
+        std::fs::write(&file, [7]).unwrap();
+        for enabled in [None, Some(true)] {
+            assert_eq!(
+                message(backup(A, enabled).await),
+                "local file error: the backup record is damaged"
+            );
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), vec![7]);
     }
 
     #[tokio::test]
@@ -1035,6 +1311,8 @@ mod tests {
             let p = phone.handle(Request::Status).await;
             panic!("no sync recorded: laptop {l:?} phone {p:?}");
         }
+        listing_and_pins_follow_the_synced_collection(phone, phone_docs.path(), phone_dir).await;
+        put_adds_a_file_to_the_collection(phone, phone_docs.path()).await;
 
         // No `oxidrive sync` from here: the phone's watcher wakes its pass, the server's
         // event socket tells the laptop, and the file arrives on its own.
@@ -1054,6 +1332,176 @@ mod tests {
         assert_eq!(std::fs::read(&back).unwrap(), b"hello from the phone");
         laptop.stop_folders().await;
         phone.stop_folders().await;
+    }
+
+    /// `ls`, `pin` and `get` over a folder that has synced `note.txt` from the server.
+    async fn listing_and_pins_follow_the_synced_collection(
+        daemon: &Arc<Daemon>,
+        folder: &Path,
+        dir: &Path,
+    ) {
+        let list = |path: &str| {
+            daemon.handle(Request::List {
+                folder: folder.to_owned(),
+                path: path.to_owned(),
+            })
+        };
+        let pin = |path: &str, keep| {
+            daemon.handle(Request::Pin {
+                folder: folder.to_owned(),
+                path: path.to_owned(),
+                keep,
+            })
+        };
+        let Response::Entries { entries } = list("/").await else {
+            panic!("no listing");
+        };
+        let note = entries
+            .iter()
+            .find(|entry| entry.name == "note.txt")
+            .unwrap_or_else(|| panic!("note.txt not listed: {entries:?}"));
+        assert_eq!(note.kind, oxisoft_drive_ffi::EntryKind::File);
+        assert_eq!(note.size, 21);
+        assert!(!note.offline);
+        // A file is not a folder to list; the error does not repeat the path.
+        let not_found = message(list("/note.txt").await);
+        assert!(!not_found.contains("note"), "{not_found}");
+
+        assert_eq!(
+            message(pin("/note.txt", true).await),
+            "kept offline on this device"
+        );
+        let Response::Entries { entries } = list("").await else {
+            panic!("no listing");
+        };
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.name == "note.txt" && entry.offline)
+        );
+        let collection = daemon.config().folder(folder).unwrap().collection;
+        assert!(crate::pins::pins_file(&dir.join("data"), collection).exists());
+        // The whole-collection pin covers the file; unpinning the file leaves it offline.
+        assert_eq!(message(pin("/", true).await), "kept offline on this device");
+        assert_eq!(
+            message(pin("/note.txt", false).await),
+            "unpinned, but still kept offline through a pin above it"
+        );
+        assert_eq!(
+            message(pin("/", false).await),
+            "no longer kept offline on this device"
+        );
+        let missing = message(pin("/nope.txt", true).await);
+        assert_eq!(missing, "not found: nothing at that path in the collection");
+
+        // `get` saves the file elsewhere, never replaces a file, and keeps no part file.
+        let out = tempfile::tempdir().unwrap();
+        let get = |path: &str, local: PathBuf| {
+            daemon.handle(Request::Download {
+                folder: folder.to_owned(),
+                path: path.to_owned(),
+                local,
+            })
+        };
+        let copy = out.path().join("copy.txt");
+        assert_eq!(
+            message(get("/note.txt", copy.clone()).await),
+            "saved (21 bytes)"
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), b"hello from the laptop");
+        assert_eq!(
+            message(get("/note.txt", copy.clone()).await),
+            "the target already exists: choose a new file name"
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), b"hello from the laptop");
+        for path in ["/", "/nope.txt"] {
+            let other = out.path().join("other.txt");
+            assert_eq!(
+                message(get(path, other.clone()).await),
+                "not found: no file at that path in the collection"
+            );
+            assert!(!other.exists());
+        }
+        assert_eq!(
+            message(get("/note.txt", "relative.txt".into()).await),
+            "the local file must be an absolute path"
+        );
+        let left: Vec<_> = std::fs::read_dir(out.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["copy.txt"], "no part file left");
+        // The synced folder is untouched by the export.
+        assert_eq!(
+            std::fs::read(folder.join("note.txt")).unwrap(),
+            b"hello from the laptop"
+        );
+    }
+
+    /// `put` over a folder that syncs: the new file shows in the listing at once and reaches
+    /// the synced folder by the pass the import asks for.
+    async fn put_adds_a_file_to_the_collection(daemon: &Arc<Daemon>, folder: &Path) {
+        // `put` adds a local file to the collection, never replaces an entry, and the synced
+        // folder gets it by its next pass.
+        let inbox = tempfile::tempdir().unwrap();
+        let source = inbox.path().join("up.txt");
+        std::fs::write(&source, b"added by put").unwrap();
+        let put = |local: PathBuf, path: &str| {
+            daemon.handle(Request::Upload {
+                folder: folder.to_owned(),
+                local,
+                path: path.to_owned(),
+            })
+        };
+        assert_eq!(
+            message(put(source.clone(), "/up.txt").await),
+            "added (12 bytes)"
+        );
+        assert_eq!(
+            message(put(source.clone(), "/up.txt").await),
+            "the collection already has an entry of that name: choose a new name"
+        );
+        assert_eq!(
+            message(put(source.clone(), "/nope/up.txt").await),
+            "not found: no folder at that path in the collection"
+        );
+        assert_eq!(
+            message(put(source.clone(), "/note.txt/up.txt").await),
+            "not found: no folder at that path in the collection"
+        );
+        for path in ["/", "//"] {
+            assert_eq!(
+                message(put(source.clone(), path).await),
+                "not a valid path for a new file in the collection"
+            );
+        }
+        assert_eq!(
+            message(put("relative.txt".into(), "/r.txt").await),
+            "the local file must be an absolute path"
+        );
+        assert_eq!(
+            message(put(inbox.path().join("gone.txt"), "/gone.txt").await),
+            "no local file at that path"
+        );
+        // The listing shows the new file at once: `get` round-trips it.
+        let out = tempfile::tempdir().unwrap();
+        let back = out.path().join("up-copy.txt");
+        let get = daemon.handle(Request::Download {
+            folder: folder.to_owned(),
+            path: "/up.txt".to_owned(),
+            local: back.clone(),
+        });
+        assert_eq!(message(get.await), "saved (12 bytes)");
+        assert_eq!(std::fs::read(&back).unwrap(), b"added by put");
+        // The import asked for a pass: the synced folder gets the file without a trigger.
+        let synced = folder.join("up.txt");
+        for _ in 0..200 {
+            if synced.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(std::fs::read(&synced).unwrap(), b"added by put");
     }
 
     #[test]

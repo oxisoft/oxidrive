@@ -17,6 +17,8 @@ getrandom.workspace = true
 oxisoft-drive-client.workspace = true
 oxisoft-drive-core.workspace = true
 oxisoft-drive-crypto.workspace = true
+# The bridge API: account setup and the secret store seam, shared with the mobile app (DR-125).
+oxisoft-drive-ffi.workspace = true
 oxisoft-drive-harden.workspace = true
 oxisoft-drive-proto.workspace = true
 rand_core.workspace = true

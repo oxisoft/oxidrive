@@ -1,0 +1,34 @@
+[package]
+name = "oxisoft-drive-ffi"
+description = "oxidrive bridge API: the one high-level, secret-free interface the mobile app (flutter_rust_bridge) and the daemon's IPC both use."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+# Account setup against the server (moved from oxidrived, DR-125).
+oxisoft-drive-client.workspace = true
+oxisoft-drive-core.workspace = true
+oxisoft-drive-crypto.workspace = true
+oxisoft-drive-proto.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+oxisoft-drive-chunking.workspace = true
+# A real test server for the account setup tests.
+oxisoft-drive-server.workspace = true
+oxisoft-drive-testkit = { path = "../testkit" }
+rand_chacha.workspace = true
+rand_core.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

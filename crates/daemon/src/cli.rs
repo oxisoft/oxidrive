@@ -90,6 +90,67 @@ pub enum Command {
     /// The keystore key of a headless device (no OS keyring). Runs here, not in the daemon.
     #[command(subcommand)]
     Keystore(KeystoreCommand),
+    /// Lists one folder of a synced folder's collection as of its last sync; `*` marks
+    /// what this device keeps offline.
+    Ls {
+        /// The synced folder.
+        folder: PathBuf,
+        /// The path inside its collection, like `/Photos/2027`; the root without it.
+        #[arg(default_value = "/")]
+        path: String,
+        /// Print it as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Keeps an entry of a synced folder's collection offline on this device (`/` = all).
+    Pin {
+        /// The synced folder.
+        folder: PathBuf,
+        /// The path inside its collection, like `/Photos/2027`.
+        path: String,
+    },
+    /// Stops keeping an entry offline on this device.
+    Unpin {
+        /// The synced folder.
+        folder: PathBuf,
+        /// The path inside its collection.
+        path: String,
+    },
+    /// Saves a file of a synced folder's collection (its last synced version) as a new local
+    /// file, without touching the synced folder; never replaces an existing file.
+    Get {
+        /// The synced folder.
+        folder: PathBuf,
+        /// The file's path inside its collection, like `/Photos/a.jpg`.
+        path: String,
+        /// The new local file.
+        local: PathBuf,
+    },
+    /// Adds a local file to a synced folder's collection as a new file, without touching the
+    /// synced folder (it gets the file on its next pass); never replaces an entry.
+    Put {
+        /// The synced folder.
+        folder: PathBuf,
+        /// The local file to add.
+        local: PathBuf,
+        /// The new file's path inside the collection, like `/Photos/a.jpg`.
+        path: String,
+    },
+    /// Shows this device's photo backup record for a synced folder's collection; `--on` or
+    /// `--off` turns backup on or off first.
+    Backup {
+        /// The synced folder.
+        folder: PathBuf,
+        /// Turn backup on.
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// Turn backup off (what is already in the inbox stays counted).
+        #[arg(long)]
+        off: bool,
+        /// Print it as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// The keystore commands.
@@ -165,6 +226,39 @@ impl Command {
                 allow_mass_delete: *allow_mass_delete,
             },
             Self::Logs { lines } => Request::Logs { lines: *lines },
+            Self::Ls { folder, path, .. } => Request::List {
+                folder: absolute(folder),
+                path: path.clone(),
+            },
+            Self::Pin { folder, path } | Self::Unpin { folder, path } => Request::Pin {
+                folder: absolute(folder),
+                path: path.clone(),
+                keep: matches!(self, Self::Pin { .. }),
+            },
+            Self::Get {
+                folder,
+                path,
+                local,
+            } => Request::Download {
+                folder: absolute(folder),
+                path: path.clone(),
+                local: absolute(local),
+            },
+            Self::Put {
+                folder,
+                local,
+                path,
+            } => Request::Upload {
+                folder: absolute(folder),
+                local: absolute(local),
+                path: path.clone(),
+            },
+            Self::Backup {
+                folder, on, off, ..
+            } => Request::Backup {
+                folder: absolute(folder),
+                enabled: (*on || *off).then_some(*on),
+            },
             Self::Keystore(_) => return None,
         })
     }
@@ -317,7 +411,12 @@ pub async fn send(
     };
     match ipc::exchange(stream, &request).await {
         Ok(response) => {
-            let json = matches!(command, Command::Status { json: true });
+            let json = matches!(
+                command,
+                Command::Status { json: true }
+                    | Command::Ls { json: true, .. }
+                    | Command::Backup { json: true, .. }
+            );
             print(&response, json, now(), out, err)
         }
         Err(error) => {
@@ -342,6 +441,14 @@ pub fn print(
             .and_then(|text| writeln!(out, "{text}")),
         Response::Status(status) => write_status(status, now, out),
         Response::Logs { lines } => lines.iter().try_for_each(|line| writeln!(out, "{line}")),
+        Response::Entries { entries } if json => serde_json::to_string_pretty(entries)
+            .map_err(io::Error::other)
+            .and_then(|text| writeln!(out, "{text}")),
+        Response::Entries { entries } => write_entries(entries, out),
+        Response::Backup { status } if json => serde_json::to_string_pretty(status)
+            .map_err(io::Error::other)
+            .and_then(|text| writeln!(out, "{text}")),
+        Response::Backup { status } => write_backup(status, now, out),
         Response::PairCode { code } => writeln!(
             out,
             "Approve this device on one already signed in:\n  oxidrive approve {code}"
@@ -358,6 +465,44 @@ pub fn print(
             ExitCode::FAILURE
         }
     }
+}
+
+/// The backup switch, the uploads the inbox still holds and the last upload.
+fn write_backup(
+    status: &oxisoft_drive_ffi::BackupStatus,
+    now: u64,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let last = status.last_upload.map_or_else(
+        || "never".to_owned(),
+        |at| ago(now.saturating_sub(u64::try_from(at).unwrap_or(0))),
+    );
+    writeln!(
+        out,
+        "backup: {}\nin the inbox, not yet moved into the library: {}\nlast upload: {last}",
+        if status.enabled { "on" } else { "off" },
+        status.in_inbox,
+    )
+}
+
+/// One line per entry: `*` if kept offline, the size (`-` for folders), the name (folders
+/// end in `/`).
+fn write_entries(entries: &[oxisoft_drive_ffi::Entry], out: &mut dyn Write) -> io::Result<()> {
+    if entries.is_empty() {
+        return writeln!(out, "(empty)");
+    }
+    for entry in entries {
+        let mark = if entry.offline { '*' } else { ' ' };
+        match entry.kind {
+            oxisoft_drive_ffi::EntryKind::Folder => {
+                writeln!(out, "{mark} {:>12}  {}/", "-", entry.name)?;
+            }
+            oxisoft_drive_ffi::EntryKind::File => {
+                writeln!(out, "{mark} {:>12}  {}", entry.size, entry.name)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_status(status: &Status, now: u64, out: &mut dyn Write) -> io::Result<()> {
@@ -481,6 +626,60 @@ mod tests {
         parse(args).to_request(Path::new("/home/me")).unwrap()
     }
 
+    #[test]
+    fn backup_parses_and_prints() {
+        assert_eq!(
+            request(&["backup", "Docs"]),
+            Request::Backup {
+                folder: PathBuf::from("/home/me/Docs"),
+                enabled: None,
+            }
+        );
+        assert_eq!(
+            request(&["backup", "Docs", "--on"]),
+            Request::Backup {
+                folder: PathBuf::from("/home/me/Docs"),
+                enabled: Some(true),
+            }
+        );
+        assert_eq!(
+            request(&["backup", "/srv/p", "--off", "--json"]),
+            Request::Backup {
+                folder: PathBuf::from("/srv/p"),
+                enabled: Some(false),
+            }
+        );
+        assert!(
+            Cli::try_parse_from(["oxidrive", "backup", "Docs", "--on", "--off"]).is_err(),
+            "on and off together"
+        );
+        let status = |enabled, in_inbox, last_upload| Response::Backup {
+            status: oxisoft_drive_ffi::BackupStatus {
+                enabled,
+                waiting: 0,
+                in_inbox,
+                last_upload,
+            },
+        };
+        let (code, text, err) = printed(&status(true, 3, Some(9_880)), false);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            text,
+            "backup: on\nin the inbox, not yet moved into the library: 3\nlast upload: 2 min ago\n"
+        );
+        assert_eq!(err, "");
+        let (_, never, _) = printed(&status(false, 0, None), false);
+        assert_eq!(
+            never,
+            "backup: off\nin the inbox, not yet moved into the library: 0\nlast upload: never\n"
+        );
+        let (_, json, _) = printed(&status(true, 1, Some(5)), true);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["enabled"], true);
+        assert_eq!(value["in_inbox"], 1);
+        assert_eq!(value["last_upload"], 5);
+    }
+
     fn printed(response: &Response, json: bool) -> (ExitCode, String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = print(response, json, 10_000, &mut out, &mut err);
@@ -552,6 +751,83 @@ mod tests {
         );
         assert_eq!(request(&["logs"]), Request::Logs { lines: 100 });
         assert_eq!(request(&["logs", "-n", "5"]), Request::Logs { lines: 5 });
+        assert_eq!(
+            request(&["ls", "Docs"]),
+            Request::List {
+                folder: PathBuf::from("/home/me/Docs"),
+                path: "/".to_owned(),
+            }
+        );
+        assert_eq!(
+            request(&["ls", "/srv/photos", "/2027", "--json"]),
+            Request::List {
+                folder: PathBuf::from("/srv/photos"),
+                path: "/2027".to_owned(),
+            }
+        );
+        assert_eq!(
+            request(&["pin", "Docs", "/a.txt"]),
+            Request::Pin {
+                folder: PathBuf::from("/home/me/Docs"),
+                path: "/a.txt".to_owned(),
+                keep: true,
+            }
+        );
+        assert_eq!(
+            request(&["unpin", "Docs", "/"]),
+            Request::Pin {
+                folder: PathBuf::from("/home/me/Docs"),
+                path: "/".to_owned(),
+                keep: false,
+            }
+        );
+        assert_eq!(
+            request(&["get", "Docs", "/a.txt", "a-copy.txt"]),
+            Request::Download {
+                folder: PathBuf::from("/home/me/Docs"),
+                path: "/a.txt".to_owned(),
+                local: PathBuf::from("/home/me/a-copy.txt"),
+            }
+        );
+    }
+
+    #[test]
+    fn put_becomes_an_upload() {
+        assert_eq!(
+            request(&["put", "Docs", "a.txt", "/Inbox/a.txt"]),
+            Request::Upload {
+                folder: PathBuf::from("/home/me/Docs"),
+                local: PathBuf::from("/home/me/a.txt"),
+                path: "/Inbox/a.txt".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn listings_are_printed_with_offline_marks() {
+        let entry = |name: &str, kind, size, offline| oxisoft_drive_ffi::Entry {
+            name: name.to_owned(),
+            kind,
+            size,
+            modified: 0,
+            offline,
+        };
+        let entries = Response::Entries {
+            entries: vec![
+                entry("Photos", oxisoft_drive_ffi::EntryKind::Folder, 0, true),
+                entry("a.txt", oxisoft_drive_ffi::EntryKind::File, 21, false),
+            ],
+        };
+        let (code, text, err) = printed(&entries, false);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(text, "*            -  Photos/\n            21  a.txt\n");
+        assert_eq!(err, "");
+        let (_, json, _) = printed(&entries, true);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value[1]["name"], "a.txt");
+        assert_eq!(value[0]["offline"], true);
+        let (_, empty, _) = printed(&Response::Entries { entries: vec![] }, false);
+        assert_eq!(empty, "(empty)\n");
     }
 
     #[test]

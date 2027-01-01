@@ -151,6 +151,36 @@ impl RemoteState {
             .collect()
     }
 
+    /// A copy for listing (DR-125): the same head, tree and file sizes and times, but no
+    /// node key, no content key and no chunk list, so whoever holds it for `list` and
+    /// `pin offline` holds nothing that opens a record or a chunk.
+    #[must_use]
+    pub fn without_keys(&self) -> Self {
+        Self {
+            head: self.head,
+            entries: self
+                .entries
+                .iter()
+                .map(|(id, entry)| {
+                    let file = entry.file.as_ref().map(|file| FileMeta {
+                        chunks: Vec::new(),
+                        mtime_ms: file.mtime_ms,
+                        executable: file.executable,
+                        epoch: file.epoch,
+                        content_key: None,
+                    });
+                    let listed = RemoteEntry {
+                        node: entry.node.clone(),
+                        file,
+                        key: None,
+                        key_gen: entry.key_gen,
+                    };
+                    (*id, listed)
+                })
+                .collect(),
+        }
+    }
+
     /// Records one committed change. A tombstone carries no key of its own: it keeps the
     /// key the node had.
     pub fn apply(&mut self, node: NodeId, mut entry: RemoteEntry) {
@@ -362,5 +392,59 @@ mod tests {
                 "node {n}"
             );
         }
+    }
+
+    // DR-125: the listing copy keeps the tree, sizes and times, and drops every key and
+    // chunk list.
+    #[test]
+    fn the_listing_copy_holds_no_key_and_no_chunk() {
+        let mut rng = ChaCha20Rng::from_seed([7; 32]);
+        let id = |n: u8| NodeId::from_bytes([n; 16]);
+        let size = 42;
+        let file_meta = FileMeta {
+            chunks: vec![ChunkRef {
+                id: oxisoft_drive_proto::ChunkId(oxisoft_drive_crypto::hash::hash(b"c")),
+                len: 42,
+            }],
+            mtime_ms: 1_798_761_600_999,
+            executable: true,
+            epoch: 2,
+            content_key: Some(RecordKey::new_file(&mut rng)),
+        };
+        let mut state = RemoteState::default();
+        state.apply(
+            id(1),
+            entry(
+                RemoteKind::Folder,
+                None,
+                Some(RecordKey::new_folder(&mut rng)),
+            ),
+        );
+        let mut file = entry(
+            RemoteKind::File {
+                content: oxisoft_drive_proto::ContentHash(oxisoft_drive_crypto::hash::hash(b"f")),
+                size,
+            },
+            Some(file_meta),
+            Some(RecordKey::new_file(&mut rng)),
+        );
+        file.node.parent = Some(id(1));
+        file.key_gen = 3;
+        state.apply(id(2), file);
+
+        let listed = state.without_keys();
+        assert_eq!(listed.head, state.head);
+        assert_eq!(listed.tree(), state.tree());
+        for (node, entry) in &listed.entries {
+            assert!(entry.key.is_none(), "node key of {node:?}");
+            assert_eq!(entry.key_gen, state.entries[node].key_gen);
+        }
+        let meta = listed.entries[&id(2)].file.as_ref().unwrap();
+        assert_eq!(meta.chunks, Vec::<ChunkRef>::new());
+        assert!(meta.content_key.is_none());
+        assert_eq!(meta.mtime_ms, 1_798_761_600_999);
+        assert!(meta.executable);
+        assert_eq!(meta.epoch, 2);
+        assert!(listed.entries[&id(1)].file.is_none());
     }
 }
