@@ -13,8 +13,10 @@
 //! **Errors carry no names.** [`DriveError`] never holds a file name, a path or a key, because
 //! front ends log errors and logs must stay free of both (app architecture §8).
 
+pub mod account;
 mod error;
 mod recovery;
+pub mod secrets;
 mod view;
 
 pub use error::DriveError;

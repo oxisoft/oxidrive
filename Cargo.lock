@@ -2052,6 +2052,7 @@ dependencies = [
  "oxisoft-drive-client",
  "oxisoft-drive-core",
  "oxisoft-drive-crypto",
+ "oxisoft-drive-ffi",
  "oxisoft-drive-harden",
  "oxisoft-drive-proto",
  "oxisoft-drive-server",
@@ -2075,9 +2076,19 @@ dependencies = [
 name = "oxisoft-drive-ffi"
 version = "0.2.3"
 dependencies = [
+ "oxisoft-drive-client",
+ "oxisoft-drive-core",
+ "oxisoft-drive-crypto",
+ "oxisoft-drive-proto",
+ "oxisoft-drive-server",
+ "oxisoft-drive-testkit",
+ "rand_chacha 0.10.1",
+ "rand_core 0.10.1",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+ "tracing",
  "zeroize",
 ]
 

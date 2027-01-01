@@ -37,5 +37,9 @@ upload, download, backup status, devices, wipe.
    (`crates/daemon/src/account.rs`, the `SecretStore` trait) moves here, so mobile and daemon
    share it; the daemon implements its IPC requests through it. Mobile supplies its own
    `SecretStore` backed by the hardware-wrapped keys of the platform glue.
+   Done so far: `oxisoft_drive_ffi::account` (signup, pairing, approve, folder keys) and
+   `oxisoft_drive_ffi::secrets` (`SecretStore`, `DeviceSecrets`, `SecretError`, `MemoryStore`).
+   The daemon re-exports both under its old paths and keeps only its own stores (keystore
+   file, OS keyring). Next: a `Drive` implementation over them.
 3. Listing, pin offline, upload and download over the engine; backup status over the inbox.
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.
