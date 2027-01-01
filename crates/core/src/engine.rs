@@ -31,7 +31,7 @@ use crate::path::RelPath;
 use crate::plan::{Conflict, Pause, Plan, Skipped, Step};
 use crate::reconcile::{MassDeleteBrake, Options, reconcile};
 use crate::remote::{CollectionKeys, RemoteEntry, RemoteState};
-use crate::scan::{marker_path, scan};
+use crate::scan::{content_hash, marker_path, scan};
 use crate::traits::{
     Clock, FileSystem, FsEntry, FsError, IndexState, IndexStore, IndexTxn, ServerApi,
 };
@@ -715,10 +715,16 @@ where
                 let Some(path) = run.locations.get(node).cloned() else {
                     return Ok(StepOutcome::Skipped);
                 };
-                let result = match self.state.base.get(node).map(|entry| entry.kind.clone()) {
+                let mut result = match self.state.base.get(node).map(|entry| entry.kind.clone()) {
                     Some(BaseKind::File { stat, .. }) => self.fs.remove_file(&path, stat).await,
                     _ => self.fs.remove_dir(&path).await,
                 };
+                if matches!(result, Err(FsError::Changed))
+                    && let Some(now) = self.unedited_since_base(*node, &path).await?
+                {
+                    // Only its metadata moved on (a rename, a touch): not an edit (DR-153).
+                    result = self.fs.remove_file(&path, now).await;
+                }
                 match result {
                     Ok(()) | Err(FsError::NotFound) => {
                         run.locations.remove(node);
@@ -940,11 +946,21 @@ where
             self.fs.discard_temp(temp).await?;
             return Err(EngineError::ContentMismatch);
         }
-        let stat = match self
+        let mut result = self
             .fs
             .commit_temp(temp, &target, expected, meta.mtime_ms, meta.executable)
-            .await
+            .await;
+        if matches!(result, Err(FsError::Changed))
+            && let Some(now) = self.unedited_since_base(node, &target).await?
         {
+            // Only the file's metadata moved on (our own rename bumps its ctime): it still
+            // holds the synced content, so the download may replace it (DR-153).
+            result = self
+                .fs
+                .commit_temp(temp, &target, Some(now), meta.mtime_ms, meta.executable)
+                .await;
+        }
+        let stat = match result {
             Ok(stat) => stat,
             Err(FsError::Changed | FsError::AlreadyExists | FsError::NotFound) => {
                 // Edited or created meanwhile, or its folder moved away: keep what is there;
@@ -973,6 +989,30 @@ where
             )],
             ..IndexTxn::default()
         }))
+    }
+
+    /// The stat of the file at `path` if it still holds the content the index knows for
+    /// `node`, though its stat differs: a rename (ours or the user's) moves the ctime on,
+    /// a touch the time. Stat first, hash second: an edit after the stat changes it again,
+    /// so a write or delete expecting the returned stat still refuses an edited file.
+    async fn unedited_since_base(
+        &self,
+        node: NodeId,
+        path: &RelPath,
+    ) -> Result<Option<Stat>, EngineError> {
+        let Some(BaseKind::File { content, .. }) = self.state.base.get(&node).map(|e| &e.kind)
+        else {
+            return Ok(None);
+        };
+        let Some(FsEntry::File(now)) = self.fs.stat(path).await? else {
+            return Ok(None);
+        };
+        let id_key = self.config.keys.current().id();
+        match content_hash(&self.fs, path, now.size, &id_key).await {
+            Ok(hash) if hash == *content => Ok(Some(now)),
+            Ok(_) | Err(FsError::NotFound) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The chunk keys and the content hasher of a file's current version.
