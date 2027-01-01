@@ -873,31 +873,16 @@ where
             (path, None)
         };
 
-        let key = self.config.keys.get(meta.epoch)?;
-        let file_key = meta
-            .content_key
-            .as_ref()
-            .or(remote.key.as_ref())
-            .map(RecordKey::to_file_key)
-            .ok_or(EngineError::MissingNodeKey { node })?;
-        let chunk_keys = ChunkKeys::new(&file_key, meta.epoch);
-        let mut hasher = KeyedHasher::new(&key.id());
+        let (chunk_keys, mut hasher) = self.content_keys(node, &remote, meta)?;
         let temp = self.fs.create_temp().await?;
         for chunk in &meta.chunks {
-            let object = self
-                .server
-                .get_chunk(self.config.collection, chunk.id)
-                .await?;
-            if object_epoch(&object)? != meta.epoch {
-                self.fs.discard_temp(temp).await?;
-                return Err(EngineError::ContentMismatch);
-            }
-            let plaintext = open_chunk(
-                &chunk_keys,
-                self.config.collection.as_bytes(),
-                &chunk.id.0,
-                &object,
-            )?;
+            let plaintext = match self.fetch_chunk(&chunk_keys, meta.epoch, chunk).await {
+                Ok(plaintext) => plaintext,
+                Err(error) => {
+                    self.fs.discard_temp(temp).await?;
+                    return Err(error);
+                }
+            };
             hasher.update(&plaintext);
             self.fs.append_temp(temp, &plaintext).await?;
         }
@@ -938,6 +923,86 @@ where
             )],
             ..IndexTxn::default()
         }))
+    }
+
+    /// The chunk keys and the content hasher of a file's current version.
+    fn content_keys(
+        &self,
+        node: NodeId,
+        remote: &RemoteEntry,
+        meta: &crate::remote::FileMeta,
+    ) -> Result<(ChunkKeys, KeyedHasher), EngineError> {
+        let key = self.config.keys.get(meta.epoch)?;
+        let file_key = meta
+            .content_key
+            .as_ref()
+            .or(remote.key.as_ref())
+            .map(RecordKey::to_file_key)
+            .ok_or(EngineError::MissingNodeKey { node })?;
+        Ok((
+            ChunkKeys::new(&file_key, meta.epoch),
+            KeyedHasher::new(&key.id()),
+        ))
+    }
+
+    /// Fetches, checks and opens one chunk of a file.
+    async fn fetch_chunk(
+        &self,
+        chunk_keys: &ChunkKeys,
+        epoch: u32,
+        chunk: &ChunkRef,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, EngineError> {
+        let object = self
+            .server
+            .get_chunk(self.config.collection, chunk.id)
+            .await?;
+        if object_epoch(&object)? != epoch {
+            return Err(EngineError::ContentMismatch);
+        }
+        let plaintext = open_chunk(
+            chunk_keys,
+            self.config.collection.as_bytes(),
+            &chunk.id.0,
+            &object,
+        )?;
+        Ok(plaintext)
+    }
+
+    /// Streams the content of the file `node` (as of the last sync) into `sink`, chunk by
+    /// chunk, without touching the synced folder or the index: the bridge's `download` for a
+    /// device that keeps no full copy (docs/ffi.md). Returns the bytes written.
+    ///
+    /// The content hash can only be checked at the end, so a caller writes into a temporary
+    /// file and keeps it only on `Ok`; on [`EngineError::ContentMismatch`] what was written
+    /// must be thrown away.
+    ///
+    /// # Errors
+    ///
+    /// [`FsError::NotFound`] when `node` is not a live file of the collection, a server or
+    /// chunk error, [`EngineError::ContentMismatch`], or the sink's own error.
+    pub async fn export_file<W>(&self, node: NodeId, mut sink: W) -> Result<u64, EngineError>
+    where
+        W: FnMut(&[u8]) -> Result<(), FsError> + Send,
+    {
+        let remote = self
+            .remote_entry(node)
+            .ok_or(EngineError::Fs(FsError::NotFound))?;
+        let (Some(meta), RemoteKind::File { content, .. }) = (&remote.file, &remote.node.kind)
+        else {
+            return Err(EngineError::Fs(FsError::NotFound));
+        };
+        let (chunk_keys, mut hasher) = self.content_keys(node, remote, meta)?;
+        let mut written = 0u64;
+        for chunk in &meta.chunks {
+            let plaintext = self.fetch_chunk(&chunk_keys, meta.epoch, chunk).await?;
+            hasher.update(&plaintext);
+            sink(&plaintext)?;
+            written += plaintext.len() as u64;
+        }
+        if ContentHash(hasher.finalize()) != *content {
+            return Err(EngineError::ContentMismatch);
+        }
+        Ok(written)
     }
 
     // ── uploads ────────────────────────────────────────────────────────────────────

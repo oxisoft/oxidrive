@@ -82,5 +82,13 @@ upload, download, backup status, devices, wipe.
    a time (each rewrites the whole record), and a pin answer says whether the entry is
    offline now (an unpinned file below a pinned folder still is). Not-found answers never
    repeat the path. CLI: `oxidrive ls`, `oxidrive pin`, `oxidrive unpin` (docs/client.md).
-   Next: upload and download through the engine, backup status over the inbox.
+   Download for a device without a full copy starts at `Engine::export_file(node, sink)`:
+   it fetches the file's chunks of the last synced version, opens each (chunk plaintext stays
+   in wiped buffers) and hands it to the sink, then checks the content hash; the synced
+   folder and the index are not touched. The hash can only be checked at the end, so the
+   caller writes into a temporary file and keeps it only on success. A folder, a deleted or
+   an unknown node is `NotFound`; wrong chunks from the server fail the export. The engine's
+   own download (the sync pass) shares the same key and chunk steps.
+   Next: the bridge's `download` over `export_file` (daemon IPC + CLI), upload through the
+   engine, backup status over the inbox.
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.

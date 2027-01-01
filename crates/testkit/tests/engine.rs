@@ -681,3 +681,91 @@ fn a_committed_local_delete_lifts_the_upload_pause() {
     // Still full: the next sync tries once and pauses again.
     assert_eq!(a.sync().unwrap().full, Some(StorageSource::Account));
 }
+
+/// The node of the live entry named `name` (unique in these tests).
+fn node_named(device: &oxisoft_drive_testkit::Device, name: &str) -> oxisoft_drive_proto::NodeId {
+    device
+        .engine
+        .state()
+        .remote
+        .iter()
+        .find(|(_, entry)| {
+            entry.node.name.as_str() == name
+                && !matches!(entry.node.kind, oxisoft_drive_core::RemoteKind::Deleted)
+        })
+        .map(|(node, _)| *node)
+        .expect("a live entry with that name")
+}
+
+/// `export_file` (the bridge's download, docs/ffi.md) streams a file's verified content from
+/// the server without touching the synced folder or the index; folders, deleted and unknown
+/// nodes are not found, and wrong chunks from the server fail it.
+#[test]
+fn export_streams_a_files_content_without_touching_the_folder() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    let mut big = vec![0; 20_000];
+    ChaCha20Rng::from_seed([9; 32]).fill_bytes(&mut big);
+    a.fs.write(&path("docs/big.bin"), &big);
+    a.fs.write(&path("gone.txt"), b"bye");
+    a.fs.write(&path("empty.txt"), b"");
+    a.sync().unwrap();
+    let big_node = node_named(&a, "big.bin");
+    let docs = node_named(&a, "docs");
+    let gone = node_named(&a, "gone.txt");
+    let empty = node_named(&a, "empty.txt");
+
+    let mut out = Vec::new();
+    let mut calls = 0;
+    let written = oxisoft_drive_testkit::block_on(a.engine.export_file(big_node, |bytes| {
+        calls += 1;
+        out.extend_from_slice(bytes);
+        Ok(())
+    }))
+    .unwrap();
+    assert_eq!(out, big);
+    assert_eq!(written, 20_000);
+    assert!(calls > 1, "streamed chunk by chunk, not in one piece");
+
+    let mut none = Vec::new();
+    let written = oxisoft_drive_testkit::block_on(a.engine.export_file(empty, |bytes| {
+        none.extend_from_slice(bytes);
+        Ok(())
+    }))
+    .unwrap();
+    assert_eq!((written, none.len()), (0, 0));
+
+    // A sink error stops the export and comes back as it is.
+    let failed = oxisoft_drive_testkit::block_on(a.engine.export_file(big_node, |_| {
+        Err(oxisoft_drive_core::FsError::Io("disk full".into()))
+    }));
+    assert_eq!(
+        failed,
+        Err(oxisoft_drive_core::EngineError::Fs(
+            oxisoft_drive_core::FsError::Io("disk full".into())
+        ))
+    );
+
+    // Nothing in the folder or the index changed.
+    assert_eq!(a.sync().unwrap().planned, 0);
+
+    a.fs.remove(&path("gone.txt"));
+    a.sync().unwrap();
+    let not_found = Err(oxisoft_drive_core::EngineError::Fs(
+        oxisoft_drive_core::FsError::NotFound,
+    ));
+    for node in [
+        docs,
+        gone,
+        oxisoft_drive_proto::NodeId::from_bytes([0xee; 16]),
+    ] {
+        let result =
+            oxisoft_drive_testkit::block_on(a.engine.export_file(node, |_| panic!("no content")));
+        assert_eq!(result, not_found);
+    }
+
+    // A server serving other chunks: the export fails and the caller throws the output away.
+    world.server.inner().swap_chunks(world.collection);
+    let result = oxisoft_drive_testkit::block_on(a.engine.export_file(big_node, |_| Ok(())));
+    assert!(result.is_err(), "{result:?}");
+}
