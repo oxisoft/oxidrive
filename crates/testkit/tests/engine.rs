@@ -885,6 +885,181 @@ fn import_adds_a_file_without_touching_the_folder() {
     );
 }
 
+fn one_byte(max: usize) -> Result<Vec<u8>, oxisoft_drive_core::FsError> {
+    Ok(b"x"[..1.min(max)].to_vec())
+}
+
+fn name(text: &str) -> oxisoft_drive_proto::Name {
+    oxisoft_drive_proto::Name::new(text).unwrap()
+}
+
+/// `listing` (what the bridge's `list` answers from) is the replayed collection of the last
+/// sync, without keys (DR-156: a `Default` listing survived).
+#[test]
+fn listing_shows_the_synced_entries_without_keys() {
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    a.fs.write(&path("docs/a.txt"), b"a");
+    a.sync().unwrap();
+    let listing = a.engine.listing();
+    assert_eq!(listing.head, a.engine.state().head);
+    assert!(listing.head.is_some());
+    let mut names: Vec<&str> = listing
+        .entries
+        .values()
+        .map(|entry| entry.node.name.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["a.txt", "docs"]);
+}
+
+/// An import reads the server's news first: a name another device took since this
+/// device's last sync is already taken (DR-156: a no-op `refresh_remote` survived), and a
+/// name taken only in ANOTHER folder is free (the `parent` check of `import_place`).
+#[test]
+fn an_import_checks_the_name_against_the_newest_remote_in_its_own_folder() {
+    use oxisoft_drive_core::{EngineError, FsError};
+    let world = World::new(FsRules::default(), 2);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("docs/old.txt"), b"old");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    b.fs.write(&path("fresh.txt"), b"from b");
+    b.sync().unwrap();
+
+    let taken = oxisoft_drive_testkit::block_on(a.engine.import_file(
+        None,
+        name("fresh.txt"),
+        0,
+        false,
+        one_byte,
+    ));
+    assert_eq!(taken, Err(EngineError::Fs(FsError::AlreadyExists)));
+
+    // docs/old.txt does not take the root's old.txt.
+    let commits = world.server.calls(ServerOp::CommitsAfter);
+    let appends = world.server.calls(ServerOp::Append);
+    let node = oxisoft_drive_testkit::block_on(a.engine.import_file(
+        None,
+        name("old.txt"),
+        0,
+        false,
+        one_byte,
+    ))
+    .unwrap();
+    // No race: one refresh and one commit, never a second refresh before the first try.
+    assert_eq!(world.server.calls(ServerOp::CommitsAfter) - commits, 1);
+    assert_eq!(world.server.calls(ServerOp::Append) - appends, 1);
+    b.sync().unwrap();
+    assert_eq!(b.fs.content(&path("old.txt")).as_deref(), Some(&b"x"[..]));
+    assert_eq!(
+        b.fs.content(&path("docs/old.txt")).as_deref(),
+        Some(&b"old"[..])
+    );
+    assert!(a.engine.state().remote.contains_key(&node));
+}
+
+/// An import whose first commit loses the race refreshes and checks the place again: a rival
+/// that took the name makes it `AlreadyExists`, any other rival commit is merely retried
+/// (DR-156: the retry branch's refresh + re-check was never exercised).
+#[test]
+fn an_import_that_loses_the_commit_race_checks_the_place_again() {
+    use oxisoft_drive_core::{EngineError, FsError};
+    use std::sync::{Arc, Mutex};
+
+    let world = World::new(FsRules::default(), 2);
+    let mut a = world.device(0).unwrap();
+    let b = Arc::new(Mutex::new(world.device(1).unwrap()));
+    a.sync().unwrap();
+
+    for (import, rival, expected_ok) in [
+        ("mine.txt", "other.txt", true),
+        ("same.txt", "same.txt", false),
+    ] {
+        let appends = world.server.calls(ServerOp::Append);
+        b.lock().unwrap().fs.write(&path(rival), b"from b");
+        let inside = Arc::clone(&b);
+        // Right before a's first append, b commits. a's import before that append: the
+        // refresh (one CommitsAfter), then Missing + PutChunk for its one chunk.
+        world.server.interleave_after(
+            3,
+            Box::new(move || {
+                assert_eq!(inside.lock().unwrap().sync().unwrap().commits, 1);
+            }),
+        );
+        let result = oxisoft_drive_testkit::block_on(a.engine.import_file(
+            None,
+            name(import),
+            0,
+            false,
+            one_byte,
+        ));
+        world.server.cancel_failures();
+        if expected_ok {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            assert_eq!(result, Err(EngineError::Fs(FsError::AlreadyExists)));
+        }
+        // b's commit, then a's lost first append (and its winning retry).
+        assert_eq!(
+            world.server.calls(ServerOp::Append) - appends,
+            if expected_ok { 3 } else { 2 }
+        );
+    }
+    a.sync().unwrap();
+    let mut b = Arc::try_unwrap(b).unwrap().into_inner().unwrap();
+    b.sync().unwrap();
+    assert_eq!(a.tree(), b.tree());
+    assert_eq!(b.fs.content(&path("mine.txt")).as_deref(), Some(&b"x"[..]));
+    assert_eq!(
+        b.fs.content(&path("same.txt")).as_deref(),
+        Some(&b"from b"[..])
+    );
+    assert_eq!(
+        b.fs.content(&path("other.txt")).as_deref(),
+        Some(&b"from b"[..])
+    );
+}
+
+/// An import into a full account pauses content uploads like a sync does; an import failing
+/// for another server reason leaves an existing pause as it is (DR-156: the `full()` guard).
+#[test]
+fn an_import_into_a_full_account_pauses_uploads() {
+    use oxisoft_drive_core::{EngineError, ServerError};
+    use oxisoft_drive_proto::api::StorageSource;
+
+    let world = World::new(FsRules::default(), 1);
+    let mut a = world.device(0).unwrap();
+    a.sync().unwrap();
+    world.server.set_full(Some(ServerError::QuotaExceeded));
+    assert_eq!(a.engine.full(), None);
+    let result = oxisoft_drive_testkit::block_on(a.engine.import_file(
+        None,
+        name("big.txt"),
+        0,
+        false,
+        one_byte,
+    ));
+    assert!(matches!(result, Err(EngineError::Server(_))), "{result:?}");
+    assert_eq!(a.engine.full(), Some(StorageSource::Account));
+
+    world.server.set_full(None);
+    world
+        .server
+        .fail_next(ServerOp::Missing, ServerFailure::Unavailable);
+    let result = oxisoft_drive_testkit::block_on(a.engine.import_file(
+        None,
+        name("big.txt"),
+        0,
+        false,
+        one_byte,
+    ));
+    world.server.cancel_failures();
+    assert!(matches!(result, Err(EngineError::Server(_))), "{result:?}");
+    assert_eq!(a.engine.full(), Some(StorageSource::Account), "pause kept");
+}
+
 /// A file moved and edited between two syncs (also what a new file taking a deleted file's
 /// inode looks like, DR-153) carries its new content to the other device, not only the name.
 #[test]
