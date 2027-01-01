@@ -885,6 +885,7 @@ fn import_adds_a_file_without_touching_the_folder() {
     );
 }
 
+#[expect(clippy::unnecessary_wraps, reason = "the reader `import_file` takes is fallible")]
 fn one_byte(max: usize) -> Result<Vec<u8>, oxisoft_drive_core::FsError> {
     Ok(b"x"[..1.min(max)].to_vec())
 }
@@ -1058,6 +1059,41 @@ fn an_import_into_a_full_account_pauses_uploads() {
     world.server.cancel_failures();
     assert!(matches!(result, Err(EngineError::Server(_))), "{result:?}");
     assert_eq!(a.engine.full(), Some(StorageSource::Account), "pause kept");
+}
+
+/// On a case-insensitive folder an import whose name differs from a live entry only in case
+/// is taken, while a really different name is free (DR-156: `import_place`'s folded-name
+/// comparison, `==` -> `!=` survived).
+#[test]
+fn an_import_on_a_case_insensitive_folder_compares_folded_names() {
+    use oxisoft_drive_core::{EngineError, FsError};
+    let rules = FsRules {
+        case_insensitive: true,
+        ..FsRules::default()
+    };
+    let world = World::new(rules, 1);
+    let mut a = world.device(0).unwrap();
+    a.fs.write(&path("Notes.txt"), b"n");
+    a.sync().unwrap();
+
+    let taken = oxisoft_drive_testkit::block_on(a.engine.import_file(
+        None,
+        name("NOTES.txt"),
+        0,
+        false,
+        one_byte,
+    ));
+    assert_eq!(taken, Err(EngineError::Fs(FsError::AlreadyExists)));
+
+    let node = oxisoft_drive_testkit::block_on(a.engine.import_file(
+        None,
+        name("other.txt"),
+        0,
+        false,
+        one_byte,
+    ))
+    .unwrap();
+    assert!(a.engine.state().remote.contains_key(&node));
 }
 
 /// A file moved and edited between two syncs (also what a new file taking a deleted file's
