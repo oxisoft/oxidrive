@@ -12,6 +12,7 @@ pub mod folder;
 pub mod ipc;
 pub mod logs;
 pub mod pass;
+pub mod pins;
 pub mod running;
 pub mod schedule;
 pub mod secrets;

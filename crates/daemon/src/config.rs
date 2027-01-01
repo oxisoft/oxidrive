@@ -225,7 +225,8 @@ impl Config {
 pub struct Paths {
     /// The config file.
     pub config: PathBuf,
-    /// The indexes (one SQLite file per collection).
+    /// The indexes (one SQLite file per collection) and offline pins (one `.pins` file per
+    /// collection).
     pub data: PathBuf,
     /// The local socket (a named pipe's name on Windows).
     pub socket: PathBuf,

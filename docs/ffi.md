@@ -68,6 +68,9 @@ upload, download, backup status, devices, wipe.
    IDs in ascending order; node IDs only, no names or keys. Only that canonical form is read
    back, anything else is a name-free `Local` error. `load_pins` drops pins of nodes deleted
    since; `pin_offline_stored` loads, applies, prunes and saves, and stores nothing when the
-   path is not found. Next: a file `PinStore` in the daemon, upload and download through the
-   engine, backup status over the inbox.
+   path is not found. The daemon's store is `FilePinStore` (`oxidrived`'s `pins` module): one
+   `<collection id hex>.pins` file per collection in the data directory next to the indexes,
+   written atomically (temporary file, synced, renamed over) 0600 in a 0700 directory; a file
+   over 16 MiB is refused as damage, and its errors name no path or collection. Next: upload
+   and download through the engine, backup status over the inbox.
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.

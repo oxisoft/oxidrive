@@ -85,7 +85,7 @@ pub fn init_key_file<R: CryptoRng>(
 /// renamed over), creating the directory 0700. `NamedTempFile` makes the file 0600 on Unix
 /// before any byte is written. Without `replace` an existing file is kept
 /// (`AlreadyExists`).
-fn write_private(path: &Path, parts: &[&[u8]], replace: bool) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, parts: &[&[u8]], replace: bool) -> std::io::Result<()> {
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
