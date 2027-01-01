@@ -13,10 +13,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use clap::Parser;
 use oxisoft_drive_client::http::{Api, Trust};
-use oxisoft_drive_proto::PairingCode;
+use oxisoft_drive_ffi::Device;
+use oxisoft_drive_ffi::device::decode_pairing_code;
 use tokio::sync::mpsc;
 
-use crate::account::{self, ApproveRequest, Collection, PendingPairing, SignupRequest};
+use crate::account::{self, Collection};
 use crate::config::{Config, ConfigError, Folder, Paths, Server};
 use crate::feeds::{self, Fed};
 use crate::folder::FolderPass;
@@ -24,7 +25,7 @@ use crate::ipc::{self, FolderStatus, Request, Response, Status};
 use crate::logs::{RING_LINES, Ring, Tee};
 use crate::running::FolderTask;
 use crate::schedule::{self, Trigger};
-use crate::secrets::{self, FileStore, KeyringStore, MemoryStore, SecretError, SecretStore};
+use crate::secrets::{self, FileStore, KeyringStore, MemoryStore, OsRng, SecretError, SecretStore};
 use crate::socket::Listener;
 
 /// The command line of `oxidrived`.
@@ -284,11 +285,22 @@ impl Daemon {
                 pin,
             } => self.signup(&origin, &invite, pin.as_deref()).await,
             Request::Pair { origin, pin } => self.pair(&origin, pin.as_deref()).await,
-            Request::Approve { code, name } => {
-                self.approve(&code, name.as_deref().unwrap_or(NEW_DEVICE_NAME))
-                    .await
-            }
+            Request::Approve { code, name } => self.approve(&code, name).await,
         }
+    }
+
+    /// The bridge's [`Device`] over this device's secrets for the server at `origin`.
+    fn device(
+        &self,
+        origin: &str,
+        server: Option<oxisoft_drive_ffi::Server>,
+    ) -> Result<BridgeDevice, String> {
+        let store = self
+            .secrets
+            .store(origin)
+            .map_err(|failure| failure.to_string())?;
+        let rng: fn() -> OsRng = secrets::os_rng;
+        Ok(Device::new(store, server, device_name(), rng))
     }
 
     async fn signup(&self, origin: &str, invite: &str, pin: Option<&str>) -> Response {
@@ -296,27 +308,26 @@ impl Daemon {
             Ok(connected) => connected,
             Err(message) => return error(message),
         };
-        let store = match self.secrets.store(api.origin()) {
-            Ok(store) => store,
-            Err(failure) => return error(failure.to_string()),
+        let device = match self.device(api.origin(), None) {
+            Ok(device) => device,
+            Err(message) => return error(message),
         };
-        let request = SignupRequest {
-            invite,
-            device_name: &device_name(),
-            now_ms: now_ms(),
-        };
-        let done = match account::signup(&mut secrets::os_rng(), &api, &*store, request).await {
-            Ok(done) => done,
+        let phrase = match device
+            .sign_up(bridge_server(&server), invite.to_owned())
+            .await
+        {
+            Ok(phrase) => phrase,
             Err(failure) => return error(format!("signup failed: {failure}")),
         };
         if let Err(response) = self.signed_in(server) {
             return response;
         }
+        let words = phrase.reveal();
         Response::Done {
             message: format!(
                 "Signed up on {}.\n\nYour recovery key, shown once. Write the 24 words down and keep them offline:\n\n  {}\n",
                 api.origin(),
-                done.recovery_words.as_str()
+                words.as_str()
             ),
         }
     }
@@ -326,9 +337,9 @@ impl Daemon {
             Ok(connected) => connected,
             Err(message) => return error(message),
         };
-        let store = match self.secrets.store(api.origin()) {
-            Ok(store) => store,
-            Err(failure) => return error(failure.to_string()),
+        let device = match self.device(api.origin(), None) {
+            Ok(device) => device,
+            Err(message) => return error(message),
         };
         {
             let mut pairing = self.pairing();
@@ -337,10 +348,9 @@ impl Daemon {
             }
             *pairing = true;
         }
-        match account::request_pairing(&mut secrets::os_rng(), &api, &*store).await {
-            Ok(pending) => {
-                let code = encode_code(pending.code());
-                self.wait_for_approval(api, store, server, pending);
+        match device.pair_request(bridge_server(&server)).await {
+            Ok(code) => {
+                self.wait_for_approval(device, server);
                 Response::PairCode { code }
             }
             Err(failure) => {
@@ -350,24 +360,18 @@ impl Daemon {
         }
     }
 
-    /// Waits on its own task until `pending` is approved (then this device is signed in),
-    /// expires or fails.
-    fn wait_for_approval(
-        self: &Arc<Self>,
-        api: Api,
-        store: Arc<dyn SecretStore>,
-        server: Server,
-        mut pending: PendingPairing,
-    ) {
+    /// Waits on its own task until the pending pairing of `device` is approved (then this
+    /// device is signed in), expires or fails.
+    fn wait_for_approval(self: &Arc<Self>, device: BridgeDevice, server: Server) {
         let daemon = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                match account::finish_pairing(&api, &*store, pending, PAIR_WAIT_S).await {
-                    Ok(Ok(_)) => {
+                match device.pair_finish_within(PAIR_WAIT_S).await {
+                    Ok(true) => {
                         let _ = daemon.signed_in(server);
                         break;
                     }
-                    Ok(Err(waiting)) => pending = waiting,
+                    Ok(false) => {}
                     Err(failure) => {
                         tracing::warn!(error = %failure, "pairing ended without an approval");
                         break;
@@ -378,31 +382,25 @@ impl Daemon {
         });
     }
 
-    async fn approve(&self, code: &str, device_name: &str) -> Response {
-        let Some(code) = decode_code(code) else {
+    async fn approve(&self, code: &str, name: Option<String>) -> Response {
+        if decode_pairing_code(code).is_none() {
             return error(
                 "that isn't a pairing code: copy it exactly as `oxidrive pair` printed it",
             );
-        };
+        }
         let Some(server) = self.config().server.clone() else {
             return error("this device isn't signed in: only a signed-in device can approve");
         };
-        let trust = server.pin.map_or(Trust::System, Trust::PinnedKey);
-        let api = match Api::new(&server.origin, trust) {
-            Ok(api) => api,
-            Err(failure) => return error(format!("can't reach {}: {failure}", server.origin)),
+        let device = match self.device(&server.origin, Some(bridge_server(&server))) {
+            Ok(device) => device,
+            Err(message) => return error(message),
         };
-        let store = match self.secrets.store(api.origin()) {
-            Ok(store) => store,
-            Err(failure) => return error(failure.to_string()),
+        let approved = match device.unlock() {
+            Ok(()) => device.approve(code.to_owned(), name).await,
+            Err(failure) => Err(failure),
         };
-        let request = ApproveRequest {
-            code: &code,
-            device_name,
-            now_ms: now_ms(),
-        };
-        match account::approve_pairing(&mut secrets::os_rng(), &api, &*store, request).await {
-            Ok(_) => Response::Done {
+        match approved {
+            Ok(()) => Response::Done {
                 message: "approved: the new device is joining the account".to_owned(),
             },
             Err(failure) => error(format!("approval failed: {failure}")),
@@ -542,8 +540,16 @@ impl Daemon {
     }
 }
 
-/// The name a newly approved device gets in the device list.
-const NEW_DEVICE_NAME: &str = "paired device";
+/// The bridge device the daemon drives its account requests through (DR-125).
+type BridgeDevice = Device<fn() -> OsRng>;
+
+/// `server` as the bridge names it: the pin in hex.
+fn bridge_server(server: &Server) -> oxisoft_drive_ffi::Server {
+    oxisoft_drive_ffi::Server {
+        origin: server.origin.clone(),
+        pin: server.pin.map(|pin| crate::config::encode_hex(&pin)),
+    }
+}
 
 /// The API of the server at `origin`, and the config entry that remembers it.
 fn connect(origin: &str, pin: Option<&str>) -> Result<(Api, Server), String> {
@@ -564,25 +570,6 @@ fn connect(origin: &str, pin: Option<&str>) -> Result<(Api, Server), String> {
     Ok((api, server))
 }
 
-/// A pairing code as the user copies it: its bytes in hex.
-fn encode_code(code: &PairingCode) -> String {
-    crate::config::encode_hex(&code.to_bytes())
-}
-
-fn decode_code(text: &str) -> Option<PairingCode> {
-    let text = text.trim().as_bytes();
-    if text.is_empty() || text.len() % 2 != 0 {
-        return None;
-    }
-    let bytes = text
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect::<Option<Vec<u8>>>()?;
-    PairingCode::from_bytes(&bytes).ok()
-}
-
 /// This machine's name, for its certificate.
 fn device_name() -> String {
     ["HOSTNAME", "COMPUTERNAME"]
@@ -592,14 +579,6 @@ fn device_name() -> String {
         .map(|name| name.trim().to_owned())
         .find(|name| !name.is_empty())
         .unwrap_or_else(|| "oxidrive device".to_owned())
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
 }
 
 fn error(message: impl Into<String>) -> Response {

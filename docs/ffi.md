@@ -46,7 +46,9 @@ upload, download, backup status, devices, wipe.
    the remembered server, the device name and a CSPRNG factory (a fresh generator per
    operation). Pairing codes travel as hex (`encode_pairing_code` / `decode_pairing_code`).
    Errors map to `DriveError` from fixed reasons only: collection names, store paths and
-   server messages never pass. Next: the daemon's IPC signup/pair/approve run through
-   `Device`, replacing its own copies of the code helpers.
+   server messages never pass. The daemon's IPC `signup`, `pair` and `approve` run through
+   `Device` (one per request, over the store of that server's origin; the pairing wait
+   polls `pair_finish_within` on its own task), so the daemon no longer carries its own
+   pairing-code helpers and its errors are the same name-free `DriveError` texts.
 3. Listing, pin offline, upload and download over the engine; backup status over the inbox.
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.
