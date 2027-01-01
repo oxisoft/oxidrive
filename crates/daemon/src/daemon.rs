@@ -1302,19 +1302,8 @@ mod tests {
             panic!("not synced: laptop {l:?} phone {p:?}");
         }
         assert_eq!(std::fs::read(&synced).unwrap(), b"hello from the laptop");
-        // The file lands on disk before the phone's pass ends and records its sync time:
-        // wait for the pass to finish instead of reading the status in that window.
-        let mut recorded = false;
-        for _ in 0..300 {
-            let Response::Status(status) = phone.handle(Request::Status).await else {
-                panic!("no status");
-            };
-            if status.folders[0].last_sync.is_some() {
-                recorded = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
+        // The file lands on disk before the phone's pass ends: wait for that pass to finish.
+        let recorded = pass_recorded(phone, phone_docs.path(), "note.txt").await;
         if !recorded {
             let l = laptop.handle(Request::Status).await;
             let p = phone.handle(Request::Status).await;
@@ -1347,6 +1336,30 @@ mod tests {
                 daemon.status()
             );
         }
+    }
+
+    /// Whether `daemon`'s pass over `folder` has recorded a sync time and a listing that shows
+    /// `name`, within 30 s. A sync time alone is not enough: an earlier pass (the event
+    /// socket's catch-up after Connected) may have recorded one with a listing from before
+    /// `name` arrived (DR-153, Windows CI).
+    async fn pass_recorded(daemon: &Arc<Daemon>, folder: &Path, name: &str) -> bool {
+        for _ in 0..300 {
+            let Response::Status(status) = daemon.handle(Request::Status).await else {
+                panic!("no status");
+            };
+            let listed = matches!(
+                daemon.handle(Request::List {
+                    folder: folder.to_owned(),
+                    path: "/".to_owned(),
+                }).await,
+                Response::Entries { entries } if entries.iter().any(|entry| entry.name == name)
+            );
+            if status.folders[0].last_sync.is_some() && listed {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
     }
 
     /// Whether `daemon`'s status reports the event socket as `connected` within 30 s.
