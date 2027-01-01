@@ -18,7 +18,10 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use oxisoft_drive_core::{UploadCheck, Uploaded};
+use oxisoft_drive_core::{
+    EngineError, InboxUploadApi, InboxUploader, Photo, ServerError, UploadCheck, Uploaded,
+};
+use oxisoft_drive_crypto::CryptoRng;
 use oxisoft_drive_proto::{CollectionId, ID_LEN, InboxItemId};
 
 use crate::{BackupStatus, DriveError};
@@ -258,6 +261,67 @@ pub fn update_ledger<T>(
     Ok(out)
 }
 
+/// The mobile upload path: uploads `photo` into the inbox of `uploader`'s collection and
+/// records it in that collection's ledger, so the backup status counts it and the unlock
+/// check looks for it.
+///
+/// The ledger is read before anything is sent: a damaged record stops the upload, so no photo
+/// goes out that the device could not account for. Whether backup is on is the app's call
+/// (it reads [`BackupLedger::status`] before it queues photos); this function uploads what it
+/// is given. If the upload succeeds but the record cannot be stored, the error says so: the
+/// item still reaches the library through the next claim pass, only the status misses it.
+///
+/// # Errors
+///
+/// [`DriveError::Local`] if the ledger is damaged or cannot be stored, or the photo is empty,
+/// too large for one inbox item or cannot be sealed; [`DriveError::Full`] if the account or the
+/// server is full; [`DriveError::Refused`] if the server refuses the item;
+/// [`DriveError::Transport`] if it cannot be reached. No error names the photo.
+pub async fn upload_photo<A: InboxUploadApi, R: CryptoRng>(
+    store: &impl BackupStore,
+    uploader: &InboxUploader,
+    api: &A,
+    rng: &mut R,
+    photo: Photo<'_>,
+    now_ms: u64,
+) -> Result<Uploaded, DriveError> {
+    let collection = uploader.target().collection;
+    let mut ledger = load_ledger(store, collection)?;
+    let sent = uploader
+        .upload(api, rng, photo, now_ms)
+        .await
+        .map_err(|error| upload_error(&error))?;
+    ledger.record(&sent, now_ms);
+    store.save(collection, &ledger.encode()).map_err(|_| {
+        DriveError::Local("the photo was uploaded but the backup record was not stored".to_owned())
+    })?;
+    Ok(sent)
+}
+
+/// A name-free [`DriveError`] for a failed inbox upload. The server's own reason text is
+/// dropped: it may echo a host or a request, and errors end up in logs.
+fn upload_error(error: &EngineError) -> DriveError {
+    let local = |reason: &str| DriveError::Local(reason.to_owned());
+    match error {
+        EngineError::Server(ServerError::QuotaExceeded | ServerError::StorageFull) => {
+            DriveError::Full
+        }
+        EngineError::Server(ServerError::Unavailable(_)) => {
+            DriveError::Transport("the inbox could not be reached".to_owned())
+        }
+        EngineError::Server(ServerError::KeyEpochMoved) => {
+            DriveError::Refused("the library key moved on: unlock to refresh".to_owned())
+        }
+        EngineError::Server(_) => DriveError::Refused("the inbox refused the photo".to_owned()),
+        EngineError::EmptyPhoto => local("the photo is empty"),
+        EngineError::PhotoTooLarge { .. } => {
+            local("the photo is larger than the server takes in one inbox item")
+        }
+        EngineError::Chunk(_) | EngineError::Proto(_) => local("the photo could not be sealed"),
+        _ => local("the photo upload failed"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,5 +461,193 @@ mod tests {
         assert!(store.save(other, &[1, 7]).is_ok());
         assert!(update_ledger(&store, other, |ledger| ledger.set_enabled(true)).is_err());
         assert_eq!(store.load(other).ok().flatten(), Some(vec![1, 7]));
+    }
+
+    /// A locked phone's inbox session that takes every item at once, or fails with `fail`.
+    #[derive(Default)]
+    struct FakeInbox {
+        fail: Option<ServerError>,
+        created: Mutex<usize>,
+    }
+
+    impl InboxUploadApi for FakeInbox {
+        fn create_inbox_item(
+            &self,
+            _item: &oxisoft_drive_proto::Signed<oxisoft_drive_proto::InboxItem>,
+        ) -> impl Future<Output = Result<(), ServerError>> + Send {
+            let result = self.fail.clone().map_or(Ok(()), Err);
+            if result.is_ok()
+                && let Ok(mut created) = self.created.lock()
+            {
+                *created += 1;
+            }
+            std::future::ready(result)
+        }
+
+        fn put_inbox_chunk(
+            &self,
+            _item: InboxItemId,
+            _chunk: oxisoft_drive_proto::ChunkId,
+            _object: Vec<u8>,
+        ) -> impl Future<Output = Result<bool, ServerError>> + Send {
+            std::future::ready(Ok(true))
+        }
+
+        fn inbox_quota(&self) -> impl Future<Output = Result<u64, ServerError>> + Send {
+            std::future::ready(Ok(u64::MAX))
+        }
+    }
+
+    /// A store whose saves fail.
+    struct ReadOnlyStore;
+
+    impl BackupStore for ReadOnlyStore {
+        fn load(&self, _collection: CollectionId) -> Result<Option<Vec<u8>>, DriveError> {
+            Ok(None)
+        }
+
+        fn save(&self, _collection: CollectionId, _ledger: &[u8]) -> Result<(), DriveError> {
+            Err(DriveError::Local("read only".to_owned()))
+        }
+    }
+
+    const LIBRARY: CollectionId = CollectionId::from_bytes([5; ID_LEN]);
+
+    fn uploader() -> InboxUploader {
+        use oxisoft_drive_crypto::keys::AccountKemKey;
+        use oxisoft_drive_crypto::sign::SigningKey;
+        use rand_core::SeedableRng;
+        let mut rng = rand_chacha::ChaCha20Rng::from_seed([0x44; 32]);
+        let target = oxisoft_drive_proto::InboxTarget {
+            account: oxisoft_drive_proto::AccountId::from_bytes([1; ID_LEN]),
+            collection: LIBRARY,
+            device: oxisoft_drive_proto::DeviceId::from_bytes([2; ID_LEN]),
+            kem_epoch: 0,
+            chunk_epoch: 3,
+        };
+        let params = oxisoft_drive_chunking::ChunkParams::new(64, 256, 1024)
+            .unwrap_or_else(|_| unreachable!("valid chunk params"));
+        InboxUploader::new(
+            target,
+            AccountKemKey::generate(&mut rng).public_key(),
+            SigningKey::generate(&mut rng),
+            params,
+        )
+    }
+
+    async fn send(
+        store: &impl BackupStore,
+        inbox: &FakeInbox,
+        content: &[u8],
+        now_ms: u64,
+    ) -> Result<Uploaded, DriveError> {
+        use rand_core::SeedableRng;
+        // A fresh item ID per upload time.
+        let mut seed = [0x55; 32];
+        seed[..8].copy_from_slice(&now_ms.to_le_bytes());
+        let mut rng = rand_chacha::ChaCha20Rng::from_seed(seed);
+        let name = oxisoft_drive_proto::Name::new("IMG_0001.jpg")
+            .unwrap_or_else(|_| unreachable!("valid name"));
+        let photo = Photo {
+            name: &name,
+            kind: oxisoft_drive_proto::InboxKind::Photo,
+            mtime_ms: 1,
+            taken_ms: None,
+            content,
+        };
+        upload_photo(store, &uploader(), inbox, &mut rng, photo, now_ms).await
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_recorded_in_its_collections_ledger() {
+        let store = MemoryBackupStore::default();
+        let inbox = FakeInbox::default();
+        assert!(update_ledger(&store, LIBRARY, |ledger| ledger.set_enabled(true)).is_ok());
+        let first = send(&store, &inbox, &[7; 900], 4_000).await;
+        let Ok(first) = first else {
+            panic!("upload failed: {first:?}")
+        };
+        assert_eq!(first.chunk_epoch, 3);
+        let second = send(&store, &inbox, &[8; 300], 9_000).await;
+        assert!(second.is_ok());
+        let ledger = load_ledger(&store, LIBRARY).ok();
+        let status = ledger.as_ref().map(|l| l.status(0));
+        assert_eq!(
+            status.map(|s| (s.enabled, s.in_inbox, s.last_upload)),
+            Some((true, 2, Some(9)))
+        );
+        // The unlock check gets exactly what was sent (item ID + chunk epoch).
+        assert!(
+            ledger
+                .map(|l| l.uploads())
+                .is_some_and(|u| u.iter().any(|x| x.item == first.item && x.chunk_epoch == 3))
+        );
+        // The record names no photo.
+        let bytes = store.load(LIBRARY).ok().flatten().unwrap_or_default();
+        assert!(!bytes.windows(3).any(|w| w == b"IMG"));
+    }
+
+    #[tokio::test]
+    async fn a_damaged_ledger_stops_the_upload_before_anything_is_sent() {
+        let store = MemoryBackupStore::default();
+        assert!(store.save(LIBRARY, &[1, 9]).is_ok());
+        let inbox = FakeInbox::default();
+        assert!(matches!(
+            send(&store, &inbox, &[7; 900], 1).await,
+            Err(DriveError::Local(_))
+        ));
+        assert_eq!(inbox.created.lock().map(|c| *c).ok(), Some(0));
+        assert_eq!(store.load(LIBRARY).ok().flatten(), Some(vec![1, 9]));
+    }
+
+    #[tokio::test]
+    async fn failed_uploads_record_nothing_and_name_nothing() {
+        let cases = [
+            (Some(ServerError::QuotaExceeded), DriveError::Full),
+            (Some(ServerError::StorageFull), DriveError::Full),
+            (
+                Some(ServerError::Unavailable(
+                    "https://drive.example/IMG_0001.jpg".into(),
+                )),
+                DriveError::Transport("the inbox could not be reached".to_owned()),
+            ),
+            (
+                Some(ServerError::Rejected("IMG_0001.jpg refused".into())),
+                DriveError::Refused("the inbox refused the photo".to_owned()),
+            ),
+            (
+                Some(ServerError::KeyEpochMoved),
+                DriveError::Refused("the library key moved on: unlock to refresh".to_owned()),
+            ),
+        ];
+        for (fail, expected) in cases {
+            let store = MemoryBackupStore::default();
+            let inbox = FakeInbox {
+                fail,
+                ..FakeInbox::default()
+            };
+            let error = send(&store, &inbox, &[7; 900], 1).await.err();
+            assert_eq!(error.as_ref(), Some(&expected));
+            assert!(error.is_some_and(|e| !e.to_string().contains("IMG")));
+            assert_eq!(store.load(LIBRARY).ok().flatten(), None);
+        }
+        let store = MemoryBackupStore::default();
+        assert_eq!(
+            send(&store, &FakeInbox::default(), &[], 1).await.err(),
+            Some(DriveError::Local("the photo is empty".to_owned()))
+        );
+        assert_eq!(store.load(LIBRARY).ok().flatten(), None);
+    }
+
+    #[tokio::test]
+    async fn an_unstored_record_is_reported() {
+        assert_eq!(
+            send(&ReadOnlyStore, &FakeInbox::default(), &[7; 900], 1)
+                .await
+                .err(),
+            Some(DriveError::Local(
+                "the photo was uploaded but the backup record was not stored".to_owned()
+            ))
+        );
     }
 }

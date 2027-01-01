@@ -2077,6 +2077,7 @@ dependencies = [
 name = "oxisoft-drive-ffi"
 version = "0.2.3"
 dependencies = [
+ "oxisoft-drive-chunking",
  "oxisoft-drive-client",
  "oxisoft-drive-core",
  "oxisoft-drive-crypto",

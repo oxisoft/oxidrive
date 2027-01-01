@@ -139,6 +139,13 @@ upload, download, backup status, devices, wipe.
    turns backup on or off first, one change at a time. It needs no finished pass (the record
    is the device's own) and a status read stores nothing; a damaged record is refused and a
    change on top of it keeps the file as it was. CLI: `oxidrive backup [--on|--off]`.
-   Next: wire the ledger into the mobile upload path (record after each `InboxUploader`
-   upload), then merge (the branch already contains origin/main, DR-151).
+   The mobile upload path is `backup::upload_photo(store, uploader, api, rng, photo, now)`:
+   it reads the collection's ledger first (a damaged record stops the upload before anything
+   is sent), runs `InboxUploader::upload` and records the `Uploaded` with the upload time.
+   Whether backup is on stays the app's call (it reads the status before queueing photos).
+   Failures map to name-free errors: quota or disk full = `Full`, unreachable = `Transport`,
+   refused or key epoch moved = `Refused`, empty / too large / not sealable = `Local`; the
+   server's own reason text is dropped. An upload that went out but could not be recorded is
+   reported as such (`Local`): the item still reaches the library through the next claim
+   pass, only the status misses it.
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.

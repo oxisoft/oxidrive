@@ -21,6 +21,7 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+oxisoft-drive-chunking.workspace = true
 # A real test server for the account setup tests.
 oxisoft-drive-server.workspace = true
 oxisoft-drive-testkit = { path = "../testkit" }
