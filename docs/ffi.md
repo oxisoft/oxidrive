@@ -51,4 +51,17 @@ upload, download, backup status, devices, wipe.
    polls `pair_finish_within` on its own task), so the daemon no longer carries its own
    pairing-code helpers and its errors are the same name-free `DriveError` texts.
 3. Listing, pin offline, upload and download over the engine; backup status over the inbox.
+   Done so far (`oxisoft_drive_ffi::tree`): `list` and `pin_offline` over the engine's
+   replayed `RemoteState`, without a server round trip (the caller refreshes the state
+   first). Account paths are `/`-separated names (`/` = the root; one leading and one
+   trailing `/` optional). A listing shows live children only, folders first, then files,
+   each by name; file times come from the decrypted metadata. An invalid, missing or deleted
+   path, or a file, all answer `NotFound` with no path in it. Should a server ever show two
+   live entries with one name in one folder, the lowest node ID wins on every device.
+   Offline pins (`Pins`) are per device and by node, not by path: a pinned folder stays
+   pinned when renamed or moved, everything below it is offline, unpinning a child does not
+   override its folder, the root pins the whole account, and pins of deleted nodes are
+   dropped. The parent walk is bounded, so a damaged state with a parent cycle cannot hang
+   it. Next: keeping the pins in the device's local store, upload and download through the
+   engine, backup status over the inbox.
 4. Devices, revoke and wipe once DR-124 (server protocol) and DR-143 (policy) are settled.

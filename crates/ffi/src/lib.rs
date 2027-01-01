@@ -18,6 +18,7 @@ pub mod device;
 mod error;
 mod recovery;
 pub mod secrets;
+pub mod tree;
 mod view;
 
 pub use device::Device;
