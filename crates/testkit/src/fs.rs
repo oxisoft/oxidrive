@@ -284,12 +284,21 @@ impl MemFs {
             .retain(|key, _| key != &prefix && !key.starts_with(&format!("{prefix}/")));
     }
 
-    /// Renames or moves an entry and everything inside, keeping file IDs.
+    /// Renames or moves an entry and everything inside, keeping file IDs. Like a real
+    /// rename, it moves a renamed file's change time on (entries inside a moved folder keep
+    /// theirs), so the engine must not read that as an edit (DR-153).
     pub fn move_entry(&self, from: &RelPath, to: &RelPath) {
         let moved = self.take_subtree(from);
         let mut inner = self.lock();
         let to = self.canonical(&inner, to);
+        inner.changes += 1;
+        let change = inner.changes;
         for mut node in moved {
+            if self.key(&node.path) == self.key(from)
+                && let Data::File { stat, .. } = &mut node.data
+            {
+                stat.change = change;
+            }
             node.path = carry(&node.path, from, &to);
             let key = if self.rules.case_insensitive {
                 node.path.fold_case()

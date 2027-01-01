@@ -324,8 +324,12 @@ async fn shutdown_lets_a_long_poll_finish() {
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
     let started = Instant::now();
-    running.shutdown(Duration::from_secs(10)).await;
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // The poll runs out its `wait=2` (about 1.7 s from here) and answers; shutdown waits for
+    // it, then returns long before the grace time. The bound only proves "not the grace":
+    // under cargo-mutants' load the Daily baseline once took over 5 s (DR-153), and the 200
+    // below is what shows the request finished instead of being cut.
+    running.shutdown(Duration::from_secs(30)).await;
+    assert!(started.elapsed() < Duration::from_secs(20));
     let answered = poll.await.unwrap();
     assert_eq!(answered.status(), 200);
     let state: PairingState = uncbor(&answered.bytes().await.unwrap());

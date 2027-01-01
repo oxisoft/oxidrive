@@ -18,7 +18,9 @@
     clippy::expect_used,
     clippy::panic,
     clippy::too_many_lines,
-    reason = "test helpers outside #[test] fns; one long scenario reads best in one piece"
+    clippy::print_stderr,
+    reason = "test helpers outside #[test] fns; one long scenario reads best in one piece; \
+              a failure prints the folders' differences"
 )]
 
 use std::collections::BTreeSet;
@@ -170,6 +172,36 @@ fn mutate(
     needles.push(name);
 }
 
+/// Prints which files differ between the two folders when the scenario fails while it is
+/// alive (DR-153: a timeout said only "not within 120s", not what was missing where).
+struct DiffOnPanic(PathBuf, PathBuf);
+
+impl Drop for DiffOnPanic {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let a = snapshot(&self.0).unwrap_or_default();
+        let b = snapshot(&self.1).unwrap_or_default();
+        for (name, bytes) in &a {
+            match b.get(name) {
+                None => eprintln!("only on A: {name} ({} bytes)", bytes.len()),
+                Some(other) if other != bytes => eprintln!(
+                    "differs: {name} (A {} bytes, B {} bytes)",
+                    bytes.len(),
+                    other.len()
+                ),
+                Some(_) => {}
+            }
+        }
+        for (name, bytes) in &b {
+            if !a.contains_key(name) {
+                eprintln!("only on B: {name} ({} bytes)", bytes.len());
+            }
+        }
+    }
+}
+
 fn run(seed: u64) {
     let mut rng = Rng::new(seed);
     let mut needles: Vec<String> = Vec::new();
@@ -264,6 +296,7 @@ fn run(seed: u64) {
     a.restart().unwrap();
     b.restart().unwrap();
     let mut last = None;
+    let _diff = DiffOnPanic(root_a.clone(), root_b.clone());
     wait_for(
         "both folders after the offline edits",
         seed,

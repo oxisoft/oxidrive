@@ -874,4 +874,35 @@ fn import_adds_a_file_without_touching_the_folder() {
         Some(&big[..]),
         "a's own folder gets the imports by the usual download"
     );
+    // The committed node records the imported size, summed over every block (DR-153: a
+    // surviving mutant showed nothing checked it).
+    assert!(
+        matches!(
+            a.engine.state().remote.get(&node).map(|entry| &entry.node.kind),
+            Some(oxisoft_drive_core::RemoteKind::File { size, .. }) if *size == big.len() as u64
+        ),
+        "imported size recorded"
+    );
+}
+
+/// A file moved and edited between two syncs (also what a new file taking a deleted file's
+/// inode looks like, DR-153) carries its new content to the other device, not only the name.
+#[test]
+fn a_moved_and_edited_file_carries_its_new_content() {
+    let world = World::new(FsRules::default(), 2);
+    let mut a = world.device(0).unwrap();
+    let mut b = world.device(1).unwrap();
+    a.fs.write(&path("old.txt"), b"the old content, longer than the new");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    a.fs.move_entry(&path("old.txt"), &path("new.txt"));
+    a.fs.write(&path("new.txt"), b"new bytes");
+    a.sync().unwrap();
+    b.sync().unwrap();
+    a.sync().unwrap();
+    assert_eq!(
+        b.fs.content(&path("new.txt")).as_deref(),
+        Some(&b"new bytes"[..])
+    );
+    assert!(b.fs.content(&path("old.txt")).is_none());
 }
