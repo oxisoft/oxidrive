@@ -96,6 +96,54 @@ fn a_user_action_at_every_operation() {
     }
 }
 
+/// Device a moved a file that b edited; a user edit of the moved file at any point of a's
+/// sync must not replace b's edit: a's move upload would read the file as it is then, over
+/// a remote content a never took (DR-157, sim seed 1798876046448028).
+#[test]
+fn an_edit_of_a_moved_file_while_the_remote_edit_downloads() {
+    let scenario = || {
+        let world = World::new(FsRules::default(), 9);
+        let mut a = world.device(0).unwrap();
+        let mut b = world.device(1).unwrap();
+        a.fs.write(&path("c.txt"), &[b'3'; 2700]);
+        a.sync().unwrap();
+        b.sync().unwrap();
+        b.fs.write(&path("c.txt"), &[b'7'; 2200]);
+        b.sync().unwrap();
+        a.fs.move_entry(&path("c.txt"), &path("d.txt"));
+        (world, a, b)
+    };
+    // Once the download has put the remote edit in place, a user edit replaces it like any
+    // edit: only an edit up to that point must leave it.
+    let (operations, placed) = {
+        let (_world, mut a, _b) = scenario();
+        let before = a.fs.operations();
+        let logged = a.fs.log().len();
+        a.sync().unwrap();
+        let placed = a.fs.log()[logged..]
+            .iter()
+            .position(|op| *op == FsOp::CommitTemp)
+            .unwrap();
+        (a.fs.operations() - before, placed)
+    };
+    assert!(placed > 0 && placed < operations);
+    for n in 0..operations {
+        let (world, mut a, mut b) = scenario();
+        let latest = format!("user edit at {n}").into_bytes();
+        a.fs.act_after(n, UserAction::Write(path("d.txt"), latest.clone()));
+        a.sync().unwrap();
+        a.fs.cancel_failures();
+        settle(&world, &mut [&mut a, &mut b]);
+        let kept = contents(&a.tree());
+        assert!(kept.contains(&latest), "the user edit at {n} was lost");
+        assert!(
+            n > placed || kept.contains(&vec![b'7'; 2200]),
+            "the remote edit was lost with a user edit at {n}: {:?}",
+            a.tree().keys().collect::<Vec<_>>()
+        );
+    }
+}
+
 #[test]
 fn a_server_serving_wrong_chunks_is_caught() {
     let world = World::new(FsRules::default(), 9);
