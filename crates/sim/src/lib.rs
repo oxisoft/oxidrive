@@ -63,7 +63,8 @@
 //! (publish its signed head, check the others'), as the daemon does after each sync. 6. **An
 //! honest server raises no alarm:** no fork or withholding alarm, nothing fetched counted as
 //! garbage (a revoked device's last head aside), no failed publish, and with two or more live
-//! devices each is confirmed current by another. The passes draw nothing from the random
+//! devices each is confirmed current by another (once the collection has commits: without a
+//! head there is nothing to attest). The passes draw nothing from the random
 //! streams, so older seeds keep their timelines. Over HTTP one session carries every device,
 //! and the server rightly takes only that device's own attestation, so the check is skipped
 //! there; a malicious server is the testkit's `malicious_server.rs`.
@@ -88,6 +89,7 @@ use oxisoft_drive_core::{
     EngineError, FileSystem, FsError, FsRules, HeadAttestApi, HeadsReport, RelPath, RemoteKind,
     ServerError, SyncReport,
 };
+use oxisoft_drive_proto::api::Head;
 use oxisoft_drive_proto::{DeviceId, Name, NodeId, RecordKey};
 use oxisoft_drive_testkit::{
     Device, MemFs, MemServer, ServerFailure, ServiceServer, Tree, World, block_on, collection_keys,
@@ -326,11 +328,15 @@ fn service_revoke<M: oxisoft_drive_server_store::MetaStore>(
 }
 
 /// One attestation pass of a device (DR-136), on servers that keep attestations for every
-/// device.
-type Attest<S> = fn(&mut Device<S>) -> Result<HeadsReport, EngineError>;
+/// device, with the head it has published since (`None` = the collection has no commits: a
+/// pass that didn't fail to publish leaves every head published).
+type Attest<S> = fn(&mut Device<S>) -> Result<(HeadsReport, Option<Head>), EngineError>;
 
-fn attest<S: HeadAttestApi>(device: &mut Device<S>) -> Result<HeadsReport, EngineError> {
-    block_on(device.engine.attest_pass())
+fn attest<S: HeadAttestApi>(
+    device: &mut Device<S>,
+) -> Result<(HeadsReport, Option<Head>), EngineError> {
+    let report = block_on(device.engine.attest_pass())?;
+    Ok((report, device.engine.last_published()))
 }
 
 /// Runs a simulation, turning a panic into a [`Failure`].
@@ -1193,9 +1199,10 @@ impl<S: ServerApi + 'static> Sim<S> {
             return Ok(());
         };
         for round in 0..2 {
+            let mut heads: Vec<Option<Head>> = Vec::with_capacity(live.len());
             for &d in live {
                 let result = attest(&mut lock(&self.devices[d]));
-                let report = result.map_err(|error| {
+                let (report, head) = result.map_err(|error| {
                     self.fail(format!("d{d} attestation pass {round} failed: {error}"))
                 })?;
                 if let Some(error) = &report.publish_error {
@@ -1209,11 +1216,20 @@ impl<S: ServerApi + 'static> Sim<S> {
                         report.dropped
                     )));
                 }
-                if round == 1 && live.len() > 1 && report.confirmed_ms.is_none() {
+                // A collection without commits has no head (DR-155): nothing to attest,
+                // nobody to confirm it. Once quiet, every live device holds the same head.
+                if heads.first().is_some_and(|first| *first != head) {
+                    return Err(self.fail(format!(
+                        "d{d} holds another head than d{} once quiet",
+                        live[0]
+                    )));
+                }
+                if round == 1 && live.len() > 1 && head.is_some() && report.confirmed_ms.is_none() {
                     return Err(self.fail(format!(
                         "d{d} was not confirmed current by any other device"
                     )));
                 }
+                heads.push(head);
                 self.summary.attest_passes += 1;
             }
         }

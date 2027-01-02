@@ -17,7 +17,7 @@ const SHORT: Config = Config {
 };
 
 /// Seeds that once failed, with what they found (all fixed in the engine unless noted).
-const REGRESSIONS: [(u64, Config, &str); 15] = [
+const REGRESSIONS: [(u64, Config, &str); 16] = [
     (
         3,
         CONFIG,
@@ -76,6 +76,11 @@ const REGRESSIONS: [(u64, Config, &str); 15] = [
         24352,
         CONFIG,
         "a conflict copy named after a temporary name, looping",
+    ),
+    (
+        1_798_815_814_885_091,
+        CONFIG,
+        "no device confirmed current in a collection without commits (sim check)",
     ),
 ];
 
