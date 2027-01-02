@@ -1189,6 +1189,14 @@ where
                         continue;
                     };
                     let content = info.content_hash;
+                    if self.would_overwrite_remote_edit(node, content) {
+                        // The remote content moved on since the last sync and this device
+                        // never took it (its download was skipped: the file was edited while
+                        // the pass ran, DR-157). Sending this content now would silently
+                        // replace that edit; the next sync sees both edits and keeps both.
+                        report.deferred += 1;
+                        continue;
+                    }
                     (
                         NodeKind::File(info),
                         BaseKind::File { stat, content },
@@ -1258,6 +1266,31 @@ where
         // A key made now is as new as the current epoch: a node created after a rotation is
         // not stale (DR-124, `node_rotation_pending`).
         (key, self.config.keys.current().epoch())
+    }
+
+    /// Whether uploading `content` as a new version of `node` would replace remote content
+    /// this device never synced: the remote file was edited since the version the index
+    /// holds, and `content` is not that remote content. A plan only uploads over a remote
+    /// edit after taking it (a download first), so this means the download didn't happen.
+    fn would_overwrite_remote_edit(&self, node: NodeId, content: ContentHash) -> bool {
+        let Some(BaseEntry {
+            kind: BaseKind::File { content: base, .. },
+            version,
+            ..
+        }) = self.state.base.get(&node)
+        else {
+            return false;
+        };
+        let Some(remote) = self.remote_entry(node) else {
+            return false;
+        };
+        let RemoteKind::File {
+            content: theirs, ..
+        } = &remote.node.kind
+        else {
+            return false;
+        };
+        remote.node.version != *version && theirs != base && *theirs != content
     }
 
     /// Whether `stat` is the file `node` had at the last sync (size and time): its chunks are

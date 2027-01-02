@@ -17,7 +17,7 @@ const SHORT: Config = Config {
 };
 
 /// Seeds that once failed, with what they found (all fixed in the engine unless noted).
-const REGRESSIONS: [(u64, Config, &str); 16] = [
+const REGRESSIONS: [(u64, Config, &str); 17] = [
     (
         3,
         CONFIG,
@@ -81,6 +81,11 @@ const REGRESSIONS: [(u64, Config, &str); 16] = [
         1_798_815_814_885_091,
         CONFIG,
         "no device confirmed current in a collection without commits (sim check)",
+    ),
+    (
+        1_798_876_046_448_028,
+        CONFIG,
+        "a move uploaded with an edit made while the remote edit's download ran",
     ),
 ];
 
