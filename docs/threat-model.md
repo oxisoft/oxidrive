@@ -367,6 +367,9 @@ private-information-retrieval or client-driven garbage collection design becomes
   covered by `trusted` entries, as Mozilla, ISRG and Bytecode Alliance trust them. DR-146 added,
   on the same rule, Alice Ryhl for tokio and Sean McArthur for reqwest and hyper-util (trusted by
   Mozilla and Bytecode Alliance), and our own delta audit of data-encoding 2.11.1 to 2.12.0.
+  DR-158 trusted David Tolnay for ryu and serde_json too and added our own delta audits of the
+  wasm-bindgen family, cc, find-msvc-tools, inotify-sys, smallvec and
+  zbus-secret-service-keyring-store.
 - Releases (`.github/workflows/release.yml`) build on GitHub-hosted runners from the tag alone,
   with no build cache (a pull request cannot poison what a release compiles) and a lockfile
   check (`--locked`). Every archive, its CycloneDX SBOM and `SHA256SUMS` get a Sigstore-signed

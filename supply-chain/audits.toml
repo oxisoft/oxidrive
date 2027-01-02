@@ -1,17 +1,89 @@
 
 # cargo-vet audits file
 
+[[audits.cc]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "1.16.0 -> 1.17.0"
+notes = "DR-158: build-time toolchain probing fixes (target ABIs, Build::env respected in which/ar probes, GNU ar response file in a tempfile next to the output, parallel flag checks, clearer GCC diagnostics). New commands only run the configured compiler/archiver as before. No network."
+
 [[audits.data-encoding]]
 who = "Oxi Mancer <oximancer@oxisoft.io>"
 criteria = "safe-to-deploy"
 delta = "2.11.1 -> 2.12.0"
 notes = "Docs, lint-name renames, checked_add + SAFETY comment in encode_append, bounded 128-byte stack fast path in encode_write, precomputed Vec capacity in Specification::encoding. No new unsafe, no build script, no I/O. (DR-146)"
 
+[[audits.find-msvc-tools]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "0.1.18 -> 0.1.19"
+notes = "DR-158: SDK tool lookup uses EXE_EXTENSION instead of EXE_SUFFIX, plus a test. No new I/O or unsafe."
+
+[[audits.inotify-sys]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "0.1.8 -> 0.1.9"
+notes = 'DR-158: extern block spelled extern "C", doc link fix, packaging metadata. No behaviour change.'
+
+[[audits.js-sys]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "0.3.108 -> 0.3.109"
+notes = "DR-158: version and lockfile bump only, no code change."
+
+[[audits.smallvec]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "1.16.7 -> 1.16.8"
+notes = "DR-158: soundness fixes (Drain Send/Sync bounds on the item type, predicate dropped in keep_rest, insert_many guard pointers re-created after set_len, serde size_hint capped at 1 MiB) plus tests. Reduces unsafe risk."
+
+[[audits.wasm-bindgen]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "0.2.131 -> 0.2.132"
+notes = "DR-158: version and lockfile bump only, no code change."
+
+[[audits.wasm-bindgen-futures]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "0.4.81 -> 0.4.82"
+notes = "DR-158: version and lockfile bump only, no code change."
+
+[[audits.wasm-bindgen-macro]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "0.2.131 -> 0.2.132"
+notes = "DR-158: version and lockfile bump only, no code change."
+
+[[audits.wasm-bindgen-macro-support]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "0.2.131 -> 0.2.132"
+notes = "DR-158: version and lockfile bump only, no code change."
+
+[[audits.wasm-bindgen-shared]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "0.2.131 -> 0.2.132"
+notes = "DR-158: version and lockfile bump only, no code change."
+
+[[audits.web-sys]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "0.3.108 -> 0.3.109"
+notes = "DR-158: version and lockfile bump only, no code change."
+
 [[audits.zbus]]
 who = "Oxi Mancer <oximancer@oxisoft.io>"
 criteria = "safe-to-deploy"
 delta = "6.11.0 -> 6.12.0"
 notes = "Reviewed for RUSTSEC-2026-0752 (object tree deadlock fix): new unsafe is a refactor of to_writer_for_signature into to_writer_in with the same safety contract; zbus_utils string::from_bytes uses from_utf8_unchecked only after a checked word scan of all bytes for null/non-ASCII (verified all lengths covered). No build script, process, network or file access added."
+
+[[audits.zbus-secret-service-keyring-store]]
+who = "Oxi Mancer <oximancer@oxisoft.io>"
+criteria = "safe-to-deploy"
+delta = "2.0.0 -> 2.1.1"
+notes = "DR-158: reconnects the Secret Service session when org.freedesktop.secrets changes owner (NameOwnerChanged over the existing session bus); adds futures-util and zruntime deps already in our graph and an ignored integration test. No new unsafe, files or network."
 
 [[audits.zbus_macros]]
 who = "Oxi Mancer <oximancer@oxisoft.io>"
@@ -83,6 +155,18 @@ end = "2027-12-29"
 criteria = "safe-to-deploy"
 user-id = 359 # Sean McArthur (seanmonstar)
 start = "2019-03-04"
+end = "2027-12-29"
+
+[[trusted.ryu]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-05-02"
+end = "2027-12-29"
+
+[[trusted.serde_json]]
+criteria = "safe-to-deploy"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2019-02-28"
 end = "2027-12-29"
 
 [[trusted.serde_repr]]

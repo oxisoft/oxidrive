@@ -802,10 +802,6 @@ criteria = "safe-to-deploy"
 version = "0.3.1"
 criteria = "safe-to-run"
 
-[[exemptions.ryu]]
-version = "1.0.23"
-criteria = "safe-to-deploy"
-
 [[exemptions.same-file]]
 version = "1.0.6"
 criteria = "safe-to-deploy"
@@ -840,10 +836,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.serde_derive]]
 version = "1.0.230"
-criteria = "safe-to-deploy"
-
-[[exemptions.serde_json]]
-version = "1.0.157"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_path_to_error]]
